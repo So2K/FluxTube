@@ -445,10 +445,12 @@ public sealed class MpvPlayer : IDisposable
             SetSpeed(s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0);
     }
 
+    private int _vidRestoreGen;
+
     /// <summary>
     /// Suspends or restores hardware/software video decoding (vid=no vs vid=auto) while audio keeps playing seamlessly.
-    /// When re-enabling video during active playback, forces an immediate exact keyframe refresh so the picture returns
-    /// on the very first frame (never waiting 10+ seconds for the next AV1/VP9 keyframe or staying black when paused).
+    /// When re-enabling video during active playback, performs a real absolute seek to the current timestamp (so both the
+    /// DASH video demuxer and external audio/FLAC track re-lock in sync without stalling audio or waiting for the next keyframe).
     /// </summary>
     public void SetVideoEnabled(bool enabled)
     {
@@ -456,19 +458,61 @@ public sealed class MpvPlayer : IDisposable
         VideoEnabled = enabled;
         Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
         ResetWatchdogState();
+        int restoreGen = Interlocked.Increment(ref _vidRestoreGen);
         if (!enabled)
         {
             Volatile.Write(ref _videoWidth, 0);
+            Volatile.Write(ref _videoHeight, 0);
             ClearLiveFrameSample();
+            if (IsReady) Set("vid", "no");
+            return;
         }
-        else
-        {
-            MarkFrameDirty();
-        }
+        MarkFrameDirty();
         if (!IsReady) return;
-        Set("vid", enabled ? "auto" : "no");
-        if (enabled && HasMedia && !IsLiveStream)
-            Command("seek", "0", "relative+exact");
+        bool wasPaused = Paused;
+        double targetPos = Math.Max(0, TimePos);
+        int loadGen = Volatile.Read(ref _loadGen);
+        Set("vid", "auto");
+        if (!HasMedia) return;
+        if (IsLiveStream)
+        {
+            Command("seek", "100", "absolute-percent");
+            return;
+        }
+        Command("seek", targetPos.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+        if (!wasPaused) Set("pause", "no");
+
+        // Self-healing check after VO/decoder initialization: if dual-demuxer DASH video + external audio/FLAC hesitated
+        // while enabling vid=auto, perform one clean re-sync at current pos so audio & picture never stall.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(240).ConfigureAwait(false);
+                if (restoreGen != Volatile.Read(ref _vidRestoreGen) || loadGen != Volatile.Read(ref _loadGen) || !VideoEnabled || !IsReady || !HasMedia)
+                    return;
+                double posCheck = Math.Max(targetPos, TimePos);
+                if (Volatile.Read(ref _videoWidth) <= 0 || !_voConfigured)
+                {
+                    Set("vid", "auto");
+                    Command("seek", posCheck.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+                    if (!wasPaused && !Paused) Set("pause", "no");
+                }
+                await Task.Delay(650).ConfigureAwait(false);
+                if (restoreGen != Volatile.Read(ref _vidRestoreGen) || loadGen != Volatile.Read(ref _loadGen) || !VideoEnabled || !IsReady || !HasMedia)
+                    return;
+                bool stillNoVideo = Volatile.Read(ref _videoWidth) <= 0 || !_voConfigured;
+                bool audioStuck = !wasPaused && !Paused && Math.Abs(TimePos - posCheck) < 0.08;
+                if (stillNoVideo || audioStuck)
+                {
+                    Paths.Log($"video restore nudge at {TimePos:F1}s (w={Volatile.Read(ref _videoWidth)}, vo={_voConfigured}, stuck={audioStuck})");
+                    Set("vid", "auto");
+                    Command("seek", Math.Max(0, TimePos).ToString("0.###", CultureInfo.InvariantCulture), "absolute+keyframes");
+                    if (!wasPaused && !Paused) Set("pause", "no");
+                }
+            }
+            catch { }
+        });
     }
 
     private void ResetWatchdogState()

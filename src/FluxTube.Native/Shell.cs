@@ -63,7 +63,7 @@ public static class Shell
     private static bool _awaitingLogin;
     private static long _helperExitedAt;
     private static long _lastVolSfxAt, _volSaveDueAt, _suppressVolSfxUntil;
-    private static bool _userMuted, _handoffMute;
+    private static bool _userMuted, _handoffMute, _pendingVideoRestore;
     private static long _videoHiddenSince;
     public static bool UserMuted => _userMuted;
     public static string? MainTabKey => _mainTabKey;
@@ -79,6 +79,7 @@ public static class Shell
         s.Save();
         if (s.AudioOnlyMode)
         {
+            _pendingVideoRestore = false;
             if (Pip.Active) Pip.Exit();
             if (_cur is not ShortsPage) P.SetVideoEnabled(false);
             PlaybackTracker.Instance.EnsureBestAudioForMusicMode();
@@ -86,7 +87,15 @@ public static class Shell
         }
         else
         {
-            P.SetVideoEnabled(true);
+            // When switching back to video on WatchPage, defer SetVideoEnabled(true) until AfterFrame() makes
+            // App.VideoHwnd visible & sized so mpv's D3D11 gpu-next VO never initializes on a hidden SW_HIDE HWND!
+            if (!Pip.Active && _cur is WatchPage && P.HasMedia)
+                _pendingVideoRestore = true;
+            else
+            {
+                _pendingVideoRestore = false;
+                P.SetVideoEnabled(true);
+            }
             Toast(L.T("Видео возвращено", "Video restored"), Th.Sub, 1600);
         }
         PushPlayerState();
@@ -131,7 +140,7 @@ public static class Shell
         if (visibleNow || !s.AutoSuspendVideoWhenHidden)
         {
             _videoHiddenSince = 0;
-            if (!P.VideoEnabled) P.SetVideoEnabled(true);
+            if (!P.VideoEnabled && !_pendingVideoRestore) P.SetVideoEnabled(true);
         }
         else
         {
@@ -507,10 +516,16 @@ public static class Shell
                 AppSettings.Current.AudioOnlyMode = target.AudioOnly;
                 if (target.AudioOnly)
                 {
+                    _pendingVideoRestore = false;
                     if (!Pip.Active) P.SetVideoEnabled(false);
+                }
+                else if (!Pip.Active)
+                {
+                    _pendingVideoRestore = true;
                 }
                 else
                 {
+                    _pendingVideoRestore = false;
                     P.SetVideoEnabled(true);
                 }
             }
@@ -1634,7 +1649,7 @@ public static class Shell
             else if (T.Current?.VideoId != v.VideoId || T.CurrentSource == "shorts") P.Command("set", "loop-file", "no");
             // Always restore video decoding BEFORE loadfile when not in Audio-Only mode (and ALWAYS for Shorts!)
             _videoHiddenSince = 0;
-            if (!AppSettings.Current.AudioOnlyMode || Pip.Active || (v.IsShort && source == "shorts")) P.SetVideoEnabled(true);
+            if (!AppSettings.Current.AudioOnlyMode || Pip.Active || (v.IsShort && source == "shorts")) { _pendingVideoRestore = false; P.SetVideoEnabled(true); }
             T.Play(v, source, exactStart, startPaused);
         }
 
@@ -2994,6 +3009,12 @@ public static class Shell
                     W.SetWindowPos(App.VideoHwnd, 0, px.L, px.T, vw, vh, swpFlags);
                 }
                 else _hostRect = vis;
+
+                if (_pendingVideoRestore)
+                {
+                    _pendingVideoRestore = false;
+                    P.SetVideoEnabled(true);
+                }
 
                 int cl = Math.Clamp((int)MathF.Round((vis.X - _videoRect.X) * s), 0, vw);
                 int ct = Math.Clamp((int)MathF.Round((vis.Y - _videoRect.Y) * s), 0, vh);
