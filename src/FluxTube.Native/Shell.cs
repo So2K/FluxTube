@@ -3207,7 +3207,12 @@ public static class Shell
         if (alt) return false;
         if (ctrl && vk == 'Z') { if (W.KeyDown(0x10)) Forward(); else Back(); return true; }
         if (ctrl && vk == 'Y') { Forward(); return true; }
-        if (ctrl && vk == 'F' || vk == 0xBF && !ctrl) { _search.Focus(); return true; }
+        if (ctrl && vk == 'F' || vk == 0xBF && !ctrl)
+        {
+            if (_cur is SettingsPage sp) sp.FocusSearch();
+            else _search.Focus();
+            return true;
+        }
         if (ctrl && vk == 'B') { ToggleSidebar(); return true; }
         if (ctrl && (vk == 0xBB || vk == 0x6B)) { AdjustZoom(0.10f); return true; }
         if (ctrl && (vk == 0xBD || vk == 0x6D)) { AdjustZoom(-0.10f); return true; }

@@ -539,6 +539,7 @@ public static unsafe class App
                 case W.WM_MOUSEWHEEL:
                 {
                     var p = new W.POINT { X = W.LoWord(l), Y = W.HiWord(l) };
+                    if (l == 0) W.GetCursorPos(&p);
                     W.ScreenToClient(h, &p);
                     UI.MX = p.X / Gfx.Scale; UI.MY = p.Y / Gfx.Scale;
                     UI.LastInput = Environment.TickCount64;
@@ -566,7 +567,7 @@ public static unsafe class App
                             Shell.AdjustMainSpeed(delta);
                         Invalidate();
                     }
-                    else if (Shell.OverVideo(UI.MX, UI.MY) && !Shell.AnyModalOpen && wheelAct != "scroll")
+                    else if (Shell.OverVideo(UI.MX, UI.MY) && !Shell.AnyModalOpen)
                     {
                         if (wheelAct == "volume")
                         {
@@ -575,9 +576,15 @@ public static unsafe class App
                         }
                         else if (wheelAct == "speed")
                             Shell.AdjustMainSpeed(delta);
+                        else if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage sp)
+                            sp.Step(delta > 0 ? -1 : 1);
+                        else if (!Pip.Active && !Shell.IsFullscreen && Shell.Current is FluxTube.Pages.WatchPage wp)
+                        {
+                            UI.ScrollBy(wp.MainScroll, -delta * 110f);
+                            Invalidate();
+                        }
+                        else { UI.Wheel += delta; Invalidate(); }
                     }
-                    else if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage sp && Shell.OverVideo(UI.MX, UI.MY))
-                        sp.Step(delta > 0 ? -1 : 1);
                     else { UI.Wheel += delta; Invalidate(); }
                     return 0;
                 }
@@ -904,13 +911,17 @@ internal static unsafe class VideoHost
                 }
                 if (!Pip.Active && !Shell.IsFullscreen)
                 {
-                    // Keep UI.MX/UI.MY synced to the cursor over VideoHost so WatchPage's scroll container always claims the wheel!
                     var p = new W.POINT { X = W.LoWord(l), Y = W.HiWord(l) };
+                    if (l == 0) W.GetCursorPos(&p);
                     W.ScreenToClient(App.Hwnd, &p);
                     UI.MX = p.X / Gfx.Scale;
                     UI.MY = p.Y / Gfx.Scale;
                     UI.LastInput = Environment.TickCount64;
-                    UI.Wheel += delta;
+                    // Scroll WatchPage directly so scrolling over the video child HWND never fails on WM_MOUSELEAVE, clip, or hover drift.
+                    if (Shell.Current is FluxTube.Pages.WatchPage wp)
+                        UI.ScrollBy(wp.MainScroll, -delta * 110f);
+                    else
+                        UI.Wheel += delta;
                     App.Invalidate();
                 }
                 return 0;
