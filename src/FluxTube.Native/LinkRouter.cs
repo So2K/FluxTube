@@ -276,6 +276,7 @@ public static unsafe class LinkRouter
                 cmd = DetectFallbackBrowserCommand();
             if (string.IsNullOrWhiteSpace(cmd)) return;
 
+            var cleanUrl = url.Trim().Trim('"').Replace("\r", "").Replace("\n", "").Replace("\"", "%22");
             var exe = ExtractExe(cmd);
             string argsPart;
             var trimmed = cmd.Trim();
@@ -290,9 +291,15 @@ public static unsafe class LinkRouter
                 argsPart = sp > 0 ? trimmed[(sp + 1)..].Trim() : "\"%1\"";
             }
 
-            string finalArgs = argsPart.Contains("%1", StringComparison.Ordinal)
-                ? argsPart.Replace("\"%1\"", $"\"{url}\"").Replace("%1", $"\"{url}\"")
-                : $"{argsPart} \"{url}\"";
+            // Chromium browsers (Chrome/Edge/Brave/Yandex/Opera/Vivaldi) use `--single-argument %1`,
+            // which takes everything after the flag VERBATIM without stripping quotes — wrapping %1 in quotes
+            // makes Chrome open `http://"https//...%22`!
+            bool rawSingleArg = argsPart.Contains("--single-argument", StringComparison.OrdinalIgnoreCase);
+            string replacement = rawSingleArg ? cleanUrl : $"\"{cleanUrl}\"";
+            var placeholderRe = new System.Text.RegularExpressions.Regex("\"%[1lL]\"|%[1lL]");
+            string finalArgs = placeholderRe.IsMatch(argsPart)
+                ? placeholderRe.Replace(argsPart, _ => replacement)
+                : (string.IsNullOrEmpty(argsPart) ? replacement : $"{argsPart} {replacement}");
 
             Process.Start(new ProcessStartInfo(exe, finalArgs) { UseShellExecute = false });
         }

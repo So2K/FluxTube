@@ -117,6 +117,23 @@ def work():
                     else:
                         raise
             v, a = pick(info)
+            qualities = []
+            for f in (info.get("formats") or ()):
+                vc = f.get("vcodec")
+                if vc in (None, "none"):
+                    continue
+                fh = f.get("height") or 0
+                fw = f.get("width") or 0
+                if fh < 100 and fw < 100:
+                    continue
+                dr = str(f.get("dynamic_range") or "")
+                qualities.append({
+                    "w": int(fw),
+                    "h": int(fh),
+                    "fps": int(round(f.get("fps") or 0)),
+                    "hdr": "hdr" in dr.lower() or "hdr" in str(f.get("format_note") or "").lower(),
+                    "label": str(f.get("format_note") or ""),
+                })
             emit({
                 "id": job["id"], "ok": True,
                 "video": v.get("url"), "audio": a.get("url") if a else None,
@@ -124,6 +141,7 @@ def work():
                 "title": info.get("title"), "duration": info.get("duration"),
                 "is_live": bool(info.get("is_live") or info.get("live_status") == "is_live"),
                 "height": v.get("height"),
+                "qualities": qualities,
                 "video_avail": v.get("available_at") or 0, "audio_avail": (a.get("available_at") or 0) if a else 0,
                 "ms": int((time.time() - t0) * 1000),
             })

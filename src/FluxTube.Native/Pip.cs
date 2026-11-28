@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using FluxTube.Player;
+using FluxTube.Services;
 
 namespace FluxTube;
 
@@ -332,7 +333,9 @@ public static unsafe class Pip
             case W.WM_MOUSEWHEEL:
             {
                 var delta = (short)((w >> 16) & 0xFFFF) / 120f;
-                App.Post(() => Shell.AdjustMainVolume(delta > 0 ? 5 : -5));
+                var wheelAct = AppSettings.Current.EffectiveVideoWheelAction;
+                if (wheelAct == "volume") App.Post(() => Shell.AdjustMainVolume(delta > 0 ? 5 : -5));
+                else if (wheelAct == "speed") App.Post(() => Shell.AdjustMainSpeed(delta));
                 return 0;
             }
             case W.WM_LBUTTONUP:

@@ -88,12 +88,14 @@ public sealed class MpvPlayer : IDisposable
     private long _lastHealthyAt;
     private long _wdLastCheckTick;
     private double _wdAnchorTime = -1;
-    private double _wdLastVpts = double.NaN;
     private long _wdLastFnum = -1;
     private int _wdStage;
     private long _wdStageAt;
     private long _wdSmoothSince;
     private bool _wdReportedHealthy;
+    private long _wdDesyncSince;
+    private long _wdLastDesyncFixAt;
+    private int _losslessAid = -1;
 
     public double TimePos { get; private set; }
     public double Duration { get; private set; }
@@ -208,6 +210,7 @@ public sealed class MpvPlayer : IDisposable
     public event Action<double>? VolumeChanged;
     public event Action<bool>? MuteChanged;
     public event Action<double>? SpeedChanged;
+    public event Action? VideoParamsChanged;
     public event Action? FileLoaded;
     /// <summary>A click on the player's own controls that the app must handle (next, quality menu, ...).</summary>
     public event Action<string, string>? Message;
@@ -247,12 +250,15 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "vo", "gpu-next");
             Opt(ctx, "gpu-api", "d3d11");
             Opt(ctx, "d3d11-flip", "yes");
-            Opt(ctx, "d3d11-sync-interval", "0");
+            Opt(ctx, "d3d11-sync-interval", "1");
             Opt(ctx, "swapchain-depth", "2");
             Opt(ctx, "video-sync", "audio");
-            // 250ms WASAPI buffer + continuous silence stream prevents audio crackle/stutter on Windows Alt-Tab & DXGI mode switches
+            Opt(ctx, "initial-audio-sync", "yes");
+            Opt(ctx, "framedrop", "vo");
+            // 250ms WASAPI buffer prevents audio crackle/stutter on Windows Alt-Tab & DXGI mode switches without breaking A/V clock alignment
             Opt(ctx, "audio-buffer", "0.25");
-            Opt(ctx, "audio-stream-silence", "yes");
+            Opt(ctx, "audio-stream-silence", "no");
+            Opt(ctx, "audio-wait-open", "0");
             Opt(ctx, "osd-on-seek", "no");
             // auto-copy (d3d11va-copy on Windows): full GPU hardware decode WITHOUT zero-copy D3D11VA surface deadlocks on seeks/Alt-Tab/screenshot-raw!
             Opt(ctx, "hwdec", "auto-copy");
@@ -272,11 +278,17 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "background-color", "#000000");
             Opt(ctx, "osd-font", "Segoe UI");
             Opt(ctx, "osd-font-size", "28");
+            Opt(ctx, "demuxer-thread", "yes");
             Opt(ctx, "demuxer-max-bytes", "64MiB");
             Opt(ctx, "demuxer-max-back-bytes", "32MiB");
-            // Never drop reference frames during HR-seek with D3D11VA hwdec (prevents frozen video while audio plays after SponsorBlock/manual seeks!)
-            Opt(ctx, "hr-seek-framedrop", "no");
+            // Allow dropping non-reference frames during exact HR-seek so 4K/60 seeks snap to exact A/V sync without multi-second stalls
+            Opt(ctx, "hr-seek", "yes");
+            Opt(ctx, "hr-seek-framedrop", "yes");
             Opt(ctx, "cache", "yes");
+            Opt(ctx, "cache-pause", "yes");
+            // CRITICAL for separate DASH video + audio-file: wait until BOTH tracks buffer initial data so video and audio start 100% in sync!
+            Opt(ctx, "cache-pause-initial", "yes");
+            Opt(ctx, "cache-pause-wait", "0.75");
             Opt(ctx, "demuxer-seekable-cache", "yes");
             Opt(ctx, "volume-max", "150");
             // Audiophile-grade audio output: native WASAPI 32-bit IEEE float, 32-tap high-precision sinc resampler, zero hidden DRC/ReplayGain
@@ -294,13 +306,10 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "sub-auto", "no");
             Opt(ctx, "ytdl", "yes");
             Opt(ctx, "script-opts", "ytdl_hook-ytdl_path=" + Paths.YtDlp.Replace('\\', '/') + (ScriptOpts.Length > 0 ? "," + ScriptOpts : ""));
-            Opt(ctx, "cache-pause-initial", "no");
-            Opt(ctx, "cache-pause-wait", "0.2");
             Opt(ctx, "demuxer-readahead-secs", "30");
             Opt(ctx, "stream-buffer-size", "256KiB");
             Opt(ctx, "network-timeout", "12");
             Opt(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
-            Opt(ctx, "hr-seek", "yes");
             Opt(ctx, "vd-lavc-threads", "6");
             Opt(ctx, "ad-lavc-threads", "2");
             if (Mute) { Opt(ctx, "mute", "yes"); Muted = true; }
@@ -369,7 +378,7 @@ public sealed class MpvPlayer : IDisposable
         }
         else
         {
-            mpv_set_option_string(ctx, "d3d11-sync-interval", "0");
+            mpv_set_option_string(ctx, "d3d11-sync-interval", "1");
             mpv_set_option_string(ctx, "video-sync", "audio");
             mpv_set_option_string(ctx, "interpolation", "no");
         }
@@ -404,7 +413,7 @@ public sealed class MpvPlayer : IDisposable
         }
         else
         {
-            Set("d3d11-sync-interval", "0");
+            Set("d3d11-sync-interval", "1");
             Set("video-sync", "audio");
             Set("interpolation", "no");
         }
@@ -459,18 +468,18 @@ public sealed class MpvPlayer : IDisposable
         if (!IsReady) return;
         Set("vid", enabled ? "auto" : "no");
         if (enabled && HasMedia && !IsLiveStream)
-            Command("seek", "0", "relative+keyframes");
+            Command("seek", "0", "relative+exact");
     }
 
     private void ResetWatchdogState()
     {
         _wdAnchorTime = -1;
-        _wdLastVpts = double.NaN;
         _wdLastFnum = -1;
         _wdStage = 0;
         _wdStageAt = 0;
         _wdSmoothSince = 0;
         _wdReportedHealthy = false;
+        _wdDesyncSince = 0;
     }
 
     /// <summary>Ensures mpv's live vid property matches VideoEnabled asynchronously (zero synchronous mpv_get_property stall!).</summary>
@@ -536,15 +545,15 @@ public sealed class MpvPlayer : IDisposable
         MarkFrameDirty();
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0;
-        if (startPaused) { Paused = true; Set("pause", "yes"); }
-        // Keep vid/aid/hwdec strictly clean before loadfile
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
+        // Set pause, vid, aid, hwdec strictly BEFORE loadfile so there is zero start/sync race
+        Paused = startPaused;
+        Set("pause", startPaused ? "yes" : "no");
         Set("hwdec", _forceSwDecode ? "no" : "auto-copy");
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
         Command("loadfile", url, "replace", "-1", string.Join(',', opts));
-        if (!startPaused) Set("pause", "no");
     }
 
     /// <summary>Plays already-resolved googlevideo URLs directly: no yt-dlp on the critical path.</summary>
@@ -564,15 +573,16 @@ public sealed class MpvPlayer : IDisposable
         MarkFrameDirty();
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0;
-        if (keepPause) { Paused = true; Set("pause", "yes"); }
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
         // Direct HLS manifests (live streams) bypass StreamProxy, so pass the user's proxy & User-Agent directly when non-loopback
         bool directRemote = s.Video.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.Video.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase)
             || s.Video.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         Set("http-proxy", directRemote && !string.IsNullOrWhiteSpace(AppSettings.Current.Proxy) ? AppSettings.Current.Proxy! : "");
         if (directRemote && s.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
             Set("user-agent", ua);
-        // Keep vid/aid/hwdec strictly clean before loadfile (prevents sticky aid=2 + vid=no or wedged hwdec!)
+        // Set pause, vid, aid, hwdec strictly BEFORE loadfile so mpv opens both tracks cleanly in sync
+        Paused = keepPause;
+        Set("pause", keepPause ? "yes" : "no");
         Set("hwdec", _forceSwDecode ? "no" : "auto-copy");
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
@@ -584,7 +594,6 @@ public sealed class MpvPlayer : IDisposable
         var t = string.IsNullOrEmpty(title) ? s.Title : title;
         if (!string.IsNullOrEmpty(t)) opts.Add("force-media-title=" + Escaped(t));
         Command("loadfile", s.Video, "replace", "-1", string.Join(',', opts));
-        if (!keepPause) Set("pause", "no");
     }
 
     /// <summary>mpv's %bytes% quoting, so commas inside URLs and titles survive the option list.</summary>
@@ -601,7 +610,7 @@ public sealed class MpvPlayer : IDisposable
         CurrentUrl = null; CurrentVideoId = null; IsLiveStream = false;
         Volatile.Write(ref _videoWidth, 0);
         ClearLiveFrameSample();
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0;
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
     }
 
@@ -624,6 +633,7 @@ public sealed class MpvPlayer : IDisposable
         {
             if (autoSelect) AudioBitrateKbps = expectedBitrateKbps;
             Command("audio-add", localProxyUrl, autoSelect ? "select" : "auto", $"FLAC ({sourceLabel})", "flac");
+            if (autoSelect) _ = Task.Run(async () => { await Task.Delay(120); if (int.TryParse(GetString("aid"), out var a) && a > 0) _losslessAid = a; });
             return;
         }
 
@@ -632,7 +642,6 @@ public sealed class MpvPlayer : IDisposable
         var loadGen = Volatile.Read(ref _loadGen);
         var rampGen = Interlocked.Increment(ref _volRampGen);
         AudioBitrateKbps = expectedBitrateKbps;
-        Command("audio-add", localProxyUrl, "auto", $"FLAC ({sourceLabel})", "flac");
         _ = Task.Run(async () =>
         {
             try
@@ -646,9 +655,10 @@ public sealed class MpvPlayer : IDisposable
                     await Task.Delay(16).ConfigureAwait(false);
                 }
                 if (loadGen != Volatile.Read(ref _loadGen) || !IsReady) return;
-                // Instant switch to 100%-SSD FLAC track right at the quietest point of the dip (0 network stall!)
-                Set("aid", "2");
-                await Task.Delay(20).ConfigureAwait(false);
+                // Instant switch to 100%-SSD FLAC track right at the quietest point of the dip (0 network stall, exact track selection!)
+                Command("audio-add", localProxyUrl, "select", $"FLAC ({sourceLabel})", "flac");
+                await Task.Delay(30).ConfigureAwait(false);
+                if (int.TryParse(GetString("aid"), out var a) && a > 0) _losslessAid = a;
                 // Smooth bloom back up to full volume over 9 steps (~144ms)
                 double[] up = [0.34, 0.45, 0.56, 0.67, 0.77, 0.85, 0.92, 0.97, 1.0];
                 foreach (var k in up)
@@ -664,7 +674,7 @@ public sealed class MpvPlayer : IDisposable
         });
     }
 
-    /// <summary>Instant A/B toggle between the attached Lossless FLAC track (aid=2) and the original YouTube audio track (aid=1).</summary>
+    /// <summary>Instant A/B toggle between the attached Lossless FLAC track and the original YouTube audio track (aid=1).</summary>
     public bool ToggleLosslessAB()
     {
         if (!IsReady || !HasMedia || !HasLosslessTrack) return false;
@@ -673,7 +683,7 @@ public sealed class MpvPlayer : IDisposable
             Set("aid", "1");
             return false; // switched back to YouTube
         }
-        Set("aid", "2");
+        Set("aid", (_losslessAid > 1 ? _losslessAid : 2).ToString(CultureInfo.InvariantCulture));
         return true; // switched to FLAC
     }
 
@@ -1252,7 +1262,6 @@ public sealed class MpvPlayer : IDisposable
                     _fileLoadedFlag = true;
                     Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
                     ResetWatchdogState();
-                    if (VideoEnabled) EnsureVideoTrackSynced();
                     MarkFrameDirty();
                     Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) FileLoaded?.Invoke(); });
                     break;
@@ -1261,8 +1270,8 @@ public sealed class MpvPlayer : IDisposable
                 {
                     Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
                     _wdAnchorTime = -1;
-                    _wdLastVpts = double.NaN;
                     _wdLastFnum = -1;
+                    _wdDesyncSince = 0;
                     MarkFrameDirty();
                     break;
                 }
@@ -1443,7 +1452,7 @@ public sealed class MpvPlayer : IDisposable
                             {
                                 if (vw > 0) MarkFrameDirty();
                                 else ClearLiveFrameSample();
-                                Ui(() => { });
+                                Ui(() => VideoParamsChanged?.Invoke());
                             }
                             break;
                         }
@@ -1451,7 +1460,7 @@ public sealed class MpvPlayer : IDisposable
                         {
                             int vh = (int)Math.Clamp(Marshal.ReadInt64(p.data), 0, 16384);
                             int prev = Interlocked.Exchange(ref _videoHeight, vh);
-                            if (vh != prev) Ui(() => { });
+                            if (vh != prev) Ui(() => VideoParamsChanged?.Invoke());
                             break;
                         }
                         case 16:
@@ -1467,10 +1476,10 @@ public sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>
-    /// Real-time Video Heartbeat Watchdog: runs on the mpv event thread at ~2Hz (0% UI cost).
-    /// Guarantees that if audio keeps playing while video goes black or freezes (for ANY reason:
-    /// dead video HTTP track, D3D11VA/GPU stall, dropped vid track, seek freeze, Alt-Tab resume glitch),
-    /// FluxTube detects it within ~2.4s and heals it automatically in 2 escalating stages.
+    /// Real-time Video &amp; A/V Sync Watchdog: runs on the mpv event thread at ~2Hz (0% UI cost).
+    /// 1) Monitors real libmpv properties (`vo-configured`, `video-params/w`, `estimated-frame-number`, `avsync`, `core-idle`).
+    /// 2) If A/V drift (`|avsync| >= 0.65s`) persists for &gt;= 2.0s while video is configured, performs a soft exact re-sync without touching hwdec.
+    /// 3) Only escalates to sw-decode / stream reload if video genuinely stops rendering while audio advances &gt;= 4.0s.
     /// </summary>
     private void CheckVideoWatchdog(IntPtr ctx)
     {
@@ -1483,44 +1492,70 @@ public sealed class MpvPlayer : IDisposable
         {
             _wdAnchorTime = -1;
             _wdSmoothSince = 0;
+            _wdDesyncSince = 0;
             return;
         }
-        // Grace period after load/seek/unpause/recovery so mpv can settle cleanly
-        if (now - Volatile.Read(ref _lastTransitionAt) < 3000) return;
+        // Grace period after load/seek/unpause/recovery so mpv can buffer & align A/V cleanly
+        if (now - Volatile.Read(ref _lastTransitionAt) < 3500) return;
+
+        // If mpv core is idle (buffering/EOF/reconfiguring), don't treat it as a video stall
+        if (mpv_get_property(ctx, "core-idle", Format.Flag, out int coreIdle) >= 0 && coreIdle != 0)
+        {
+            _wdAnchorTime = -1;
+            _wdDesyncSince = 0;
+            return;
+        }
 
         double tp = TimePos;
         double dur = Duration;
         // Ignore the very last 2.5s of a VOD where video can legitimately end slightly before audio
         if (!IsLiveStream && dur > 5 && dur - tp < 2.5) return;
 
-        bool hasVpts = mpv_get_property(ctx, "video-pts", Format.Double, out double vpts) >= 0 && !double.IsNaN(vpts) && !double.IsInfinity(vpts);
         bool hasFnum = mpv_get_property(ctx, "estimated-frame-number", Format.Int64, out long fnum) >= 0;
+        bool hasAvsync = mpv_get_property(ctx, "avsync", Format.Double, out double avsync) >= 0
+            && !double.IsNaN(avsync) && !double.IsInfinity(avsync);
         int vw = Volatile.Read(ref _videoWidth);
         bool voOk = _voConfigured && vw > 0;
+
+        // Check for sustained A/V desync (> 0.65s for >= 2.0s) even when frames are still rendering
+        if (voOk && hasAvsync && Math.Abs(avsync) >= 0.65 && !IsLiveStream)
+        {
+            if (_wdDesyncSince == 0) _wdDesyncSince = now;
+            else if (now - _wdDesyncSince >= 2000 && now - _wdLastDesyncFixAt >= 10_000)
+            {
+                _wdDesyncSince = 0;
+                _wdLastDesyncFixAt = now;
+                Volatile.Write(ref _lastTransitionAt, now);
+                _wdAnchorTime = -1;
+                Paths.Log($"avsync watchdog: drift {avsync:+0.00;-0.00}s at {tp:F1}s -> exact re-sync");
+                SeekAbsolute(Math.Max(0, tp));
+                return;
+            }
+        }
+        else
+        {
+            _wdDesyncSince = 0;
+        }
 
         if (_wdAnchorTime < 0)
         {
             _wdAnchorTime = tp;
-            _wdLastVpts = hasVpts ? vpts : double.NaN;
             _wdLastFnum = hasFnum ? fnum : -1;
             return;
         }
 
-        // Did video advance since anchor?
-        bool vptsMoved = hasVpts && !double.IsNaN(_wdLastVpts) && Math.Abs(vpts - _wdLastVpts) >= 0.04;
+        // Video is healthy when VO is configured with valid dimensions AND frames are advancing (or avsync is tight)
         bool fnumMoved = hasFnum && _wdLastFnum >= 0 && fnum != _wdLastFnum;
-        // mpv 0.42 has NO "video-pts" property (the read always fails), so requiring it made this watchdog fire on every
-        // healthy video: software decode after ~6s, then a full stream reload every ~12s, forever. The frame counter alone
-        // is the heartbeat; with no readable frame signal at all we cannot judge, so we never "heal" blindly.
-        if (!hasVpts && !hasFnum)
+        // With no readable frame counter or avsync signal at all, never trigger blind recovery.
+        if (!hasFnum && !hasAvsync)
         {
             _wdAnchorTime = tp;
             return;
         }
-        if (voOk && (vptsMoved || fnumMoved))
+        bool avsyncTight = hasAvsync && Math.Abs(avsync) < 0.45;
+        if (voOk && (fnumMoved || (!hasFnum && avsyncTight)))
         {
             _wdAnchorTime = tp;
-            _wdLastVpts = vpts;
             _wdLastFnum = hasFnum ? fnum : _wdLastFnum;
             _wdStage = 0;
             _lastHealthyAt = now;
@@ -1528,6 +1563,7 @@ public sealed class MpvPlayer : IDisposable
             else if (!_wdReportedHealthy && now - _wdSmoothSince >= 25_000)
             {
                 _wdReportedHealthy = true;
+                _hwdecFailCount = 0;
                 var gen = Volatile.Read(ref _loadGen);
                 Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) PlaybackHealthy?.Invoke(); });
             }
@@ -1536,37 +1572,52 @@ public sealed class MpvPlayer : IDisposable
 
         // Video did NOT advance. Check if playback clock (audio) IS advancing!
         double audioAdvance = tp - _wdAnchorTime;
-        if (audioAdvance < 2.4) return;
+        if (audioAdvance < 4.0) return;
 
-        // Confirmed: audio advanced >= 2.4s while video is completely black or frozen!
+        // Confirmed: audio advanced >= 4.0s while video is genuinely black or frozen!
         _wdSmoothSince = 0;
         if (_wdStage == 0)
         {
+            // Stage 1: Gentle recovery first — re-arm vid=auto and exact-seek WITHOUT killing hardware decode
             _wdStage = 1;
             _wdStageAt = now;
             Volatile.Write(ref _lastTransitionAt, now);
             _wdAnchorTime = tp;
-            _wdLastVpts = hasVpts ? vpts : double.NaN;
             _wdLastFnum = hasFnum ? fnum : -1;
-            Paths.Log($"video watchdog [stage 1]: video black/frozen while audio plays at {tp:0.0}s (vo={_voConfigured}, w={vw}, vpts={(hasVpts ? vpts.ToString("0.2") : "none")}) -> instant sw-decode + keyframe recovery");
-            // Re-arm video track, switch away from hardware decoder in case GPU wedged, and snap to nearest keyframe
+            Paths.Log($"video watchdog [stage 1]: video frozen/missing at {tp:F1}s (vo={_voConfigured}, w={vw}, fnum={fnum}, avsync={(hasAvsync ? avsync.ToString("+0.00;-0.00", CultureInfo.InvariantCulture) : "n/a")}) -> soft re-sync");
             Set("vid", "auto");
-            Set("hwdec", "no");
-            if (!IsLiveStream) SeekKeyframe(Math.Max(0, tp));
+            if (!IsLiveStream) SeekAbsolute(Math.Max(0, tp));
             else Command("seek", "100", "absolute-percent");
             var gen = Volatile.Read(ref _loadGen);
             Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) VideoRecoveredSoft?.Invoke(); });
         }
-        else if (_wdStage == 1 && now - _wdStageAt >= 3200)
+        else if (_wdStage == 1 && now - _wdStageAt >= 4500)
         {
+            // Stage 2: Still frozen -> fall back to software decode + exact seek
             _wdStage = 2;
             _wdStageAt = now;
             Volatile.Write(ref _lastTransitionAt, now);
             _wdAnchorTime = tp;
-            if (Interlocked.Increment(ref _hwdecFailCount) >= 2) _forceSwDecode = true;
-            Paths.Log($"video watchdog [stage 2]: video still dead at {tp:0.0}s (vo={_voConfigured}, w={vw}, swLock={_forceSwDecode}) -> full stream reload");
+            _wdLastFnum = hasFnum ? fnum : -1;
+            Paths.Log($"video watchdog [stage 2]: video still frozen at {tp:F1}s (vo={_voConfigured}, w={vw}) -> sw-decode fallback");
+            Set("vid", "auto");
+            Set("hwdec", "no");
+            if (!IsLiveStream) SeekAbsolute(Math.Max(0, tp));
+            else Command("seek", "100", "absolute-percent");
             var gen = Volatile.Read(ref _loadGen);
-            var msg = $"video frozen/missing at {tp:0.0}s";
+            Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) VideoRecoveredSoft?.Invoke(); });
+        }
+        else if (_wdStage == 2 && now - _wdStageAt >= 4500)
+        {
+            // Stage 3: Still dead even in software decode -> trigger full stream reload
+            _wdStage = 3;
+            _wdStageAt = now;
+            Volatile.Write(ref _lastTransitionAt, now);
+            _wdAnchorTime = tp;
+            if (Interlocked.Increment(ref _hwdecFailCount) >= 3) _forceSwDecode = true;
+            Paths.Log($"video watchdog [stage 3]: video still dead at {tp:F1}s (vo={_voConfigured}, w={vw}, swLock={_forceSwDecode}) -> full stream reload");
+            var gen = Volatile.Read(ref _loadGen);
+            var msg = $"video frozen/missing at {tp:F1}s";
             Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) VideoStalled?.Invoke(msg); });
         }
     }

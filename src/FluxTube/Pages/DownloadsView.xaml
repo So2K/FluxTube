@@ -36,7 +36,7 @@
                 </StackPanel>
             </Button>
         </Grid>
-        <ListView x:Name="List" Grid.Row="2" SelectionMode="None" IsItemClickEnabled="True" ItemClick="List_ItemClick" Padding="0,0,16,40">
+        <ListView x:Name="List" Grid.Row="2" SelectionMode="None" IsItemClickEnabled="True" ItemClick="List_ItemClick" CanDragItems="True" DragItemsStarting="List_DragItemsStarting" Padding="0,0,16,40">
             <ListView.ItemTemplate>
                 <DataTemplate>
                     <Grid ColumnSpacing="14" Padding="0,6" Background="Transparent">

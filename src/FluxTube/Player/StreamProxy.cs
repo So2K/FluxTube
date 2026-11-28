@@ -759,8 +759,8 @@ public sealed class StreamProxy
                     pos += n;
                     continue;
                 }
-                // 2. the network, in fast 512 KB first chunk (instant TTFB) then 4 MB chunks (30+ MB/s sustained); stored as it passes through
-                var size = first && pos == 0 ? Math.Min(e.Chunk, 512 * 1024) : e.Chunk;
+                // 2. the network, in fast 512 KB first chunk (instant TTFB on start, index probes, and seeks) then 4 MB chunks (30+ MB/s sustained); stored as it passes through
+                var size = first ? Math.Min(e.Chunk, 512 * 1024) : e.Chunk;
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);

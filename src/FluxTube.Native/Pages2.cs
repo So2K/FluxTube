@@ -154,6 +154,9 @@ public sealed class DownloadsPage : IPage
     private Edit? _url;
     private string _quality = AppSettings.Current.DownloadQuality;
     private readonly int _scroll = UI.Id("downloads");
+    private DownloadItem? _dragItem;
+    private float _dragDownX, _dragDownY;
+    private bool _dragDispatched;
 
     public string Tag => "downloads";
     public int MainScroll => _scroll;
@@ -168,7 +171,12 @@ public sealed class DownloadsPage : IPage
         foreach (var d in Downloader.Instance.Items) d.Refresh();
     }
 
-    public void Hidden() => _url?.Hide();
+    public void Hidden()
+    {
+        _url?.Hide();
+        _dragItem = null;
+        _dragDispatched = false;
+    }
     public void Refresh() { }
 
     private void Add()
@@ -182,9 +190,17 @@ public sealed class DownloadsPage : IPage
     public void Draw(R r)
     {
         float x0 = r.X + 24, right = r.Right - 22;
-        Gfx.Draw(L.T("Загрузки", "Downloads"), x0, r.Y + 10, 24, Th.Text, 600);
+        var hdr = Gfx.Draw(L.T("Загрузки", "Downloads"), x0, r.Y + 10, 24, Th.Text, 600);
         var folderLbl = L.T("Папка", "Folder");
         var fw = UI.PillWidth(Th.Folder, folderLbl);
+        var items = Downloader.Instance.Items;
+        if (items.Any(x => x.IsDone))
+        {
+            float hintX = x0 + hdr.W + 16;
+            float hintMaxW = right - fw - 14 - hintX;
+            if (hintMaxW > 180)
+                Gfx.Draw(L.T("Зажмите и перетащите готовый файл в любую программу", "Drag any finished file directly into another app"), hintX, r.Y + 20, 12.5f, Th.Dim, 400, hintMaxW, 1);
+        }
         if (UI.Pill(UI.Id("dl:folder"), right - fw, r.Y + 12, 32, Th.Folder, folderLbl, out _, Th.A(0.08f)))
         {
             try { Directory.CreateDirectory(AppSettings.Current.DownloadDir); W.Open(AppSettings.Current.DownloadDir); }
@@ -204,9 +220,9 @@ public sealed class DownloadsPage : IPage
         _url?.SetPlaceholder(L.T("Вставьте ссылку на видео (YouTube, VK, Twitch и др.)", "Paste a video link (YouTube, Twitch, VK, etc.)"));
         _url?.Place(box, 18, 18);
 
-        var items = Downloader.Instance.Items;
         var view = new R(x0, y + 50, r.Right - x0 - 4, r.Bottom - y - 50);
         if (items.Count == 0) { Gfx.Draw(L.T("Скачанные видео появятся здесь и будут играть без интернета.", "Downloaded videos appear here and play offline."), view.X, view.Y + 8, 14, Th.Sub); return; }
+        if (!UI.Down) { _dragItem = null; _dragDispatched = false; }
         const float rowH = 116;
         var scroll = UI.BeginScroll(_scroll, view, items.Count * rowH + 20);
         int first = Math.Max(0, (int)(scroll / rowH)), last = Math.Min(items.Count - 1, (int)((scroll + view.H) / rowH));
@@ -217,10 +233,31 @@ public sealed class DownloadsPage : IPage
             var row = new R(view.X, ry, view.W - 16, rowH - 10);
             var id = UI.Id(_scroll, (int)d.Id);
             float bx = row.Right - 8;
-            var buttons = new R(row.Right - 200, ry, 200, row.H);
-            var glow = UI.Glow(id, row.Inset(-6, -4), 10, UI.Hover(row));
-            Cards.ThumbUrl(new R(row.X, ry + 3, 176, 99), d.Thumb, 8, UI.GlowOn(Th.Bg, glow));
-            float tx = row.X + 190, w = row.W - 190 - 200;
+            var buttons = new R(row.Right - 138, ry, 138, row.H);
+            bool overRow = UI.Hover(row);
+            bool overBtns = UI.Hover(buttons);
+            bool canDrag = d.IsDone && !string.IsNullOrEmpty(d.File);
+            bool draggingThis = canDrag && FileDragSource.IsDraggingOut && string.Equals(FileDragSource.DraggingFile, d.File, StringComparison.OrdinalIgnoreCase);
+
+            var rowBg = row.Inset(-6, -4);
+            var glow = UI.Glow(id, rowBg, 10, overRow);
+            if (draggingThis)
+            {
+                Gfx.Fill(rowBg, Gfx.Fade(Th.Brand, 0.14f), 10);
+                Gfx.Stroke(rowBg, Gfx.Fade(Th.Brand, 0.65f), 10, 1.5f);
+            }
+            if (canDrag)
+            {
+                uint gripCol = draggingThis ? Th.Brand : (overRow && !overBtns ? Th.A(0.62f) : Th.A(0.22f));
+                float gx = row.X + 4, gy = ry + row.H * 0.5f - 7;
+                for (int gyi = 0; gyi < 3; gyi++)
+                {
+                    Gfx.Circle(gx, gy + gyi * 7, 1.45f, gripCol);
+                    Gfx.Circle(gx + 5, gy + gyi * 7, 1.45f, gripCol);
+                }
+            }
+            Cards.ThumbUrl(new R(row.X + 18, ry + 3, 176, 99), d.Thumb, 8, UI.GlowOn(Th.Bg, glow));
+            float tx = row.X + 208, w = MathF.Max(80, row.W - 208 - 144);
             var t = Gfx.Draw(d.Title, tx, ry + 6, 15, Th.Text, 600, w, 2);
             Gfx.Draw(d.Channel, tx, ry + t.H + 10, 13, Th.Sub, 400, w);
             Gfx.Draw(d.StatusText, tx, ry + t.H + 30, 12.5f, d.Status == "error" ? Th.Warn : Th.Sub, 400, w);
@@ -233,10 +270,74 @@ public sealed class DownloadsPage : IPage
             {
                 bx -= 40; if (UI.IconButton(UI.Id(id, 4), new R(bx, ry + 34, 36, 36), Th.Folder) && d.File != null && File.Exists(d.File)) W.Open("explorer.exe", $"/select,\"{d.File}\"");
                 bx -= 40; if (UI.IconButton(UI.Id(id, 5), new R(bx, ry + 34, 36, 36), Th.Play, 16, Th.Brand)) App.Post(() => Play(d));
-                if (!UI.Hover(buttons) && UI.Click(id, row)) App.Post(() => Play(d));
+
+                if (canDrag && overRow && !overBtns && UI.Pressed)
+                {
+                    _dragItem = d;
+                    _dragDownX = UI.MX;
+                    _dragDownY = UI.MY;
+                    _dragDispatched = false;
+                }
+                if (_dragItem == d && UI.Down && !_dragDispatched)
+                {
+                    float dx = UI.MX - _dragDownX, dy = UI.MY - _dragDownY;
+                    if (dx * dx + dy * dy >= 36f)
+                    {
+                        _dragDispatched = true;
+                        var dragPath = d.File!;
+                        App.Post(() => StartFileDrag(dragPath));
+                    }
+                }
+                if (!overBtns && !_dragDispatched && UI.Click(id, row)) App.Post(() => Play(d));
+                if (overRow && !overBtns && UI.RightClick(row)) ShowRowMenu(d);
             }
         }
         UI.EndScroll();
+    }
+
+    private void StartFileDrag(string filePath)
+    {
+        _dragItem = null;
+        _dragDispatched = false;
+        if (!File.Exists(filePath))
+        {
+            Shell.Toast(L.T("Файл не найден: возможно, его переместили или удалили.", "File not found: it may have been moved or deleted."), Th.Warn);
+            return;
+        }
+        // Only start OLE drag if the mouse button is still physically held down
+        if (!W.AsyncKeyDown(0x01 /*VK_LBUTTON*/) && !W.AsyncKeyDown(0x02 /*VK_RBUTTON*/)) return;
+        Menus.Close();
+        AccountMenu.Close();
+        Suggest.Hide();
+        W.ReleaseCapture();
+        UI.ResetInput();
+        FileDragSource.DragFile(App.Hwnd, filePath);
+        UI.ResetInput();
+        App.SyncCursorFromScreen();
+        App.Invalidate();
+    }
+
+    private static void ShowRowMenu(DownloadItem d)
+    {
+        var items = new List<MenuItem>
+        {
+            new(L.T("Воспроизвести", "Play"), () => Play(d), icon: Th.Play),
+            new(L.T("Копировать файл (Ctrl+V)", "Copy file (Ctrl+V)"), () =>
+            {
+                if (d.File != null && W.SetClipboardFile(App.Hwnd, d.File))
+                    Shell.Toast(L.T("Файл скопирован — можно вставить в любую программу", "File copied — paste into any app"), Th.Good, 2200);
+                else
+                    Shell.Toast(L.T("Файл не найден: возможно, его переместили или удалили.", "File not found: it may have been moved or deleted."), Th.Warn);
+            }, icon: Th.Copy),
+            new(L.T("Показать в папке", "Show in folder"), () =>
+            {
+                if (d.File != null && File.Exists(d.File)) W.Open("explorer.exe", $"/select,\"{d.File}\"");
+                else Shell.Toast(L.T("Файл не найден: возможно, его переместили или удалили.", "File not found: it may have been moved or deleted."), Th.Warn);
+            }, icon: Th.Folder),
+            MenuItem.Sep,
+            new(L.T("Удалить", "Delete"), () => Delete(d), icon: Th.Delete),
+        };
+        Menus.Popup(items);
     }
 
     private static void Play(DownloadItem d)
@@ -312,6 +413,12 @@ public sealed class SettingsPage : IPage
         ("flux", "Стиль FluxTube", "FluxTube Style"),
         ("youtube", "Стиль YouTube", "YouTube Style"),
     ];
+    private static readonly (string Key, string Ru, string En)[] VideoWheelActions =
+    [
+        ("scroll", "Скролл страницы", "Scroll page"),
+        ("volume", "Громкость", "Volume"),
+        ("speed", "Скорость воспроизведения", "Playback speed"),
+    ];
     private static readonly (string Code, string Ru, string En)[] AudioLangs =
     [
         ("", "Оригинал (как на YouTube)", "Original (YouTube default)"),
@@ -363,13 +470,35 @@ public sealed class SettingsPage : IPage
         catch (Exception e) { App.Post(() => _version = "yt-dlp: " + e.Message); }
     }
 
+    private static readonly (string Key, string Icon, string Ru, string En, string SubRu, string SubEn)[] SettingsCats =
+    [
+        ("player",     Th.Play,       "Плеер",           "Player",            "Качество, колёсико, ProMotion",   "Quality, wheel, ProMotion"),
+        ("appearance", "\uE790",      "Оформление",      "Appearance",        "Темы, стекло, узоры, шрифт",      "Themes, glass, patterns, font"),
+        ("audio",      Th.Headphones, "Звук и музыка",   "Audio & Music",     "DSP, озвучка, визуализатор, SFX", "DSP, dubbing, visualizer, SFX"),
+        ("feeds",      Th.Block,      "Ленты и фильтры", "Feeds & Filters",   "SponsorBlock, реклама, ссылки",   "SponsorBlock, ads, links"),
+        ("downloads",  Th.Download,   "Загрузки и кэш",  "Downloads & Cache", "Папка, кэш, быстрый старт",       "Folder, cache, quick-start"),
+        ("account",    Th.Account,    "Аккаунт",         "Account",           "Вход YouTube, cookies",           "YouTube sign-in, cookies"),
+        ("system",     Th.Globe,      "Сеть и система",  "Network & System",  "Прокси, регион, обновления",      "Proxy, region, updates"),
+    ];
+    private string _cat = "player";
+
     private long _cacheAt, _cacheBytes, _statsAt;
     private string _stats = "";
     private static string CacheName(int mb) => mb switch { 0 => L.T("Выключен", "Off"), < 1024 => mb + L.T(" МБ", " MB"), _ => (mb / 1024) + L.T(" ГБ", " GB") };
 
     // layout state for one Draw
-    private float _x, _y, _w, _contentH = 2400;
+    private float _x, _y, _w, _contentH = 900;
     private R _view;
+
+    private void SelectCategory(string key)
+    {
+        if (_cat == key) return;
+        _cat = key;
+        if (_cat != "system") { _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); }
+        UI.ScrollReset(_scroll);
+        _contentH = 600;
+        App.Invalidate();
+    }
 
     private bool Visible(float y, float h) => y + h >= _view.Y - 24 && y <= _view.Bottom + 24;
 
@@ -458,7 +587,8 @@ public sealed class SettingsPage : IPage
 
     private void EditInRow(Edit? e, R row, float width)
     {
-        if (e == null || !Visible(row.Y, row.H)) return;
+        if (e == null) return;
+        if (!Visible(row.Y, row.H)) { e.Hide(); return; }
         var box = new R(row.Right - width - 14, row.Y + 8, width, row.H - 16);
         Gfx.Fill(box, Th.Field, 8);
         if (e.Focused) Gfx.Stroke(box, Gfx.Fade(Th.Brand, 0.8f), 8, 1.2f);
@@ -471,13 +601,128 @@ public sealed class SettingsPage : IPage
         _proxy?.SetPlaceholder(L.T("пусто = системный прокси; пример: socks5://127.0.0.1:1080", "empty = system proxy; e.g. socks5://127.0.0.1:1080"));
         _gl?.SetPlaceholder(L.T("по IP", "by IP"));
 
-        _view = new R(r.X, r.Y, r.W - 4, r.H);
-        var scroll = UI.BeginScroll(_scroll, _view, _contentH);
-        _x = r.X + 24; _w = MathF.Min(880, r.W - 60); _y = r.Y + 10 - scroll;
-        if (Visible(_y, 34)) Gfx.Draw(L.T("Настройки", "Settings"), _x, _y, 24, Th.Text, 600);
-        _y += 34;
+        if (_cat != "system") { _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); }
+        if (!UI.Down && _dragSfxVol)
+        {
+            _dragSfxVol = false;
+            Sfx.RebuildBuffers();
+            Sfx.Preview("click");
+            Saved();
+        }
 
-        Section(L.T("Аккаунты YouTube", "YouTube Accounts"));
+        bool sideNav = r.W >= 820f;
+        float contentX, contentY, contentW, contentHView;
+
+        if (sideNav)
+        {
+            float navX = r.X + 20f;
+            float navW = 242f;
+            float navY = r.Y + 12f;
+            Gfx.Draw(L.T("Настройки", "Settings"), navX + 6f, navY, 22, Th.Text, 600);
+            float cardY = navY + 38f;
+            const float itemH = 52f, itemGap = 4f, cardPad = 8f;
+            float navCardH = cardPad * 2 + SettingsCats.Length * itemH + (SettingsCats.Length - 1) * itemGap;
+            var navBox = new R(navX, cardY, navW, MathF.Min(navCardH, r.Bottom - cardY - 12f));
+            Gfx.FillFrosted(navBox, Th.Panel, Gfx.Corner(14), opacity: 0.56f, border: true);
+
+            float iy = cardY + cardPad;
+            for (int i = 0; i < SettingsCats.Length; i++)
+            {
+                var c = SettingsCats[i];
+                bool active = _cat == c.Key;
+                var ir = new R(navX + cardPad, iy, navW - cardPad * 2, itemH);
+                var cid = UI.Id("setcat:" + c.Key);
+                bool over = UI.Hover(ir);
+                float sel = UI.Smooth(cid ^ 0x5151, active ? 1f : 0f, 22f);
+                if (sel > 0.01f)
+                {
+                    Gfx.Fill(ir, Gfx.Fade(Th.Brand, 0.14f * sel), Gfx.Corner(10));
+                    Gfx.Stroke(ir, Gfx.Fade(Th.Brand, 0.42f * sel), Gfx.Corner(10), 1f);
+                    Gfx.Fill(new R(ir.X + 3f, ir.Y + 11f, 3f, ir.H - 22f), Gfx.Fade(Th.Brand, sel), 1.5f);
+                }
+                if (!active) UI.Glow(cid, ir, Gfx.Corner(10), over);
+
+                var iconBox = new R(ir.X + 12f, ir.Y + (ir.H - 30f) * 0.5f, 30f, 30f);
+                Gfx.Fill(iconBox, active ? Gfx.Fade(Th.Brand, 0.22f) : Th.A(0.07f), Gfx.Corner(8));
+                Gfx.Icon(c.Icon, iconBox, 14f, active ? Th.Brand : (over ? Th.Text : Th.Icon));
+
+                float tx = iconBox.Right + 10f;
+                float tw = ir.Right - tx - 8f;
+                Gfx.Draw(L.T(c.Ru, c.En), tx, ir.Y + 8f, 13.5f, active ? Th.Text : (over ? Th.Text : Gfx.Mix(Th.Text, Th.Sub, 0.15f)), active ? 600 : 500, tw, 1);
+                Gfx.Draw(L.T(c.SubRu, c.SubEn), tx, ir.Y + 27f, 11f, Th.Dim, 400, tw, 1);
+
+                if (UI.Click(cid, ir)) SelectCategory(c.Key);
+                iy += itemH + itemGap;
+            }
+
+            contentX = navX + navW + 20f;
+            contentY = r.Y;
+            contentW = r.Right - contentX - 4f;
+            contentHView = r.H;
+        }
+        else
+        {
+            float padX = 20f;
+            float ty = r.Y + 10f;
+            Gfx.Draw(L.T("Настройки", "Settings"), r.X + padX, ty, 22, Th.Text, 600);
+            ty += 34f;
+            float px = r.X + padX, maxRight = r.Right - padX;
+            const float ph = 32f, gap = 6f;
+            for (int i = 0; i < SettingsCats.Length; i++)
+            {
+                var c = SettingsCats[i];
+                var lbl = L.T(c.Ru, c.En);
+                float pw = UI.PillWidth(c.Icon, lbl);
+                if (px > r.X + padX && px + pw > maxRight) { px = r.X + padX; ty += ph + gap; }
+                bool on = _cat == c.Key;
+                if (UI.Pill(UI.Id("setcatm:" + c.Key), px, ty, ph, c.Icon, lbl, out _, accent: on))
+                    SelectCategory(c.Key);
+                px += pw + gap;
+            }
+            ty += ph + 10f;
+            Gfx.Fill(new R(r.X + padX, ty, r.W - padX * 2, 1f), Th.Line);
+            contentX = r.X;
+            contentY = ty + 4f;
+            contentW = r.W - 4f;
+            contentHView = MathF.Max(120f, r.Bottom - contentY);
+        }
+
+        _view = new R(contentX, contentY, contentW, contentHView);
+        var scroll = UI.BeginScroll(_scroll, _view, _contentH);
+        _x = sideNav ? contentX + 4f : contentX + 20f;
+        _w = MathF.Min(860f, contentW - (sideNav ? 28f : 44f));
+        _y = contentY + 12f - scroll;
+
+        var activeCat = SettingsCats.FirstOrDefault(c => c.Key == _cat);
+        if (activeCat.Key == null) activeCat = SettingsCats[0];
+        if (Visible(_y, 50f))
+        {
+            var hdrIcon = new R(_x, _y + 2f, 36f, 36f);
+            Gfx.Fill(hdrIcon, Gfx.Fade(Th.Brand, 0.16f), Gfx.Corner(10));
+            Gfx.Icon(activeCat.Icon, hdrIcon, 16f, Th.Brand);
+            Gfx.Draw(L.T(activeCat.Ru, activeCat.En), _x + 46f, _y, 20, Th.Text, 600, _w - 50f, 1);
+            Gfx.Draw(L.T(activeCat.SubRu, activeCat.SubEn), _x + 46f, _y + 25f, 12.5f, Th.Sub, 400, _w - 50f, 1);
+        }
+        _y += 52f;
+
+        switch (_cat)
+        {
+            case "appearance": DrawCatAppearance(s); break;
+            case "audio": DrawCatAudio(s); break;
+            case "feeds": DrawCatFeeds(s); break;
+            case "downloads": DrawCatDownloads(s); break;
+            case "account": DrawCatAccount(s); break;
+            case "system": DrawCatSystem(s); break;
+            default: DrawCatPlayer(s); break;
+        }
+
+        var needH = _y + 44f + scroll - contentY;
+        if (MathF.Abs(needH - _contentH) > 1f) { _contentH = needH; UI.Animate(); }
+        UI.EndScroll();
+    }
+
+    private void DrawCatAccount(AppSettings s)
+    {
         var logged = CookieStore.IsLoggedIn;
         var curAcc = AccountMenu.Current;
         var accTitle = logged
@@ -543,8 +788,10 @@ public sealed class SettingsPage : IPage
                     App.Post(BrowserLogin.ImportFromFirefox);
             }
         }
+    }
 
-        Section(L.T("Оформление и язык", "Appearance & Language"));
+    private void DrawCatAppearance(AppSettings s)
+    {
         var langRow = Row(L.T("Язык интерфейса", "App language"),
             L.T("Меняет язык всех меню, настроек и кнопок FluxTube мгновенно без перезапуска", "Switches all FluxTube menus, settings, and labels instantly without restart"), 58, 240);
         if (Visible(langRow.Y, langRow.H))
@@ -598,6 +845,7 @@ public sealed class SettingsPage : IPage
         ToggleRow("tautostyle", L.T("Авто-стиль при выборе темы", "Auto-apply theme style preset"), s.ThemeAutoStyle, v => s.ThemeAutoStyle = v,
             L.T("Включено: темы вроде Ультра Кавай, MiSide, RE Requiem и Неон сами включают свой фон, узор, углы и шрифт", "On: themes like Ultra Kawaii, MiSide, RE Requiem & Neon automatically set their backdrop, pattern, corners & font"));
 
+        Section(L.T("Фон, стекло и обои", "Backdrop, Glass & Wallpaper"));
         PillGridRow("frost", L.T("Стиль фона и стекла", "Backdrop & glass style"),
             L.T("Запекается на GPU один раз (~0.04 мс/кадр). Комбинируется с обоями и узорами.", "Pre-baked once on GPU (~0.04 ms/frame). Stacks freely with wallpapers & patterns."),
             FrostedModes, s.FrostedGlass, v => s.FrostedGlass = v);
@@ -617,7 +865,6 @@ public sealed class SettingsPage : IPage
             if (Visible(patCfgRow.Y, patCfgRow.H))
             {
                 float px = patCfgRow.Right - 14;
-                // Tint pills
                 for (int ti = BgEngine.PatternTints.Length - 1; ti >= 0; ti--)
                 {
                     var (tk, tru, ten) = BgEngine.PatternTints[ti];
@@ -629,7 +876,6 @@ public sealed class SettingsPage : IPage
                     px -= 6;
                 }
                 px -= 6;
-                // Scale pills S/M/L
                 for (int si = BgEngine.PatternScales.Length - 1; si >= 0; si--)
                 {
                     var (sc, slbl) = BgEngine.PatternScales[si];
@@ -644,7 +890,6 @@ public sealed class SettingsPage : IPage
                     px -= 5;
                 }
                 px -= 6;
-                // Opacity stepper (- % +)
                 var opPlus = new R(px - 30, patCfgRow.Y + 14, 30, 30);
                 Gfx.Fill(opPlus, Th.A(0.10f), 15);
                 if (UI.IconButton(UI.Id("set:pop+"), opPlus, Th.Add, 11)) { s.BgPatternOpacity = Math.Clamp(s.BgPatternOpacity + 0.04f, 0.04f, 0.55f); Saved(); App.Invalidate(); }
@@ -720,6 +965,7 @@ public sealed class SettingsPage : IPage
             }
         }
 
+        Section(L.T("Геометрия, шрифт и эффекты", "Geometry, Font & Effects"));
         PillGridRow("corners", L.T("Форма углов интерфейса", "UI corner geometry"),
             L.T("Острые 0px (RE / Alien / Монохром), стандартные или мягкие скруглённые (Кавай / MiSide)", "Sharp 0px (RE / Alien / Swiss), standard, or bubbly rounded (Kawaii / MiSide)"),
             CornerStyles, s.UiCornerStyle, v => s.UiCornerStyle = v);
@@ -782,15 +1028,104 @@ public sealed class SettingsPage : IPage
         }
         ToggleRow("side", L.T("Скрыть боковую панель", "Collapse sidebar"), s.SidebarCollapsed, v => s.SidebarCollapsed = v, L.T("Также переключается кнопкой меню сверху слева или Ctrl+B", "Also toggled by top-left menu button or Ctrl+B"));
         ToggleRow("ambient", L.T("Подсветка видео (Ambient Mode)", "Video glow (Ambient Mode)"), s.AmbientMode, v => s.AmbientMode = v, L.T("Мягкое GPU-свечение вокруг плеера в цветах текущей сцены (обычные видео и Shorts)", "Soft GPU glow around the player matching the current scene (videos & Shorts)"));
-        ToggleRow("sfx", L.T("Звуки интерфейса (Silent Hill / MGS)", "UI Sound Effects (Silent Hill / MGS)"), s.UiSounds, v => { s.UiSounds = v; if (v) Sfx.Tab(); }, L.T("Отдельные тактильные звуки на клик, открытие видео, лайк, канал, громкость, вкладки и тумблеры", "Tactile sound effects for clicks, opening videos, likes, channels, volume, tabs, and toggles"));
+        PillGridRow("eff", L.T("Атмосферные и сезонные эффекты", "Ambient & seasonal effects"),
+            L.T("Гирлянда и снег, Хэллоуин, лепестки Кавай или неоновые искры (0% нагрузки когда выключено)", "Snow & string lights, Halloween, Kawaii petals, or Neon laser sparks (0% idle cost when off)"),
+            SeasonalEffects, s.SeasonalEffect, v => s.SeasonalEffect = v);
+    }
 
-        if (!UI.Down && _dragSfxVol)
+    private void DrawCatPlayer(AppSettings s)
+    {
+        PillGridRow("pstyle", L.T("Стиль плеера", "Player style"),
+            L.T("Плавающая стеклянная панель в стиле приложения или классическая панель YouTube (запоминается)", "Floating glass dock matching app style, or classic YouTube bottom bar (saved)"),
+            PlayerStyles, s.PlayerStyle, v => { s.PlayerStyle = v; Shell.PushPlayerState(); });
+        ChoiceRow("pq", L.T("Качество по умолчанию", "Default quality"), s.PlayerQuality, AppSettings.Qualities.Where(q => q != "audio"), v => { s.PlayerQuality = v; Resolver.Instance.Invalidate(); QuickStream.Invalidate(); });
+        PillGridRow("wheelact",
+            L.T("Колёсико мыши при наведении на видео", "Mouse wheel over video"),
+            L.T("Действие колёсика над обычным видео, Shorts (скролл листает ленту) и сценой «Только звук»", "Wheel action over regular video, Shorts (scroll flips the feed), and Audio-Only stage"),
+            VideoWheelActions, s.EffectiveVideoWheelAction, v => { s.VideoWheelAction = v; s.WheelVolumeOnVideo = v == "volume"; });
+        ToggleRow("shiftframe", L.T("Shift + колёсико: покадровая прокрутка видео", "Shift + wheel: frame-by-frame scrubbing"), s.ShiftWheelFrameStep, v => s.ShiftWheelFrameStep = v,
+            L.T("Зажмите Shift и крутите колёсико над плеером, чтобы точно листать видео по одному кадру (счётчик кадров и мс)", "Hold Shift and scroll over the player to step frame by frame with frame counter & exact timestamp"));
+        ToggleRow("rmb", L.T("Правая кнопка мыши ставит паузу", "Right-click pauses video"), s.RightClickPause, v => { s.RightClickPause = v; Shell.PushPlayerState(); }, L.T("Выключено: правая кнопка по видео открывает меню", "Off: right-clicking the video opens the context menu"));
+        ToggleRow("iosmotion", L.T("Сглаживание видео (iOS Apple ProMotion)", "Video smoothing (iOS Apple ProMotion)"), s.AppleSmoothMotion,
+            v => { s.AppleSmoothMotion = v; MpvPlayer.Instance.ApplySettings(); },
+            L.T("Плавная GPU-интерполяция кадров и синхронизация с экраном как на iPhone / iPad ProMotion (убирает рывки 24/30 fps)",
+                "Smooth GPU frame interpolation & VSync display cadence like iPhone / iPad ProMotion (eliminates 24/30 fps judder)"));
+        ToggleRow("suspvid", L.T("Не декодировать видео при сворачивании и в фоне", "Suspend video decode when minimized/hidden"), s.AutoSuspendVideoWhenHidden, v => s.AutoSuspendVideoWhenHidden = v, L.T("Когда окно свёрнуто или открыта другая вкладка, видео не рендерится (0% GPU), звук продолжает играть", "Suspends video decoding (0% GPU) when minimized or on another tab while audio continues"));
+        ToggleRow("shov", L.T("Подпись Shorts поверх видео при наведении", "Shorts title overlay on hover"), s.ShortsInfoOverlay, v => { s.ShortsInfoOverlay = v; Shell.PushPlayerState(); }, L.T("Включено: когда панель Shorts скрыта, канал и название появляются поверх видео при наведении.", "On: when the Shorts side panel is hidden, channel & title appear over the video on hover."));
+        ToggleRow("ap", L.T("Автовоспроизведение следующего", "Autoplay next video"), s.Autoplay, v => s.Autoplay = v);
+        ToggleRow("tabplay", L.T("Автостарт видео при открытии вкладки", "Autoplay video when switching tabs"), s.AutoPlayOpenedTabs, v => s.AutoPlayOpenedTabs = v, L.T("Выключено: открытые в фоне и поставленные на паузу вкладки остаются на паузе при переключении", "Off: background or paused tabs stay paused when you switch to them"));
+        ToggleRow("analytics", L.T("Аналитика видео и каналов (диаграммы и статистика)", "Video & Channel Analytics (charts & stats)"), s.AnalyticsEnabled,
+            v => { s.AnalyticsEnabled = v; if (!v) AnalyticsPanel.Close(); },
+            L.T("Добавляет кнопку «Аналитика» в верхней панели и на странице канала: графики, рейтинг, ER%, SEO-теги, SponsorBlock",
+                "Adds an Analytics button in the top bar & on channels: charts, approval donut, ER%, SEO tags, and SponsorBlock"));
+    }
+
+    private void DrawCatAudio(AppSettings s)
+    {
+        var curAudioTuple = AudioLangs.FirstOrDefault(a => a.Code == s.AudioLanguage);
+        var curAudioName = curAudioTuple.Ru != null ? L.T(curAudioTuple.Ru, curAudioTuple.En) : s.AudioLanguage;
+        var alr = Row(L.T("Язык озвучки по умолчанию", "Default audio language"),
+            L.T("Автоматически включает дубляж на выбранном языке, если он есть (субтитры не меняются)", "Automatically selects dubbed audio in your preferred language when available"), 58, 260);
+        if (Visible(alr.Y, alr.H))
         {
-            _dragSfxVol = false;
-            Sfx.RebuildBuffers();
-            Sfx.Preview("click");
-            Saved();
+            var alw = UI.PillWidth(null, curAudioName);
+            if (UI.Pill(UI.Id("set:audiolang"), alr.Right - alw - 14, alr.Y + 12, 34, null, curAudioName, out _))
+            {
+                Menus.Popup(AudioLangs.Select(a =>
+                {
+                    var label = L.T(a.Ru, a.En);
+                    return new MenuItem(label, () =>
+                    {
+                        s.AudioLanguage = a.Code;
+                        Saved();
+                        QuickStream.Invalidate();
+                        Resolver.Instance.Invalidate();
+                        Shell.Toast(L.T("Озвучка по умолчанию: ", "Default audio: ") + label, Th.Good, 2400);
+                    }, check: a.Code == s.AudioLanguage, icon: Th.Volume);
+                }).ToList());
+            }
         }
+        var dspRow = Row(L.T("DSP Студия: Эквалайзер, Nightcore, Реверб, Бас", "DSP Studio: EQ, Nightcore, Reverb, Bass"),
+            L.T($"10 полос EQ, Nightcore / Slowed+Reverb, многоступенчатый реверб, Exciter и лимитер (Ctrl+E). Сейчас: {AudioDsp.DisplayPresetName(s)}",
+                $"10-band EQ, Nightcore / Slowed+Reverb, studio reverb, Exciter & limiter (Ctrl+E). Active: {AudioDsp.DisplayPresetName(s)}"), 58, 220);
+        if (Visible(dspRow.Y, dspRow.H))
+        {
+            var dLbl = L.T("Открыть студию…", "Open studio…");
+            var dw = UI.PillWidth(Th.Headphones, dLbl);
+            if (UI.Pill(UI.Id("set:dsp"), dspRow.Right - dw - 14, dspRow.Y + 12, 34, Th.Headphones, dLbl, out _, accent: s.AudioFxEnabled))
+                AudioStudioPanel.Show();
+        }
+        ToggleRow("audio8d", L.T("8D Аудио и реверберация в плеере", "8D Audio & Reverb in player"), s.PlayerAudio8D, v => { s.PlayerAudio8D = v; BgPlayers.ApplyAudioDsp(); }, L.T("Плавный 8D-эффект вращения звука и глубокая реверберация на видео и музыку (включается на лету)", "Smooth 8D spatial orbit and rich hall reverb on video & music (toggles live)"));
+        ToggleRow("audioonly", L.T("Режим «Только звук» (волны вместо видео, 0% GPU)", "Audio-only mode (visualizer, 0% GPU)"), s.AudioOnlyMode, _ => Shell.ToggleAudioOnlyMode(), L.T("Полностью отключает декодирование видео и показывает живые аудиоволны поверх обложки", "Disables video decoding completely and renders a live audio visualizer over cover art"));
+        ToggleRow("scwave", L.T("Кругляшки комментариев на плеере (и волна в музыке)", "SoundCloud comment avatars on player bar (wave in Music Mode)"), s.SoundCloudWave, v => { s.SoundCloudWave = v; Shell.PushPlayerState(); },
+            L.T("В видео — аватарки комментариев над полоской плеера; в режиме «Только звук» — волна с отметкой самого громкого момента", "Comment avatars above the video seekbar; in Audio-Only mode, a waveform with the loudest-moment marker"));
+        ToggleRow("videobeat", L.T("Тряска видео под бит", "Video shake on the beat"), s.VideoBeatShake,
+            v => { if (s.VideoBeatShake != v) Shell.ToggleVideoBeatShake(); },
+            L.T("Лёгкий толчок изображения на ударах баса. Отключается и кнопкой «Видео в бит» под плеером.",
+                "Bass hits move the video image. Also toggle with Video beat below the player."));
+        ToggleRow("bassshake", L.T("Тряска под бас в режиме «Только звук»", "Bass-reactive shake in Audio-Only mode"), s.MusicBassShake, v => s.MusicBassShake = v,
+            L.T("Обложка, буквы заголовка, лайки, кругляшки на волне и кнопки независимо прыгают в такт музыке.", "Cover art, title letters, likes, waveform avatars and buttons bounce independently to the beat."));
+        ToggleRow("visuncap", L.T("Снять ограничение высоты визуализатора частот", "Remove frequency visualizer height limiter"), s.VisualizerUncapped, v => s.VisualizerUncapped = v,
+            L.T("Отключает авто-лимитер частот — столбики и волны пробивают потолок на максимум в такт громкости", "Disables the auto-limiter ceiling so frequency bars & waves shoot freely to full height"));
+        var vbRow = Row(L.T("Сила (высота) визуализатора частот", "Frequency visualizer height / boost"),
+            L.T("Чем выше значение, тем сильнее и выше вылетают частоты вверх (60% – 300%)", "Higher values push frequency bars & waves dramatically higher (60% – 300%)"), 56, 220);
+        if (Visible(vbRow.Y, vbRow.H))
+        {
+            float vx = vbRow.Right - 14;
+            var vpPlus = new R(vx - 30, vbRow.Y + 13, 30, 30);
+            Gfx.Fill(vpPlus, Th.A(0.10f), 15);
+            if (UI.IconButton(UI.Id("set:vb+"), vpPlus, Th.Add, 11)) { s.VisualizerBoost = Math.Clamp(MathF.Round((s.VisualizerBoost + 0.2f) * 10f) / 10f, 0.6f, 3.0f); Saved(); App.Invalidate(); }
+            vx -= 38;
+            var vbTxt = Gfx.Text($"{(int)MathF.Round(s.VisualizerBoost * 100)}%", 13, 600);
+            Gfx.Draw(vbTxt, vx - vbTxt.W, vbRow.Y + (vbRow.H - vbTxt.H) / 2, Th.Text);
+            vx -= vbTxt.W + 10;
+            var vpMinus = new R(vx - 30, vbRow.Y + 13, 30, 30);
+            Gfx.Fill(vpMinus, Th.A(0.10f), 15);
+            if (UI.IconButton(UI.Id("set:vb-"), vpMinus, "\uE738", 11)) { s.VisualizerBoost = Math.Clamp(MathF.Round((s.VisualizerBoost - 0.2f) * 10f) / 10f, 0.6f, 3.0f); Saved(); App.Invalidate(); }
+        }
+
+        Section(L.T("Звуки интерфейса (SFX)", "UI Sound Effects (SFX)"));
+        ToggleRow("sfx", L.T("Звуки интерфейса (Silent Hill / MGS)", "UI Sound Effects (Silent Hill / MGS)"), s.UiSounds, v => { s.UiSounds = v; if (v) Sfx.Tab(); }, L.T("Отдельные тактильные звуки на клик, открытие видео, лайк, канал, громкость, вкладки и тумблеры", "Tactile sound effects for clicks, opening videos, likes, channels, volume, tabs, and toggles"));
         var sfxVolRow = Row(L.T("Громкость звуков интерфейса", "UI sounds volume"),
             L.T("Увеличьте (до 300%) или убавьте громкость стандартных и своих звуков", "Boost (up to 300%) or lower built-in and custom UI sound volume"), 58, 300);
         if (Visible(sfxVolRow.Y, sfxVolRow.H))
@@ -910,104 +1245,10 @@ public sealed class SettingsPage : IPage
             }
             _y += gh + 8;
         }
+    }
 
-        PillGridRow("eff", L.T("Атмосферные и сезонные эффекты", "Ambient & seasonal effects"),
-            L.T("Гирлянда и снег, Хэллоуин, лепестки Кавай или неоновые искры (0% нагрузки когда выключено)", "Snow & string lights, Halloween, Kawaii petals, or Neon laser sparks (0% idle cost when off)"),
-            SeasonalEffects, s.SeasonalEffect, v => s.SeasonalEffect = v);
-
-        Section(L.T("Плеер", "Player"));
-        PillGridRow("pstyle", L.T("Стиль плеера", "Player style"),
-            L.T("Плавающая стеклянная панель в стиле приложения или классическая панель YouTube (запоминается)", "Floating glass dock matching app style, or classic YouTube bottom bar (saved)"),
-            PlayerStyles, s.PlayerStyle, v => { s.PlayerStyle = v; Shell.PushPlayerState(); });
-        ToggleRow("iosmotion", L.T("Сглаживание видео (iOS Apple ProMotion)", "Video smoothing (iOS Apple ProMotion)"), s.AppleSmoothMotion,
-            v => { s.AppleSmoothMotion = v; MpvPlayer.Instance.ApplySettings(); },
-            L.T("Плавная GPU-интерполяция кадров и синхронизация с экраном как на iPhone / iPad ProMotion (убирает рывки 24/30 fps)",
-                "Smooth GPU frame interpolation & VSync display cadence like iPhone / iPad ProMotion (eliminates 24/30 fps judder)"));
-        ToggleRow("analytics", L.T("Аналитика видео и каналов (диаграммы и статистика)", "Video & Channel Analytics (charts & stats)"), s.AnalyticsEnabled,
-            v => { s.AnalyticsEnabled = v; if (!v) AnalyticsPanel.Close(); },
-            L.T("Добавляет кнопку «Аналитика» под видео и на странице канала: анимированные диаграммы, рейтинг, ER%, SEO-теги, SponsorBlock и динамика просмотров",
-                "Adds an Analytics button on videos & channels: animated charts, approval donut, ER%, hidden SEO tags, SponsorBlock breakdown, and recent video trends"));
-        ChoiceRow("pq", L.T("Качество по умолчанию", "Default quality"), s.PlayerQuality, AppSettings.Qualities.Where(q => q != "audio"), v => { s.PlayerQuality = v; Resolver.Instance.Invalidate(); });
-        var curAudioTuple = AudioLangs.FirstOrDefault(a => a.Code == s.AudioLanguage);
-        var curAudioName = curAudioTuple.Ru != null ? L.T(curAudioTuple.Ru, curAudioTuple.En) : s.AudioLanguage;
-        var alr = Row(L.T("Язык озвучки по умолчанию", "Default audio language"),
-            L.T("Автоматически включает дубляж на выбранном языке, если он есть (субтитры не меняются)", "Automatically selects dubbed audio in your preferred language when available"), 58, 260);
-        if (Visible(alr.Y, alr.H))
-        {
-            var alw = UI.PillWidth(null, curAudioName);
-            if (UI.Pill(UI.Id("set:audiolang"), alr.Right - alw - 14, alr.Y + 12, 34, null, curAudioName, out _))
-            {
-                Menus.Popup(AudioLangs.Select(a =>
-                {
-                    var label = L.T(a.Ru, a.En);
-                    return new MenuItem(label, () =>
-                    {
-                        s.AudioLanguage = a.Code;
-                        Saved();
-                        QuickStream.Invalidate();
-                        Resolver.Instance.Invalidate();
-                        Shell.Toast(L.T("Озвучка по умолчанию: ", "Default audio: ") + label, Th.Good, 2400);
-                    }, check: a.Code == s.AudioLanguage, icon: Th.Volume);
-                }).ToList());
-            }
-        }
-        var dspRow = Row(L.T("DSP Студия: Эквалайзер, Nightcore, Реверб, Бас", "DSP Studio: EQ, Nightcore, Reverb, Bass"),
-            L.T($"10 полос EQ, Nightcore / Slowed+Reverb, многоступенчатый реверб, Exciter и лимитер (Ctrl+E). Сейчас: {AudioDsp.DisplayPresetName(s)}",
-                $"10-band EQ, Nightcore / Slowed+Reverb, studio reverb, Exciter & limiter (Ctrl+E). Active: {AudioDsp.DisplayPresetName(s)}"), 58, 220);
-        if (Visible(dspRow.Y, dspRow.H))
-        {
-            var dLbl = L.T("Открыть студию…", "Open studio…");
-            var dw = UI.PillWidth(Th.Headphones, dLbl);
-            if (UI.Pill(UI.Id("set:dsp"), dspRow.Right - dw - 14, dspRow.Y + 12, 34, Th.Headphones, dLbl, out _, accent: s.AudioFxEnabled))
-                AudioStudioPanel.Show();
-        }
-        ToggleRow("scwave", L.T("Кругляшки комментариев на плеере (и волна в музыке)", "SoundCloud comment avatars on player bar (wave in Music Mode)"), s.SoundCloudWave, v => { s.SoundCloudWave = v; Shell.PushPlayerState(); },
-            L.T("В видео — аватарки комментариев над полоской плеера; в режиме «Только звук» — волна с отметкой самого громкого момента", "Comment avatars above the video seekbar; in Audio-Only mode, a waveform with the loudest-moment marker"));
-        ToggleRow("videobeat", L.T("Тряска видео под бит", "Video shake on the beat"), s.VideoBeatShake,
-            v => { if (s.VideoBeatShake != v) Shell.ToggleVideoBeatShake(); },
-            L.T("Лёгкий толчок изображения на ударах баса. Отключается и кнопкой «Видео в бит» под плеером.",
-                "Bass hits move the video image. Also toggle with Video beat below the player."));
-        ToggleRow("bassshake", L.T("Тряска под бас в режиме «Только звук»", "Bass-reactive shake in Audio-Only mode"), s.MusicBassShake, v => s.MusicBassShake = v,
-            L.T("Обложка, буквы заголовка, лайки, кругляшки на волне и кнопки независимо прыгают в такт музыке.", "Cover art, title letters, likes, waveform avatars and buttons bounce independently to the beat."));
-        ToggleRow("visuncap", L.T("Снять ограничение высоты визуализатора частот", "Remove frequency visualizer height limiter"), s.VisualizerUncapped, v => s.VisualizerUncapped = v,
-            L.T("Отключает авто-лимитер частот — столбики и волны пробивают потолок на максимум в такт громкости", "Disables the auto-limiter ceiling so frequency bars & waves shoot freely to full height"));
-        var vbRow = Row(L.T("Сила (высота) визуализатора частот", "Frequency visualizer height / boost"),
-            L.T("Чем выше значение, тем сильнее и выше вылетают частоты вверх (60% – 300%)", "Higher values push frequency bars & waves dramatically higher (60% – 300%)"), 56, 220);
-        if (Visible(vbRow.Y, vbRow.H))
-        {
-            float vx = vbRow.Right - 14;
-            var vpPlus = new R(vx - 30, vbRow.Y + 13, 30, 30);
-            Gfx.Fill(vpPlus, Th.A(0.10f), 15);
-            if (UI.IconButton(UI.Id("set:vb+"), vpPlus, Th.Add, 11)) { s.VisualizerBoost = Math.Clamp(MathF.Round((s.VisualizerBoost + 0.2f) * 10f) / 10f, 0.6f, 3.0f); Saved(); App.Invalidate(); }
-            vx -= 38;
-            var vbTxt = Gfx.Text($"{(int)MathF.Round(s.VisualizerBoost * 100)}%", 13, 600);
-            Gfx.Draw(vbTxt, vx - vbTxt.W, vbRow.Y + (vbRow.H - vbTxt.H) / 2, Th.Text);
-            vx -= vbTxt.W + 10;
-            var vpMinus = new R(vx - 30, vbRow.Y + 13, 30, 30);
-            Gfx.Fill(vpMinus, Th.A(0.10f), 15);
-            if (UI.IconButton(UI.Id("set:vb-"), vpMinus, "\uE738", 11)) { s.VisualizerBoost = Math.Clamp(MathF.Round((s.VisualizerBoost - 0.2f) * 10f) / 10f, 0.6f, 3.0f); Saved(); App.Invalidate(); }
-        }
-        ToggleRow("wheelvol", L.T("Колёсико мыши меняет громкость на видео и в музыке", "Mouse wheel adjusts volume over video & music"), s.WheelVolumeOnVideo, v => s.WheelVolumeOnVideo = v,
-            L.T("Работает над обычным видео, Shorts и сценой «Только звук». Выключено: колесо скроллит страницу (в Shorts листает ленту).", "Works over regular video, Shorts, and Audio-Only stage. Off: wheel scrolls the page (and flips Shorts)."));
-        ToggleRow("shiftframe", L.T("Shift + колёсико: покадровая прокрутка видео", "Shift + wheel: frame-by-frame scrubbing"), s.ShiftWheelFrameStep, v => s.ShiftWheelFrameStep = v,
-            L.T("Зажмите Shift и крутите колёсико над плеером, чтобы точно листать видео по одному кадру (счётчик кадров и мс)", "Hold Shift and scroll over the player to step frame by frame with frame counter & exact timestamp"));
-
-        bool routerOn = LinkRouter.IsSystemRouterActive();
-        var fbName = LinkRouter.FriendlyBrowserName(s.FallbackBrowserCmd);
-        var linkHint = routerOn
-            ? L.T($"Активно · ссылки YouTube из Telegram/Discord летят в FluxTube, остальные сайты → {fbName}", $"Active · YouTube links open in FluxTube, other sites → {fbName}")
-            : L.T($"Выберите FluxTube в браузерах по умолчанию — YouTube из Telegram/Discord откроется сразу здесь, а остальные сайты → {fbName}", $"Set FluxTube as default browser — YouTube links from Telegram/Discord open here, all other sites → {fbName}");
-        var linkRow = Row(L.T("Открывать ссылки YouTube из Telegram и Windows", "Open YouTube links from Telegram & Windows"), linkHint, 62, 240);
-        if (Visible(linkRow.Y, linkRow.H))
-        {
-            var lLbl = routerOn ? L.T("Настройки Windows…", "Windows settings…") : L.T("Включить перехват…", "Enable router…");
-            var lw = UI.PillWidth(Th.Link, lLbl);
-            if (UI.Pill(UI.Id("set:linkrouter"), linkRow.Right - lw - 14, linkRow.Y + 14, 34, Th.Link, lLbl, out _, accent: !routerOn))
-                LinkRouter.OpenDefaultAppsForFluxTube();
-        }
-        ToggleRow("clipyt", L.T("Автооткрытие скопированных ссылок YouTube", "Auto-open copied YouTube links"), s.AutoOpenCopiedYouTubeLinks, v => s.AutoOpenCopiedYouTubeLinks = v,
-            L.T("Работает без смены браузера: скопируйте ссылку YouTube в Telegram/Discord (ПКМ → Копировать ссылку) — FluxTube откроет её сразу", "Works without changing default browser: copy any YouTube link in Telegram/Discord and FluxTube opens it immediately"));
-
+    private void DrawCatFeeds(AppSettings s)
+    {
         var sbAdsHint = ShortsAdBlocker.BlockedSessionCount > 0
             ? L.T($"Рекламные слоты, платные промо, erid/«Реклама», SponsorBlock и казино/промокоды · Скрыто за сессию: {ShortsAdBlocker.BlockedSessionCount}",
                   $"Ad slots, paid promos, SponsorBlock full-sponsor & affiliate spam · Blocked this session: {ShortsAdBlocker.BlockedSessionCount}")
@@ -1033,10 +1274,6 @@ public sealed class SettingsPage : IPage
             }
         }
 
-        ToggleRow("audio8d", L.T("8D Аудио и реверберация в плеере", "8D Audio & Reverb in player"), s.PlayerAudio8D, v => { s.PlayerAudio8D = v; BgPlayers.ApplyAudioDsp(); }, L.T("Плавный 8D-эффект вращения звука и глубокая реверберация на видео и музыку (включается на лету)", "Smooth 8D spatial orbit and rich hall reverb on video & music (toggles live)"));
-        ToggleRow("audioonly", L.T("Режим «Только звук» (волны вместо видео, 0% GPU)", "Audio-only mode (visualizer, 0% GPU)"), s.AudioOnlyMode, _ => Shell.ToggleAudioOnlyMode(), L.T("Полностью отключает декодирование видео и показывает живые аудиоволны поверх обложки", "Disables video decoding completely and renders a live audio visualizer over cover art"));
-        ToggleRow("suspvid", L.T("Не декодировать видео при сворачивании и в фоне", "Suspend video decode when minimized/hidden"), s.AutoSuspendVideoWhenHidden, v => s.AutoSuspendVideoWhenHidden = v, L.T("Когда окно свёрнуто или открыта другая вкладка, видео не рендерится (0% GPU), звук продолжает играть", "Suspends video decoding (0% GPU) when minimized or on another tab while audio continues"));
-        ToggleRow("shov", L.T("Подпись Shorts поверх видео при наведении", "Shorts title overlay on hover"), s.ShortsInfoOverlay, v => { s.ShortsInfoOverlay = v; Shell.PushPlayerState(); }, L.T("Включено: когда панель Shorts скрыта, канал и название появляются поверх видео при наведении.", "On: when the Shorts side panel is hidden, channel & title appear over the video on hover."));
         ToggleRow("sb", "SponsorBlock", s.SponsorBlock, v => s.SponsorBlock = v, L.T("Пропускать рекламные вставки авторов (выделяются жирной зелёной полосой на таймлайне)", "Auto-skip creator sponsor segments (highlighted in green on the timeline)"));
         var cr = Row(L.T("Что пропускать", "Categories to skip"), null, 50, 560);
         if (Visible(cr.Y, cr.H))
@@ -1056,14 +1293,12 @@ public sealed class SettingsPage : IPage
                 cx -= 6;
             }
         }
-        ToggleRow("rmb", L.T("Правая кнопка мыши ставит паузу", "Right-click pauses video"), s.RightClickPause, v => { s.RightClickPause = v; Shell.PushPlayerState(); }, L.T("Выключено: правая кнопка по видео открывает меню", "Off: right-clicking the video opens the context menu"));
+
         ToggleRow("rd", L.T("Показывать дизлайки", "Show dislikes"), s.ReturnDislikes, v => s.ReturnDislikes = v, L.T("Return YouTube Dislike (в обычных видео и Shorts)", "Return YouTube Dislike (in videos & Shorts)"));
         ToggleRow("hs", L.T("Скрывать Shorts в лентах", "Hide Shorts in feeds"), s.HideShorts, v => s.HideShorts = v);
         ToggleRow("mw", L.T("Отмечать просмотренное в истории YouTube", "Mark watched in YouTube history"), s.MarkWatched, v => s.MarkWatched = v, L.T("Рекомендации учитывают ваши просмотры", "Keeps YouTube recommendations synced with your watches"));
-        ToggleRow("ap", L.T("Автовоспроизведение следующего", "Autoplay next video"), s.Autoplay, v => s.Autoplay = v);
-        ToggleRow("tabplay", L.T("Автостарт видео при открытии вкладки", "Autoplay video when switching tabs"), s.AutoPlayOpenedTabs, v => s.AutoPlayOpenedTabs = v, L.T("Выключено: открытые в фоне и поставленные на паузу вкладки остаются на паузе при переключении", "Off: background or paused tabs stay paused when you switch to them"));
 
-        Section(L.T("Поиск", "Search"));
+        Section(L.T("Поиск и скрытые каналы", "Search & Hidden Channels"));
         ToggleRow("strict", L.T("Только по теме", "On-topic only"), s.SearchStrict, v => s.SearchStrict = v, L.T("В выдаче остаются видео, где слова запроса есть в названии или у канала", "Keeps only videos matching your query words in the title or channel name"));
         var br = Row(L.T("Скрытые каналы", "Hidden channels"),
             s.BlockedChannels.Length == 0 ? L.T("Скрыть канал можно из меню любого видео (правый клик)", "Hide any channel via right-click menu on a video")
@@ -1075,7 +1310,26 @@ public sealed class SettingsPage : IPage
             if (UI.Pill(UI.Id("set:unblock"), br.Right - bw - 14, br.Y + 12, 34, null, ubLbl, out _)) { s.BlockedChannels = []; Saved(); }
         }
 
-        Section(L.T("Загрузки", "Downloads"));
+        Section(L.T("Перехват ссылок YouTube", "YouTube Link Routing"));
+        bool routerOn = LinkRouter.IsSystemRouterActive();
+        var fbName = LinkRouter.FriendlyBrowserName(s.FallbackBrowserCmd);
+        var linkHint = routerOn
+            ? L.T($"Активно · ссылки YouTube из Telegram/Discord летят в FluxTube, остальные сайты → {fbName}", $"Active · YouTube links open in FluxTube, other sites → {fbName}")
+            : L.T($"Выберите FluxTube в браузерах по умолчанию — YouTube из Telegram/Discord откроется сразу здесь, а остальные сайты → {fbName}", $"Set FluxTube as default browser — YouTube links from Telegram/Discord open here, all other sites → {fbName}");
+        var linkRow = Row(L.T("Открывать ссылки YouTube из Telegram и Windows", "Open YouTube links from Telegram & Windows"), linkHint, 62, 240);
+        if (Visible(linkRow.Y, linkRow.H))
+        {
+            var lLbl = routerOn ? L.T("Настройки Windows…", "Windows settings…") : L.T("Включить перехват…", "Enable router…");
+            var lw = UI.PillWidth(Th.Link, lLbl);
+            if (UI.Pill(UI.Id("set:linkrouter"), linkRow.Right - lw - 14, linkRow.Y + 14, 34, Th.Link, lLbl, out _, accent: !routerOn))
+                LinkRouter.OpenDefaultAppsForFluxTube();
+        }
+        ToggleRow("clipyt", L.T("Автооткрытие скопированных ссылок YouTube", "Auto-open copied YouTube links"), s.AutoOpenCopiedYouTubeLinks, v => s.AutoOpenCopiedYouTubeLinks = v,
+            L.T("Работает без смены браузера: скопируйте ссылку YouTube в Telegram/Discord (ПКМ → Копировать ссылку) — FluxTube откроет её сразу", "Works without changing default browser: copy any YouTube link in Telegram/Discord and FluxTube opens it immediately"));
+    }
+
+    private void DrawCatDownloads(AppSettings s)
+    {
         var dr = Row(L.T("Папка", "Folder"), s.DownloadDir, 58, 240);
         if (Visible(dr.Y, dr.H))
         {
@@ -1121,8 +1375,10 @@ public sealed class SettingsPage : IPage
                 ThreadPool.QueueUserWorkItem(_ => { MediaCache.Clear(); _cacheAt = 0; App.WakeUi(); });
         }
         ToggleRow("qs", L.T("Быстрый старт нового видео", "Instant video quick-start"), s.QuickStart, v => s.QuickStart = v, L.T("Прямой запрос потока без ожидания yt-dlp", "Direct stream lookup without waiting for yt-dlp"));
+    }
 
-        Section(L.T("Сеть", "Network"));
+    private void DrawCatSystem(AppSettings s)
+    {
         ToggleRow("imp", L.T("Отпечаток Chrome при загрузке с других сайтов", "Chrome fingerprint for external sites"), s.Impersonate, v => s.Impersonate = v, L.T("TLS и HTTP/2 как у настоящего браузера (curl_cffi)", "Browser-like TLS and HTTP/2 via curl_cffi"));
         EditInRow(_proxy, Row(L.T("Прокси", "Proxy"), L.T("Пусто — использовать прокси Windows, если он включён", "Leave blank to use Windows system proxy when enabled"), 58, 410), 380);
         var route = string.IsNullOrWhiteSpace(s.Proxy)
@@ -1207,8 +1463,5 @@ public sealed class SettingsPage : IPage
                 $"Frame {App.LastFrameMs:0.00} ms · RAM {proc.WorkingSet64 >> 20} MB · GPU thumbs {Images.GpuBytes >> 20} MB");
         }
         if (Visible(_y + 10, 20)) Gfx.Draw(_stats, _x, _y + 10, 12, Th.Dim);
-        var needH = _y + 50 + scroll - r.Y;
-        if (MathF.Abs(needH - _contentH) > 1f) { _contentH = needH; UI.Animate(); }
-        UI.EndScroll();
     }
 }

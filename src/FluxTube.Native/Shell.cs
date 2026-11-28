@@ -1171,6 +1171,28 @@ public static class Shell
         SetMainVolume((int)Math.Round(P.Volume) + delta, instant: false);
     }
 
+    /// <summary>Adjusts the main player's playback speed in clean 0.25× steps (0.25×..4×) with OSD/toast feedback.</summary>
+    public static void AdjustMainSpeed(float wheelDelta)
+    {
+        if (!P.IsReady || !P.HasMedia || MathF.Abs(wheelDelta) < 0.01f) return;
+        double cur = P.Speed > 0.05 ? P.Speed : 1.0;
+        double next = wheelDelta > 0
+            ? Math.Floor(cur * 4.0 + 1e-6) / 4.0 + 0.25
+            : Math.Ceiling(cur * 4.0 - 1e-6) / 4.0 - 0.25;
+        next = Math.Clamp(Math.Round(next * 100.0) / 100.0, 0.25, 4.0);
+        if (Math.Abs(next - cur) < 0.001) return;
+        P.SetSpeed(next);
+        var label = Math.Abs(next - 1.0) < 0.01 ? "1×" : $"{next.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}×";
+        if (AppSettings.Current.AudioOnlyMode && !Pip.Active)
+            Toast($"{L.T("Скорость", "Speed")}: {label}", Th.Brand, 1100);
+        else
+            P.ShowText($"{L.T("Скорость", "Speed")}: {label}", 1000);
+        var now = Environment.TickCount64;
+        if (now - _lastVolSfxAt >= 65) { _lastVolSfxAt = now; Sfx.Tick(); }
+        PushPlayerState();
+        App.Invalidate();
+    }
+
     /// <summary>Sets the main player's volume (0..150%), updates settings &amp; tab override, and plays scaled SFX.</summary>
     public static void SetMainVolume(int vol, bool instant = true)
     {
@@ -1219,6 +1241,8 @@ public static class Shell
         P.FrameSampled += () => { Themes.SyncAdaptiveFromOpenVideo(); App.WakeUi(); };
         P.DurationChanged += _ => PushPlayerState();
         P.SpeedChanged += _ => { PushPlayerState(); App.Invalidate(); };
+        P.VideoParamsChanged += () => { PushPlayerState(); App.Invalidate(); };
+        QuickStream.QualitiesUpdated += vid => { if (T.Current?.VideoId == vid) App.Post(() => { PushPlayerState(); App.Invalidate(); }); };
         P.Message += OnPlayerMessage;
         P.VolumeChanged += v =>
         {
@@ -1637,13 +1661,45 @@ public static class Shell
         else _ = warm.ContinueWith(_ => App.Post(StartNow));
     }
 
+    /// <summary>Returns the real active playing quality label (e.g. "4K60", "1080p") instead of a hardcoded preset.</summary>
+    public static string CurrentQualityLabel(string? videoId = null)
+    {
+        var vid = videoId ?? T.Current?.VideoId;
+        var avail = !string.IsNullOrEmpty(vid) ? QuickStream.QualitiesOf(vid) : null;
+        if (P.HasActiveVideo && (vid == null || P.CurrentVideoId == vid) && (P.VideoWidth > 0 || P.VideoHeight > 0))
+        {
+            int liveTier = QuickStream.NormalizeTierHeight(P.VideoWidth, P.VideoHeight, null);
+            if (liveTier >= 100)
+            {
+                var matched = avail?.FirstOrDefault(a => a.Height == liveTier);
+                if (matched != null) return matched.ShortLabel;
+                return liveTier switch
+                {
+                    >= 4320 => "8K",
+                    >= 2160 => "4K",
+                    >= 1440 => "2K",
+                    _ => $"{liveTier}p",
+                };
+            }
+        }
+        var pq = AppSettings.Current.PlayerQuality;
+        if (pq == "best")
+            return avail is { Count: > 0 } ? avail[0].ShortLabel : L.T("Макс", "Max");
+        if (avail is { Count: > 0 } && int.TryParse(pq, out var cap))
+        {
+            var eff = avail.FirstOrDefault(a => a.Height <= cap) ?? avail[^1];
+            return eff.ShortLabel;
+        }
+        return Cards.QualityName(pq);
+    }
+
     /// <summary>Tells the player's controls what only the app knows: is there a next video, quality, speed, title, sponsor segments.</summary>
     public static void PushPlayerState()
     {
         if (!P.IsReady) return;
         var w = _cur as WatchPage;
         var sp = _cur as ShortsPage;
-        var q = AppSettings.Current.PlayerQuality == "best" ? L.T("Макс", "Max") : Cards.QualityName(AppSettings.Current.PlayerQuality);
+        var q = T.IsLocal ? "" : CurrentQualityLabel(T.Current?.VideoId);
         var segs = new System.Text.Json.Nodes.JsonArray();
         foreach (var s in T.Segments)
             segs.Add(new System.Text.Json.Nodes.JsonArray(

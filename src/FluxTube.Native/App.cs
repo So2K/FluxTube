@@ -110,6 +110,12 @@ public static unsafe class App
     {
         if (args.Contains("--test-loopback")) return AudioAnalyzer.SelfTestProcessLoopback();
         if (args.Contains("--self-test")) return Gfx.RunGpuSelfTest();
+        if (args.Contains("--test-drag-source"))
+        {
+            int idx = Array.IndexOf(args, "--test-drag-source");
+            string? path = idx + 1 < args.Length ? args[idx + 1] : null;
+            return FileDragSource.SelfTest(path);
+        }
         Mute = args.Contains("--mute");
         NoActivate = args.Contains("--noactivate");
         Bench = args.Contains("--bench");
@@ -311,6 +317,20 @@ public static unsafe class App
     private static double _sumDraw, _sumFlush, _sumUp;
     private static int _lastMouseRawX = int.MinValue, _lastMouseRawY = int.MinValue;
     public static void ResetBench() { _frameMs.Clear(); _sumDraw = _sumFlush = _sumUp = 0; Gfx.TextDrawMs = 0; Gfx.TextDraws = 0; }
+
+    public static void SyncCursorFromScreen()
+    {
+        if (Hwnd == 0) return;
+        W.POINT pt;
+        if (W.GetCursorPos(&pt) && W.ScreenToClient(Hwnd, &pt))
+        {
+            _lastMouseRawX = pt.X;
+            _lastMouseRawY = pt.Y;
+            float sc = MathF.Max(0.5f, Gfx.Scale);
+            UI.MX = pt.X / sc;
+            UI.MY = pt.Y / sc;
+        }
+    }
 
     private static bool UpdateMouse(nint l)
     {
@@ -534,16 +554,27 @@ public static unsafe class App
                         Shell.StepVideoFrame(delta);
                         return 0;
                     }
-                    if (Shell.OverMusicStage(UI.MX, UI.MY) && AppSettings.Current.WheelVolumeOnVideo && !Shell.AnyModalOpen)
+                    var wheelAct = AppSettings.Current.EffectiveVideoWheelAction;
+                    if (Shell.OverMusicStage(UI.MX, UI.MY) && !Shell.AnyModalOpen && wheelAct != "scroll")
                     {
-                        int curVol = MpvPlayer.Instance.Muted ? 0 : (int)Math.Round(MpvPlayer.Instance.Volume);
-                        Shell.SetMusicVolume(curVol + (delta > 0 ? 5 : -5));
+                        if (wheelAct == "volume")
+                        {
+                            int curVol = MpvPlayer.Instance.Muted ? 0 : (int)Math.Round(MpvPlayer.Instance.Volume);
+                            Shell.SetMusicVolume(curVol + (delta > 0 ? 5 : -5));
+                        }
+                        else if (wheelAct == "speed")
+                            Shell.AdjustMainSpeed(delta);
                         Invalidate();
                     }
-                    else if (Shell.OverVideo(UI.MX, UI.MY) && AppSettings.Current.WheelVolumeOnVideo && !Shell.AnyModalOpen)
+                    else if (Shell.OverVideo(UI.MX, UI.MY) && !Shell.AnyModalOpen && wheelAct != "scroll")
                     {
-                        if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage spVol) spVol.AdjustVolume(delta > 0 ? 5 : -5);
-                        else Shell.AdjustMainVolume(delta > 0 ? 5 : -5);
+                        if (wheelAct == "volume")
+                        {
+                            if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage spVol) spVol.AdjustVolume(delta > 0 ? 5 : -5);
+                            else Shell.AdjustMainVolume(delta > 0 ? 5 : -5);
+                        }
+                        else if (wheelAct == "speed")
+                            Shell.AdjustMainSpeed(delta);
                     }
                     else if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage sp && Shell.OverVideo(UI.MX, UI.MY))
                         sp.Step(delta > 0 ? -1 : 1);
@@ -852,12 +883,18 @@ internal static unsafe class VideoHost
                     Shell.StepVideoFrame(delta);
                     return 0;
                 }
-                // Respect WheelVolumeOnVideo consistently across BOTH horizontal videos AND vertical Shorts!
+                // Respect EffectiveVideoWheelAction ("scroll" / "volume" / "speed") across BOTH horizontal videos AND vertical Shorts!
                 // Scrolling outside the vertical Shorts video (left/right stage margins) still flips Shorts.
-                if (AppSettings.Current.WheelVolumeOnVideo)
+                var wheelAct = AppSettings.Current.EffectiveVideoWheelAction;
+                if (wheelAct == "volume")
                 {
                     if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage spVol) spVol.AdjustVolume(delta > 0 ? 5 : -5);
                     else Shell.AdjustMainVolume(delta > 0 ? 5 : -5);
+                    return 0;
+                }
+                if (wheelAct == "speed")
+                {
+                    Shell.AdjustMainSpeed(delta);
                     return 0;
                 }
                 if (!Pip.Active && Shell.Current is FluxTube.Pages.ShortsPage sp)
@@ -867,6 +904,12 @@ internal static unsafe class VideoHost
                 }
                 if (!Pip.Active && !Shell.IsFullscreen)
                 {
+                    // Keep UI.MX/UI.MY synced to the cursor over VideoHost so WatchPage's scroll container always claims the wheel!
+                    var p = new W.POINT { X = W.LoWord(l), Y = W.HiWord(l) };
+                    W.ScreenToClient(App.Hwnd, &p);
+                    UI.MX = p.X / Gfx.Scale;
+                    UI.MY = p.Y / Gfx.Scale;
+                    UI.LastInput = Environment.TickCount64;
                     UI.Wheel += delta;
                     App.Invalidate();
                 }

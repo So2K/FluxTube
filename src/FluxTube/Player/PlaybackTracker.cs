@@ -607,8 +607,8 @@ public sealed class PlaybackTracker
                     if (CurrentSource == "shorts" && dur > 2 && dest >= dur - 1.2) dest = 0.0;
                     else if (dur > 2 && dest >= dur - 0.4) dest = Math.Max(0, dur - 0.3);
                     _lastPos = dest;
-                    // Keyframe-aligned seek avoids D3D11VA frozen-picture-while-audio-plays on VP9/AV1 sponsor jumps
-                    _p.SeekKeyframe(dest);
+                    // Exact HR-seek (with hr-seek-framedrop=yes) keeps video & audio locked in sync on sponsor skips
+                    _p.SeekAbsolute(dest);
                     _p.Command("script-message-to", "fluxosc", "flux-skipped",
                         s.Start.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
                         s.Category ?? "sponsor");
@@ -628,7 +628,7 @@ public sealed class PlaybackTracker
                 _skipped.Add(i); // keep marked as skipped so OnTime never re-skips it
         }
         _lastPos = Math.Max(0, startSeconds);
-        _p.SeekKeyframe(_lastPos);
+        _p.SeekAbsolute(_lastPos);
     }
 
     /// <summary>When the user manually clicks/scrubs directly into a SponsorBlock ad segment, let them watch it without auto-skipping.</summary>

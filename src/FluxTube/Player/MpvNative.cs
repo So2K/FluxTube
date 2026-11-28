@@ -71,6 +71,7 @@ internal static partial class MpvNative
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial int mpv_set_property_string(IntPtr ctx, string name, string data);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial int mpv_get_property(IntPtr ctx, string name, Format format, out double data);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial int mpv_get_property(IntPtr ctx, string name, Format format, out long data);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial int mpv_get_property(IntPtr ctx, string name, Format format, out int data);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial IntPtr mpv_get_property_string(IntPtr ctx, string name);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] public static partial int mpv_observe_property(IntPtr ctx, ulong userdata, string name, Format format);
     [LibraryImport(Lib)] public static partial int mpv_command(IntPtr ctx, IntPtr[] args);

@@ -368,6 +368,24 @@ public sealed class Resolver
             if (p.ExitCode != 0 || json.Length == 0) return null;
             var info = JsonNode.Parse(json)!;
             var n = new JsonObject { ["title"] = info.S("title"), ["duration"] = info["duration"]?.DeepClone() };
+            if (info["formats"] is JsonArray allFmts)
+            {
+                var qList = new List<QuickStream.VideoQualityOption>();
+                foreach (var f in allFmts)
+                {
+                    var vc = f.S("vcodec");
+                    if (string.IsNullOrEmpty(vc) || vc == "none") continue;
+                    int fw = (int)Long(f!, "width"), fh = (int)Long(f!, "height");
+                    var lbl = f.S("format_note");
+                    int tier = QuickStream.NormalizeTierHeight(fw, fh, lbl);
+                    if (tier < 100) continue;
+                    int fps = (int)Math.Round(f?["fps"]?.GetValue<double>() ?? 0);
+                    bool hdr = (f.S("dynamic_range")?.Contains("HDR", StringComparison.OrdinalIgnoreCase) == true)
+                        || (lbl?.Contains("HDR", StringComparison.OrdinalIgnoreCase) == true);
+                    qList.Add(new QuickStream.VideoQualityOption(tier, fps, hdr));
+                }
+                if (qList.Count > 0) QuickStream.SetQualities(id, qList);
+            }
             if (info["requested_formats"] is JsonArray rf && rf.Count > 0)
             {
                 n["video"] = rf[0].S("url");
@@ -392,6 +410,22 @@ public sealed class Resolver
 
     private static StreamInfo? ToStream(string id, JsonNode n)
     {
+        if (n["qualities"] is JsonArray qArr && qArr.Count > 0)
+        {
+            var qList = new List<QuickStream.VideoQualityOption>();
+            foreach (var q in qArr)
+            {
+                if (q == null) continue;
+                int fw = (int)Long(q, "w"), fh = (int)Long(q, "h");
+                var lbl = q.S("label");
+                int tier = QuickStream.NormalizeTierHeight(fw, fh, lbl);
+                if (tier < 100) continue;
+                int fps = (int)Long(q, "fps");
+                bool hdr = q["hdr"] is JsonValue hv && hv.TryGetValue<bool>(out var hb) && hb;
+                qList.Add(new QuickStream.VideoQualityOption(tier, fps, hdr));
+            }
+            if (qList.Count > 0) QuickStream.SetQualities(id, qList);
+        }
         var video = n.S("video");
         if (video == null) return null;
         var headers = new Dictionary<string, string>();

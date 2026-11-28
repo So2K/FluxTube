@@ -211,6 +211,11 @@ internal static unsafe class DropTarget
     {
         try
         {
+            if (FileDragSource.IsDraggingOut)
+            {
+                if (pdwEffect != null) *pdwEffect = DROPEFFECT_NONE;
+                return S_OK;
+            }
             var obj = (DropObj*)self;
             var payload = ExtractPayload(pDataObj);
             if (string.IsNullOrWhiteSpace(payload))
@@ -239,7 +244,7 @@ internal static unsafe class DropTarget
     {
         try
         {
-            if (!IsDragging || string.IsNullOrWhiteSpace(_dragPayload))
+            if (FileDragSource.IsDraggingOut || !IsDragging || string.IsNullOrWhiteSpace(_dragPayload))
             {
                 if (pdwEffect != null) *pdwEffect = DROPEFFECT_NONE;
                 return S_OK;
@@ -279,6 +284,11 @@ internal static unsafe class DropTarget
     {
         try
         {
+            if (FileDragSource.IsDraggingOut)
+            {
+                if (pdwEffect != null) *pdwEffect = DROPEFFECT_NONE;
+                return S_OK;
+            }
             UpdatePoint(ptPacked, grfKeyState);
             var payload = ExtractPayload(pDataObj) ?? _dragPayload;
             bool newTab = DragToNewTab;

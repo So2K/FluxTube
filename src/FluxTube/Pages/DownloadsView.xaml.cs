@@ -63,6 +63,30 @@ public sealed partial class DownloadsView : UserControl, INavPage
         if (e.ClickedItem is DownloadItem d && d.IsDone) Play(d);
     }
 
+    private void List_DragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        var paths = e.Items.OfType<DownloadItem>()
+            .Where(d => d.IsDone && !string.IsNullOrEmpty(d.File) && File.Exists(d.File))
+            .Select(d => d.File!)
+            .ToList();
+        if (paths.Count == 0) { e.Cancel = true; return; }
+        e.Data.RequestedOperation = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy;
+        e.Data.SetDataProvider(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems, async req =>
+        {
+            var def = req.GetDeferral();
+            try
+            {
+                var files = new List<Windows.Storage.IStorageItem>(paths.Count);
+                foreach (var p in paths)
+                {
+                    try { files.Add(await Windows.Storage.StorageFile.GetFileFromPathAsync(p)); } catch { }
+                }
+                if (files.Count > 0) req.SetData(files);
+            }
+            finally { def.Complete(); }
+        });
+    }
+
     private void Play_Click(object sender, RoutedEventArgs e) => Play(Of(sender));
 
     private static void Play(DownloadItem d)

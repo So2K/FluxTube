@@ -118,6 +118,7 @@ internal static unsafe partial class W
 
     [LibraryImport("kernel32.dll")] public static partial nint GetModuleHandleW(nint name);
     [LibraryImport("kernel32.dll")] public static partial nint GlobalAlloc(uint flags, nuint bytes);
+    [LibraryImport("kernel32.dll")] public static partial nint GlobalFree(nint mem);
     [LibraryImport("kernel32.dll")] public static partial nint GlobalLock(nint mem);
     [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GlobalUnlock(nint mem);
     [LibraryImport("kernel32.dll")] public static partial nuint GlobalSize(nint mem);
@@ -126,6 +127,7 @@ internal static unsafe partial class W
     [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial nint CreateFontW(int h, int w, int esc, int orient, int weight, uint italic, uint underline, uint strike, uint charset, uint outp, uint clip, uint quality, uint pitch, string face);
     [LibraryImport("gdi32.dll")] public static partial nint CreateSolidBrush(uint color);
+    [LibraryImport("gdi32.dll")] public static partial int GetObjectW(nint obj, int cb, void* pv);
     [LibraryImport("gdi32.dll")] public static partial nint CreateRectRgn(int l, int t, int r, int b);
     [LibraryImport("gdi32.dll")] public static partial int CombineRgn(nint dst, nint a, nint b, int mode);
     [LibraryImport("gdi32.dll")] public static partial nint CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
@@ -151,6 +153,9 @@ internal static unsafe partial class W
     [LibraryImport("uxtheme.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial int SetWindowTheme(nint h, string? app, string? ids);
     [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial nint ShellExecuteW(nint h, string? op, string file, string? args, string? dir, int show);
     [LibraryImport("shell32.dll")] public static partial uint DragQueryFileW(nint hDrop, uint iFile, char* lpszFile, uint cch);
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial int SHParseDisplayName(string pszName, nint pbc, void** ppidl, uint sfgaoIn, uint* psfgaoOut);
+    [LibraryImport("shell32.dll")] public static partial int SHBindToParent(void* pidl, Guid* riid, void** ppv, void** ppidlLast);
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial int SHCreateItemFromParsingName(string pszPath, nint pbc, Guid* riid, void** ppv);
     [LibraryImport("ole32.dll")] public static partial int CoInitializeEx(nint reserved, uint coinit);
     [LibraryImport("ole32.dll")] public static partial void CoUninitialize();
     [LibraryImport("ole32.dll")] public static partial int CoCreateInstance(Guid* rclsid, nint pUnkOuter, uint dwClsContext, Guid* riid, void** ppv);
@@ -159,6 +164,7 @@ internal static unsafe partial class W
     [LibraryImport("ole32.dll")] public static partial void OleUninitialize();
     [LibraryImport("ole32.dll")] public static partial int RegisterDragDrop(nint hwnd, nint dropTarget);
     [LibraryImport("ole32.dll")] public static partial int RevokeDragDrop(nint hwnd);
+    [LibraryImport("ole32.dll")] public static partial int DoDragDrop(void* pDataObj, void* pDropSource, uint dwOKEffects, uint* pdwEffect);
     [LibraryImport("ole32.dll")] public static partial void ReleaseStgMedium(void* pmedium);
 
     public static int LoWord(nint l) => (short)(l.ToInt64() & 0xFFFF);
@@ -183,6 +189,41 @@ internal static unsafe partial class W
         GlobalUnlock(mem);
         SetClipboardData(13 /*CF_UNICODETEXT*/, mem);
         CloseClipboard();
+    }
+
+    public static bool SetClipboardFile(nint owner, string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return false;
+        var full = Path.GetFullPath(filePath);
+        for (int attempt = 0; !OpenClipboard(owner); attempt++)
+        {
+            if (attempt >= 8) { Services.Paths.Log("clipboard is busy, file not copied"); return false; }
+            Thread.Sleep(25);
+        }
+        try
+        {
+            EmptyClipboard();
+            // DROPFILES header (20 bytes) + UTF-16LE path + double NUL terminator
+            const int headerBytes = 20;
+            nuint totalBytes = (nuint)(headerBytes + (full.Length + 2) * 2);
+            var mem = GlobalAlloc(0x0042 /*GMEM_MOVEABLE | GMEM_ZEROINIT*/, totalBytes);
+            if (mem == 0) return false;
+            var p = (byte*)GlobalLock(mem);
+            if (p == null) { GlobalFree(mem); return false; }
+            try
+            {
+                *(uint*)p = headerBytes;        // pFiles offset
+                *(uint*)(p + 16) = 1;           // fWide = TRUE
+                var dst = (char*)(p + headerBytes);
+                full.AsSpan().CopyTo(new Span<char>(dst, full.Length));
+                dst[full.Length] = '\0';
+                dst[full.Length + 1] = '\0';
+            }
+            finally { GlobalUnlock(mem); }
+            if (SetClipboardData(15 /*CF_HDROP*/, mem) == 0) { GlobalFree(mem); return false; }
+            return true;
+        }
+        finally { CloseClipboard(); }
     }
 
     public static string? GetClipboardText(nint owner, int maxChars = 16384)

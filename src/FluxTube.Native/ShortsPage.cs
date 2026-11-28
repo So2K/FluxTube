@@ -845,8 +845,14 @@ public sealed class ShortsPage : IPage
             }
             if (UI.Wheel != 0)
             {
-                if (UI.Hover(video) && W.KeyDown(W.VK_SHIFT) && AppSettings.Current.ShiftWheelFrameStep)
-                    Shell.StepVideoFrame(UI.Wheel);
+                if (UI.Hover(video))
+                {
+                    var wa = AppSettings.Current.EffectiveVideoWheelAction;
+                    if (W.KeyDown(W.VK_SHIFT) && AppSettings.Current.ShiftWheelFrameStep) Shell.StepVideoFrame(UI.Wheel);
+                    else if (wa == "volume") AdjustVolume(UI.Wheel > 0 ? 5 : -5);
+                    else if (wa == "speed") Shell.AdjustMainSpeed(UI.Wheel);
+                    else Step(UI.Wheel > 0 ? -1 : 1);
+                }
                 else if (UI.Hover(r))
                     Step(UI.Wheel > 0 ? -1 : 1);
                 UI.Wheel = 0;
@@ -1107,8 +1113,10 @@ public sealed class ShortsPage : IPage
         {
             if (UI.Hover(video))
             {
+                var wa = AppSettings.Current.EffectiveVideoWheelAction;
                 if (W.KeyDown(W.VK_SHIFT) && AppSettings.Current.ShiftWheelFrameStep) Shell.StepVideoFrame(UI.Wheel);
-                else if (AppSettings.Current.WheelVolumeOnVideo) AdjustVolume(UI.Wheel > 0 ? 5 : -5);
+                else if (wa == "volume") AdjustVolume(UI.Wheel > 0 ? 5 : -5);
+                else if (wa == "speed") Shell.AdjustMainSpeed(UI.Wheel);
                 else Step(UI.Wheel > 0 ? -1 : 1);
                 UI.Wheel = 0;
             }

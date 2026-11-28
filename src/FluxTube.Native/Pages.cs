@@ -53,6 +53,7 @@ public static class Cards
     {
         "best" => L.T("Максимальное", "Best"),
         "audio" => L.T("Только аудио (m4a)", "Audio only (m4a)"),
+        "4320" => "8K (4320p)",
         "2160" => "4K (2160p)",
         "1440" => "2K (1440p)",
         _ => q + "p",
@@ -2886,7 +2887,7 @@ public sealed class WatchPage : IPage
                 if (!UI.Down) _musicVolumeDrag = false;
             }
             if (UI.Hover(volumeHit)) UI.Hand();
-            if (UI.Wheel != 0 && UI.Hover(barR))
+            if (UI.Wheel != 0 && UI.Hover(volPill))
             {
                 Shell.SetMusicVolume(volume + (UI.Wheel > 0 ? 5 : -5));
                 UI.Wheel = 0;
@@ -3667,8 +3668,23 @@ public sealed class WatchPage : IPage
     private void DownloadMenu()
     {
         var v = Full;
+        var avail = QuickStream.QualitiesOf(Video.VideoId);
         var items = new List<MenuItem> { new(L.T("Скачать (", "Download (") + Cards.QualityName(AppSettings.Current.DownloadQuality) + ")", () => Cards.Download(v, null), icon: Th.Download), MenuItem.Sep };
-        items.AddRange(AppSettings.Qualities.Select(q => new MenuItem(Cards.QualityName(q), () => Cards.Download(v, q), icon: Th.Quality)));
+        if (avail != null && avail.Count > 0)
+        {
+            items.Add(new(L.T($"Максимальное ({avail[0].ShortLabel})", $"Best ({avail[0].ShortLabel})"), () => Cards.Download(v, "best"), icon: Th.Quality));
+            foreach (var opt in avail)
+            {
+                var k = opt.Key;
+                items.Add(new(opt.MenuLabel, () => Cards.Download(v, k), icon: Th.Quality));
+            }
+            items.Add(MenuItem.Sep);
+            items.Add(new(Cards.QualityName("audio"), () => Cards.Download(v, "audio"), icon: Th.Headphones));
+        }
+        else
+        {
+            items.AddRange(AppSettings.Qualities.Select(q => new MenuItem(Cards.QualityName(q), () => Cards.Download(v, q), icon: Th.Quality)));
+        }
         Menus.Popup(items);
     }
 
@@ -3683,11 +3699,31 @@ public sealed class WatchPage : IPage
         Menus.Popup(items);
     }
 
+    private bool _qualityFetchTried;
+
     public void QualityMenu()
     {
         var s = AppSettings.Current;
-        var items = new List<MenuItem> { MenuItem.Title(L.T("Качество видео", "Video quality")) };
-        items.AddRange(AppSettings.Qualities.Where(q => q != "audio").Select(q => new MenuItem(Cards.QualityName(q), () =>
+        var vid = Video.VideoId;
+        var avail = QuickStream.QualitiesOf(vid);
+        if ((avail == null || avail.Count == 0) && !_qualityFetchTried && !PlaybackTracker.Instance.IsLocal)
+        {
+            _qualityFetchTried = true;
+            Shell.Toast(L.T("Загружаю доступные качества…", "Loading available qualities…"), null, 1500);
+            _ = QuickStream.EnsureQualitiesAsync(vid).ContinueWith(_ => App.Post(() =>
+            {
+                if (Shell.Current != this || Video.VideoId != vid) return;
+                QualityMenu();
+            }));
+            return;
+        }
+
+        var mpv = MpvPlayer.Instance;
+        int liveTier = (mpv.CurrentVideoId == vid && mpv.HasActiveVideo)
+            ? QuickStream.NormalizeTierHeight(mpv.VideoWidth, mpv.VideoHeight, null)
+            : 0;
+
+        void Pick(string q)
         {
             s.PlayerQuality = q;
             s.Save();
@@ -3696,7 +3732,43 @@ public sealed class WatchPage : IPage
             QuickStream.Invalidate();
             PlaybackTracker.Instance.Flush();
             Shell.Play(Video, _source); // same position, new format
-        }, null, q == s.PlayerQuality, icon: Th.Quality)));
+        }
+
+        var items = new List<MenuItem> { MenuItem.Title(L.T("Качество видео", "Video quality")) };
+        if (avail != null && avail.Count > 0)
+        {
+            var top = avail[0];
+            items.Add(new(L.T($"Максимальное ({top.ShortLabel})", $"Best ({top.ShortLabel})"),
+                () => Pick("best"), null, s.PlayerQuality == "best", icon: Th.Quality));
+            items.Add(MenuItem.Sep);
+
+            int activeSpecific = 0;
+            if (s.PlayerQuality != "best")
+            {
+                if (int.TryParse(s.PlayerQuality, out var want) && avail.Any(a => a.Height == want))
+                    activeSpecific = want;
+                else if (liveTier > 0 && avail.Any(a => a.Height == liveTier))
+                    activeSpecific = liveTier;
+                else if (int.TryParse(s.PlayerQuality, out var cap))
+                    activeSpecific = (avail.FirstOrDefault(a => a.Height <= cap) ?? avail[^1]).Height;
+            }
+
+            foreach (var opt in avail)
+            {
+                var key = opt.Key;
+                bool isCheck = s.PlayerQuality != "best" && opt.Height == activeSpecific;
+                items.Add(new(opt.MenuLabel, () => Pick(key), null, isCheck, icon: Th.Quality));
+            }
+        }
+        else
+        {
+            items.Add(new(L.T("Максимальное", "Best"), () => Pick("best"), null, s.PlayerQuality == "best", icon: Th.Quality));
+            if (liveTier > 0)
+            {
+                var liveKey = liveTier.ToString();
+                items.Add(new(Cards.QualityName(liveKey), () => Pick(liveKey), null, s.PlayerQuality == liveKey, icon: Th.Quality));
+            }
+        }
         Menus.Popup(items);
     }
 
@@ -3848,7 +3920,7 @@ public sealed class WatchPage : IPage
         };
         var top = new List<MenuItem>
         {
-            new(L.T("Качество видео", "Video quality") + $" ({Cards.QualityName(s.PlayerQuality)})", QualityMenu, icon: Th.Quality),
+            new(L.T("Качество видео", "Video quality") + $" ({Shell.CurrentQualityLabel(Video.VideoId)})", QualityMenu, icon: Th.Quality),
             new(L.T("Скорость", "Playback speed") + $" ({Speed})", SpeedMenu, icon: Th.Speed),
             new(L.T("Стиль плеера", "Player style"), null, styleSub, icon: Th.Settings),
             new(L.T("Широкий экран (Кинотеатр)", "Theater mode"), ToggleTheater, check: s.TheaterMode, icon: Th.Theater, shortcut: "T"),

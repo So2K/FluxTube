@@ -122,9 +122,27 @@ public static class QuickStream
 
     public static void Invalidate() { _cache.Clear(); Interlocked.Exchange(ref _visionBlockedUntil, 0); Interlocked.Exchange(ref _questBlockedUntil, 0); } // quality or account changed
 
-    // ---- subtitles and dubbed audio: listed in the player answer we already have ----
+    // ---- subtitles, dubbed audio & real available video qualities: listed in the player answer we already have ----
     public sealed record CaptionTrack(string Lang, string Name, bool Auto, string Url);
     public sealed record AudioTrack(string Id, string Lang, string Name, bool IsDefault, string Url);
+    public sealed record VideoQualityOption(int Height, int Fps, bool Hdr)
+    {
+        public string Key => Height.ToString();
+        public string ShortLabel => Height switch
+        {
+            >= 4320 => Fps >= 48 ? $"8K{Fps}" : "8K",
+            >= 2160 => Fps >= 48 ? $"4K{Fps}" : "4K",
+            >= 1440 => Fps >= 48 ? $"2K{Fps}" : "2K",
+            _ => Fps >= 48 ? $"{Height}p{Fps}" : $"{Height}p",
+        };
+        public string MenuLabel => Height switch
+        {
+            >= 4320 => $"8K ({Height}p{(Fps >= 48 ? Fps.ToString() : "")}{(Hdr ? " HDR" : "")})",
+            >= 2160 => $"4K ({Height}p{(Fps >= 48 ? Fps.ToString() : "")}{(Hdr ? " HDR" : "")})",
+            >= 1440 => $"2K ({Height}p{(Fps >= 48 ? Fps.ToString() : "")}{(Hdr ? " HDR" : "")})",
+            _ => $"{Height}p{(Fps >= 48 ? Fps.ToString() : "")}{(Hdr ? " HDR" : "")}",
+        };
+    }
     public sealed class Extras
     {
         public List<CaptionTrack> Captions { get; } = [];
@@ -133,8 +151,122 @@ public static class QuickStream
     }
 
     private static readonly ConcurrentDictionary<string, Extras> _extras = new();
+    private static readonly ConcurrentDictionary<string, List<VideoQualityOption>> _qualities = new();
+    private static readonly ConcurrentDictionary<string, Task<IReadOnlyList<VideoQualityOption>?>> _qualityTasks = new();
+    public static event Action<string>? QualitiesUpdated;
 
     public static Extras? ExtrasOf(string videoId) => _extras.TryGetValue(videoId, out var e) ? e : null;
+
+    public static IReadOnlyList<VideoQualityOption>? QualitiesOf(string videoId)
+        => _qualities.TryGetValue(videoId, out var list) && list.Count > 0 ? list : null;
+
+    /// <summary>Canonical YouTube resolution tier (handles 16:9, vertical 9:16, and 21:9 ultrawide streams accurately).</summary>
+    public static int NormalizeTierHeight(int w, int h, string? qualityLabel)
+    {
+        if (!string.IsNullOrEmpty(qualityLabel))
+        {
+            int digits = 0;
+            while (digits < qualityLabel.Length && char.IsDigit(qualityLabel[digits])) digits++;
+            if (digits >= 3 && digits <= 4 && digits < qualityLabel.Length && (qualityLabel[digits] == 'p' || qualityLabel[digits] == 'P')
+                && int.TryParse(qualityLabel.AsSpan(0, digits), out var parsed) && parsed >= 100 && parsed <= 8640)
+                return parsed;
+        }
+        int shortSide = (w > 0 && h > 0) ? Math.Min(w, h) : Math.Max(w, h);
+        int longSide = Math.Max(w, h);
+        if (shortSide <= 0) return 0;
+        if (shortSide >= 4000 || longSide >= 7000) return 4320;
+        if (shortSide >= 2000 || longSide >= 3600) return 2160;
+        if (shortSide >= 1350 || longSide >= 2400) return 1440;
+        if (shortSide >= 1000 || longSide >= 1800) return 1080;
+        if (shortSide >= 680 || longSide >= 1200) return 720;
+        if (shortSide >= 450 || longSide >= 800) return 480;
+        if (shortSide >= 330 || longSide >= 600) return 360;
+        if (shortSide >= 220 || longSide >= 400) return 240;
+        if (shortSide >= 100) return 144;
+        return shortSide;
+    }
+
+    public static void SetQualities(string videoId, IEnumerable<VideoQualityOption> raw)
+    {
+        var grouped = raw
+            .Where(q => q.Height >= 100)
+            .GroupBy(q => q.Height)
+            .Select(g =>
+            {
+                int maxFps = g.Max(x => x.Fps);
+                if (maxFps is >= 58 and <= 62) maxFps = 60;
+                else if (maxFps is >= 48 and <= 52) maxFps = 50;
+                bool hdrOnly = g.All(x => x.Hdr);
+                return new VideoQualityOption(g.Key, maxFps, hdrOnly);
+            })
+            .OrderByDescending(q => q.Height)
+            .ToList();
+        if (grouped.Count == 0) return;
+        // Keep the richest known ladder for this video so partial/fallback responses never shrink an already-known full list
+        if (_qualities.TryGetValue(videoId, out var prev) && prev.Count > grouped.Count && prev[0].Height >= grouped[0].Height)
+            return;
+        TrimCache(_qualities, 240);
+        _qualities[videoId] = grouped;
+        QualitiesUpdated?.Invoke(videoId);
+    }
+
+    private static void RememberQualities(string id, JsonNode n)
+    {
+        var found = new List<VideoQualityOption>();
+        void Scan(JsonArray? arr)
+        {
+            if (arr == null) return;
+            foreach (var f in arr)
+            {
+                if (f == null || IsAudio(f)) continue;
+                var mime = f.S("mimeType") ?? "";
+                if (!mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) continue;
+                int w = (int)Num(f, "width");
+                int h = (int)Num(f, "height");
+                var qLabel = f.S("qualityLabel");
+                int tier = NormalizeTierHeight(w, h, qLabel);
+                if (tier < 100) continue;
+                int fps = (int)Num(f, "fps");
+                bool hdr = (qLabel?.Contains("HDR", StringComparison.OrdinalIgnoreCase) == true)
+                    || (f.S("colorInfo", "transferCharacteristics")?.Contains("SMPTEST2084", StringComparison.OrdinalIgnoreCase) == true);
+                found.Add(new VideoQualityOption(tier, fps, hdr));
+            }
+        }
+        Scan(n.P("streamingData", "adaptiveFormats") as JsonArray);
+        Scan(n.P("streamingData", "formats") as JsonArray);
+        if (found.Count > 0) SetQualities(id, found);
+    }
+
+    /// <summary>Ensures the real available quality ladder for a video is loaded (used when playback started from disk cache).</summary>
+    public static Task<IReadOnlyList<VideoQualityOption>?> EnsureQualitiesAsync(string videoId)
+    {
+        if (QualitiesOf(videoId) is { } ready) return Task.FromResult<IReadOnlyList<VideoQualityOption>?>(ready);
+        if (videoId.Length != 11 || IsBlocked) return Task.FromResult<IReadOnlyList<VideoQualityOption>?>(null);
+        return _qualityTasks.GetOrAdd(videoId, id => Task.Run(async () =>
+        {
+            try
+            {
+                var visitor = await VisitorAsync();
+                if (visitor != null)
+                {
+                    foreach (var client in new[] { Vision, Quest })
+                    {
+                        if (client == Vision && IsVisionBlocked) continue;
+                        if (client == Quest && IsQuestBlocked) continue;
+                        JsonNode? n;
+                        try { n = await PlayerAsync(client, id, visitor); } catch { continue; }
+                        if (n == null || n.S("playabilityStatus", "status") != "OK") continue;
+                        Remember(client, id, n);
+                        RememberQualities(id, n);
+                        if (QualitiesOf(id) is { } got) return got;
+                    }
+                }
+            }
+            catch (Exception e) { Paths.Log($"qualities {id}: {e.Message}"); }
+            finally { _qualityTasks.TryRemove(id, out _); }
+            return QualitiesOf(id);
+        }));
+    }
 
     /// <summary>True Hi-Fi audio priority: 256k Opus (774) &gt; 256k AAC (141) &gt; 160k Opus 48kHz (251) &gt; 128k AAC (140) &gt; fallback.</summary>
     private static int AudioRank(JsonNode? f) => (int)Num(f, "itag") switch
@@ -336,7 +468,7 @@ public static class QuickStream
                         var n = await PlayerAsync(Vision, id, visitor);
                         if (n != null)
                         {
-                            if (n.S("playabilityStatus", "status") == "OK") Remember(Vision, id, n);
+                            if (n.S("playabilityStatus", "status") == "OK") { Remember(Vision, id, n); RememberQualities(id, n); }
                             spec = n.S("storyboards", "playerStoryboardSpecRenderer", "spec")
                                 ?? n.S("storyboards", "playerLiveStoryboardSpecRenderer", "spec");
                         }
@@ -498,6 +630,7 @@ public static class QuickStream
             _specs[id] = spec;
         }
         Remember(c, id, n);
+        RememberQualities(id, n);
         double.TryParse(n.S("videoDetails", "lengthSeconds"), out var dur);
         var title = n.S("videoDetails", "title");
         var headers = new Dictionary<string, string> { ["User-Agent"] = c.UA };
@@ -540,16 +673,17 @@ public static class QuickStream
         else
         {
             var allVideo = usable.Where(f => !IsAudio(f)).ToList();
-            videos = allVideo.Where(f => Math.Min(Num(f, "height"), Num(f, "width")) <= cap && f.S("qualityLabel")?.Contains("HDR") != true)
-                .OrderByDescending(f => Num(f, "height")).ThenByDescending(f => Num(f, "fps")).ThenByDescending(CodecRank).ThenByDescending(f => Num(f, "contentLength") > 0 ? 1 : 0).ThenByDescending(f => Num(f, "bitrate"))
+            static int TierOf(JsonNode? f) => NormalizeTierHeight((int)Num(f, "width"), (int)Num(f, "height"), f.S("qualityLabel"));
+            videos = allVideo.Where(f => TierOf(f) <= cap && f.S("qualityLabel")?.Contains("HDR") != true)
+                .OrderByDescending(TierOf).ThenByDescending(f => Num(f, "fps")).ThenByDescending(CodecRank).ThenByDescending(f => Num(f, "contentLength") > 0 ? 1 : 0).ThenByDescending(f => Num(f, "bitrate"))
                 .Take(3).ToList();
             // Fallback 1: HDR-only videos (never reject a video just because all streams are HDR!)
             if (videos.Count == 0 && allVideo.Count > 0)
-                videos = allVideo.Where(f => Math.Min(Num(f, "height"), Num(f, "width")) <= cap)
-                    .OrderByDescending(f => Num(f, "height")).ThenByDescending(CodecRank).Take(3).ToList();
+                videos = allVideo.Where(f => TierOf(f) <= cap)
+                    .OrderByDescending(TierOf).ThenByDescending(CodecRank).Take(3).ToList();
             // Fallback 2: smallest available resolution if cap was lower than any available stream
             if (videos.Count == 0 && allVideo.Count > 0)
-                videos = allVideo.OrderBy(f => Num(f, "height")).ThenByDescending(CodecRank).Take(2).ToList();
+                videos = allVideo.OrderBy(TierOf).ThenByDescending(CodecRank).Take(2).ToList();
 
             var prefLang = AppSettings.Current.AudioLanguage;
             var allAudio = usable.Where(IsAudio).ToList();

@@ -202,8 +202,17 @@ public sealed class AppSettings
     public string UiMotionBlurStrength { get; set; } = "medium";
     /// <summary>YouTube Shorts ad &amp; sponsored video auto-blocker ("off", "standard", "max").</summary>
     public string ShortsAdBlock { get; set; } = "max";
-    /// <summary>True: mouse wheel over video adjusts volume. False: wheel scrolls the page (or switches Shorts).</summary>
+    /// <summary>Legacy toggle kept for backwards compatibility; mirrored from VideoWheelAction == "volume".</summary>
     public bool WheelVolumeOnVideo { get; set; } = true;
+    /// <summary>Mouse wheel action when hovering over video or Music Stage: "scroll", "volume", or "speed".</summary>
+    public string VideoWheelAction { get; set; } = "";
+    /// <summary>Normalized mouse wheel action over video ("scroll", "volume", or "speed"), migrating legacy WheelVolumeOnVideo.</summary>
+    [JsonIgnore]
+    public string EffectiveVideoWheelAction => VideoWheelAction switch
+    {
+        "scroll" or "volume" or "speed" => VideoWheelAction,
+        _ => WheelVolumeOnVideo ? "volume" : "scroll",
+    };
     /// <summary>True: Shift + mouse wheel over video steps frame-by-frame with exact millisecond &amp; frame OSD readout.</summary>
     public bool ShiftWheelFrameStep { get; set; } = true;
     /// <summary>SoundCloud-style interactive audio waveform seekbar with timed YouTube comment avatars below the player &amp; in Audio-Only mode.</summary>
@@ -235,7 +244,7 @@ public sealed class AppSettings
         _ => $"bv*[height<=?{q}]+ba[format_id!*=drc][acodec^=opus]/bv*[height<=?{q}]+ba[format_id!*=drc]/bv*[height<=?{q}]+ba/b[height<=?{q}]/b",
     };
 
-    public static readonly string[] Qualities = ["best", "2160", "1440", "1080", "720", "480", "360", "audio"];
+    public static readonly string[] Qualities = ["best", "4320", "2160", "1440", "1080", "720", "480", "360", "audio"];
 
     private static readonly object _saveLock = new();
     private int _saveGen;
@@ -271,7 +280,13 @@ public sealed class AppSettings
         try
         {
             if (File.Exists(Paths.SettingsFile))
-                return JsonSerializer.Deserialize(File.ReadAllText(Paths.SettingsFile), SettingsJson.Default.AppSettings) ?? new();
+            {
+                var s = JsonSerializer.Deserialize(File.ReadAllText(Paths.SettingsFile), SettingsJson.Default.AppSettings) ?? new();
+                if (s.VideoWheelAction is not ("scroll" or "volume" or "speed"))
+                    s.VideoWheelAction = s.WheelVolumeOnVideo ? "volume" : "scroll";
+                s.WheelVolumeOnVideo = s.VideoWheelAction == "volume";
+                return s;
+            }
         }
         catch (Exception e) { Paths.Log("settings load: " + e.Message); }
         return new();
