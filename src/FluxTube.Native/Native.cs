@@ -219,14 +219,17 @@ public sealed unsafe class Edit
 
     private void DrawSingleLineD2D(R box, float padLeft, float padRight, bool allowInModal)
     {
-        _lastBox = box;
+        // Exclude right-side button zone (padRight > 16, e.g. search/clear X icons) from text hit-testing & I-Beam cursor!
+        float rightExclude = padRight > 16f ? padRight - 4f : 0f;
+        var hitBox = new R(box.X, box.Y, MathF.Max(8, box.W - rightExclude), box.H);
+        _lastBox = hitBox;
         float innerW = MathF.Max(8, box.W - padLeft - padRight);
         var textClip = new R(box.X + padLeft, box.Y + 2, innerW, MathF.Max(4, box.H - 4));
         bool focused = Focused;
         _wantShow = focused; // keep off-screen HWND alive only while focused
 
         bool canInteract = !Menus.Open && !AccountMenu.Open && (allowInModal || (!ThemeCodeEditor.Open && !AudioStudioPanel.Open && !LoginModal.Open));
-        bool over = canInteract && UI.Hover(box);
+        bool over = canInteract && UI.Hover(hitBox);
         if (over) Sel.RequestIBeam();
 
         // Measure unwrapped full text for exact hit-testing, selection, and smooth horizontal caret scroll

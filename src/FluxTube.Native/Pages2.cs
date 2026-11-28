@@ -715,7 +715,7 @@ public sealed class SettingsPage : IPage
         Gfx.Fill(box, Th.Field, rad);
         Gfx.Stroke(box, hot ? Gfx.Fade(Th.Brand, 0.80f) : Th.Line, rad, hot ? 1.3f : 1f);
         Gfx.Icon(Th.Search, new R(box.X + 8f, box.Y, 22f, box.H), 13f, hot ? Th.Brand : Th.Sub);
-        _searchEdit?.Place(box, 32, _query.Length > 0 ? 32 : 10);
+        _searchEdit?.Place(box, 32, _query.Length > 0 ? 34 : 10);
         if (_query.Length > 0)
         {
             var clrR = new R(box.Right - 28f, box.Y + (box.H - 24f) * 0.5f, 24f, 24f);
