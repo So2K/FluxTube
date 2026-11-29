@@ -438,10 +438,14 @@ public sealed class PlaybackTracker
         {
             try
             {
-                // 1. Instant 0ms hit if 100% of FLAC is already on SSD!
+                // 1. Instant 0ms hit if 100% of FLAC is already in MediaCache on SSD!
                 var cachedFlac = MediaCache.FindLossless(id);
                 if (cachedFlac != null && cachedFlac.Complete)
                 {
+                    // Also mirror into permanent LocalLosslessFolder in background so it survives cache eviction
+                    var cfPath = cachedFlac.Path;
+                    var cfMime = cachedFlac.Mime;
+                    _ = Task.Run(() => LosslessResolver.ArchiveToLocalFolder(id, cfPath, channel, title, cfMime));
                     var localUrl = StreamProxy.Instance.RegisterCached(cachedFlac);
                     int estKbps = (cachedFlac.Length > 0 && durationSec > 1) ? (int)Math.Round(cachedFlac.Length * 8.0 / durationSec / 1000.0) : 0;
                     UiThread.Post(() =>
@@ -477,6 +481,23 @@ public sealed class PlaybackTracker
                             _p.ShowText(msg, 3000);
                             LosslessNotice?.Invoke(msg, false);
                         }
+                        CurrentChanged?.Invoke();
+                    });
+                    return;
+                }
+
+                // 2b. Local / NAS FLAC file: instant 0ms attach directly from disk/SMB with ZERO HTTP download!
+                if (!match.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !match.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    double refDurLocal = match.DurationSec > 1 ? match.DurationSec : durationSec;
+                    int localKbps = (match.ContentLength > 0 && refDurLocal > 1) ? (int)Math.Round(match.ContentLength * 8.0 / refDurLocal / 1000.0) : 0;
+                    UiThread.Post(() =>
+                    {
+                        if (playGen != _gen || lGen != Volatile.Read(ref _losslessGen)) return;
+                        if (_p.CurrentVideoId != id) { _p.LosslessSearching = false; CurrentChanged?.Invoke(); return; }
+                        _p.AttachLosslessTrack(match.Url, match.SourceLabel, autoSelect: true, timingDiff: !match.ExactTiming, expectedBitrateKbps: localKbps);
+                        _p.ShowText($"ULTRA FLAC · {match.SourceLabel}", 2000);
+                        LosslessNotice?.Invoke($"ULTRA FLAC · {match.SourceLabel}", true);
                         CurrentChanged?.Invoke();
                     });
                     return;
@@ -519,7 +540,18 @@ public sealed class PlaybackTracker
                     return;
                 }
 
-                // 4. 100% of FLAC is now on SSD! Smoothly blend from YouTube Opus -> SSD FLAC with ZERO video/audio stall!
+                // 4. 100% of FLAC is now on SSD! Archive permanently to LocalLosslessFolder (if configured) so it works offline forever!
+                var doneCached = MediaCache.FindLossless(id);
+                if (doneCached != null && doneCached.Complete)
+                {
+                    var dcPath = doneCached.Path;
+                    var dcMime = doneCached.Mime;
+                    var mArt = match.MatchedArtist;
+                    var mTitle = match.MatchedTitle;
+                    _ = Task.Run(() => LosslessResolver.ArchiveToLocalFolder(id, dcPath, mArt, mTitle, dcMime));
+                }
+
+                // Smoothly blend from YouTube Opus -> SSD FLAC with ZERO video/audio stall!
                 UiThread.Post(() =>
                 {
                     if (playGen != _gen || lGen != Volatile.Read(ref _losslessGen) || _p.CurrentVideoId != id) return;

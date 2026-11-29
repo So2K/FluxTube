@@ -227,6 +227,14 @@ public sealed class AppSettings
     public bool LosslessAutoUpgrade { get; set; } = true;
     /// <summary>Optional private self-hosted hifi-api base URL (highest priority over public pool).</summary>
     public string CustomHifiApiUrl { get; set; } = "";
+    /// <summary>Optional local/NAS folder(s) (semicolon-separated) with user's own FLAC/WAV/ALAC files for instant 0ms matching.</summary>
+    public string LocalLosslessFolder { get; set; } = "";
+    /// <summary>Optional personal Navidrome / OpenSubsonic server URL (e.g. http://192.168.1.100:4533).</summary>
+    public string SubsonicUrl { get; set; } = "";
+    /// <summary>Username for personal Navidrome / OpenSubsonic server.</summary>
+    public string SubsonicUser { get; set; } = "";
+    /// <summary>Password for personal Navidrome / OpenSubsonic server.</summary>
+    public string SubsonicPassword { get; set; } = "";
     /// <summary>Bit-Perfect WASAPI Exclusive mode (bypasses Windows mixer when DSP/8D are off).</summary>
     public bool AudioWasapiExclusive { get; set; } = false;
     /// <summary>User-saved custom DSP Studio presets.</summary>

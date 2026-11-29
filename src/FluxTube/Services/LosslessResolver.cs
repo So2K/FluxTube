@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -66,6 +67,107 @@ public static partial class LosslessResolver
         }
     }
 
+    public sealed record LosslessStatusSnapshot(
+        bool LocalConfigured,
+        int LocalTrackCount,
+        bool SubsonicConfigured,
+        bool SubsonicHasAuth,
+        bool CustomHifiConfigured,
+        int PublicPlayableCount,
+        int PublicDeadCount);
+
+    public static LosslessStatusSnapshot GetStatusSnapshot()
+    {
+        var s = AppSettings.Current;
+        bool localCfg = !string.IsNullOrWhiteSpace(s.LocalLosslessFolder);
+        int localCount = 0;
+        lock (_localLock) { if (_localIndex != null) localCount = _localIndex.Count; }
+        bool subCfg = !string.IsNullOrWhiteSpace(s.SubsonicUrl);
+        bool subAuth = subCfg && !string.IsNullOrWhiteSpace(s.SubsonicUser) && !string.IsNullOrWhiteSpace(s.SubsonicPassword);
+        bool customCfg = !string.IsNullOrWhiteSpace(s.CustomHifiApiUrl);
+
+        int pubTotal = 0, pubDead = 0;
+        long now = Environment.TickCount64;
+        lock (_sourcesLock)
+        {
+            if (_cachedSources != null)
+            {
+                pubTotal = _cachedSources.Count;
+                foreach (var src in _cachedSources)
+                    if (_deadHostsUntil.TryGetValue(src.BaseUrl, out var until) && now < until) pubDead++;
+            }
+        }
+        return new LosslessStatusSnapshot(localCfg, localCount, subCfg, subAuth, customCfg, Math.Max(0, pubTotal - pubDead), pubDead);
+    }
+
+    /// <summary>Live diagnostics for Settings UI: refreshes local FLAC index, pings Navidrome, and re-fetches public registry.</summary>
+    public static async Task<string> ProbeAllSourcesAsync(CancellationToken ct = default)
+    {
+        var parts = new List<string>();
+        var s = AppSettings.Current;
+
+        // 1. Local FLAC folder
+        if (!string.IsNullOrWhiteSpace(s.LocalLosslessFolder))
+        {
+            InvalidateLocalIndex();
+            var idx = GetLocalIndex();
+            parts.Add(L.T($"Папка: {idx.Count} FLAC (0 мс, без лимитов)", $"Folder: {idx.Count} FLAC (0 ms, unlimited)"));
+        }
+        else
+        {
+            parts.Add(L.T("Папка: не задана", "Folder: not set"));
+        }
+
+        // 2. Navidrome / Subsonic
+        var subUrl = s.SubsonicUrl?.Trim().TrimEnd('/');
+        if (!string.IsNullOrEmpty(subUrl))
+        {
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool hasAuth = !string.IsNullOrWhiteSpace(s.SubsonicUser) && !string.IsNullOrWhiteSpace(s.SubsonicPassword);
+                var pingUrl = hasAuth
+                    ? $"{subUrl}/rest/ping.view?{SubsonicAuthParams(s.SubsonicUser!.Trim(), s.SubsonicPassword!)}"
+                    : $"{subUrl}/ping";
+                using var resp = await Http.GetAsync(pingUrl, ct).ConfigureAwait(false);
+                sw.Stop();
+                if (resp.IsSuccessStatusCode)
+                    parts.Add(hasAuth
+                        ? L.T($"Navidrome: OK ({sw.ElapsedMilliseconds} мс, без лимитов)", $"Navidrome: OK ({sw.ElapsedMilliseconds} ms, unlimited)")
+                        : L.T($"Navidrome: онлайн ({sw.ElapsedMilliseconds} мс, нужен логин/пароль)", $"Navidrome: online ({sw.ElapsedMilliseconds} ms, needs login)"));
+                else
+                    parts.Add($"Navidrome: HTTP {(int)resp.StatusCode}");
+            }
+            catch
+            {
+                parts.Add(L.T("Navidrome: недоступен", "Navidrome: unreachable"));
+            }
+        }
+
+        // 3. Public sources.json registry
+        _deadHostsUntil.Clear();
+        lock (_sourcesLock) { _sourcesFetchedAt = DateTime.MinValue; }
+        int livePublic = 0;
+        try
+        {
+            using var resp = await Http.GetAsync(SourcesRegistryUrl, ct).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var parsed = ParseSourcesJson(text);
+                livePublic = parsed.Count;
+                lock (_sourcesLock) { _cachedSources = parsed; _sourcesFetchedAt = DateTime.UtcNow; }
+                try { Directory.CreateDirectory(Paths.Data); await File.WriteAllTextAsync(Path.Combine(Paths.Data, "lossless-sources.json"), text, ct).ConfigureAwait(false); } catch { }
+            }
+        }
+        catch { }
+        parts.Add(livePublic > 0
+            ? L.T($"Публичные: {livePublic} шт. (лимиты/возможен офлайн)", $"Public: {livePublic} online (rate-limited)")
+            : L.T("Публичные: 0 (сейчас офлайн)", "Public: 0 (currently offline)"));
+
+        return string.Join("  ·  ", parts);
+    }
+
     private static HttpClient MakeClient()
     {
         var h = new SocketsHttpHandler
@@ -117,11 +219,31 @@ public static partial class LosslessResolver
         if (!manualRequest && LooksNonMusic(rawTitle))
             return null;
 
+        // 0a. Highest priority: User's own Local / NAS FLAC folder (0ms, 100% offline, never goes down!)
+        var localHit = TryResolveLocalFolder(videoId, artist, trackTitle, ytDurationSec);
+        if (localHit != null)
+        {
+            LastAllSourcesOffline = false;
+            CacheResult(videoId, localHit);
+            Paths.Log($"lossless {videoId}: matched [Local FLAC] '{localHit.MatchedArtist} - {localHit.MatchedTitle}' ({localHit.ContentLength / 1024}KB)");
+            return localHit;
+        }
+
+        // 0b. Second priority: User's personal Navidrome / OpenSubsonic server (LAN / NAS)
+        var (subHit, subResponded) = await TryResolveSubsonicAsync(videoId, artist, trackTitle, query, ytDurationSec, ct).ConfigureAwait(false);
+        if (subHit != null)
+        {
+            LastAllSourcesOffline = false;
+            CacheResult(videoId, subHit);
+            Paths.Log($"lossless {videoId}: matched [Navidrome] '{subHit.MatchedArtist} - {subHit.MatchedTitle}' ({subHit.ContentLength / 1024}KB)");
+            return subHit;
+        }
+
         var sources = await GetSourcesAsync(ct).ConfigureAwait(false);
-        if (sources.Count == 0) { LastAllSourcesOffline = true; return null; }
+        if (sources.Count == 0) { LastAllSourcesOffline = !subResponded; return null; }
 
         var nowTick = Environment.TickCount64;
-        int respondedOk = 0;
+        int respondedOk = subResponded ? 1 : 0;
         foreach (var src in sources)
         {
             if (ct.IsCancellationRequested) return null;
@@ -191,6 +313,310 @@ public static partial class LosslessResolver
             foreach (var k in _matchCache.Keys.Take(64)) _matchCache.TryRemove(k, out _);
         }
         _matchCache[videoId] = match;
+    }
+
+    // ---------------- Local / NAS FLAC Folder Index (0ms offline) ----------------
+
+    private static readonly object _localLock = new();
+    private static List<CandidateTrack>? _localIndex;
+    private static string _localIndexDirs = "";
+    private static long _localIndexBuiltAt;
+
+    public static void InvalidateLocalIndex()
+    {
+        lock (_localLock) { _localIndex = null; _localIndexBuiltAt = 0; }
+        _matchCache.Clear();
+    }
+
+    private static List<CandidateTrack> GetLocalIndex()
+    {
+        var raw = AppSettings.Current.LocalLosslessFolder?.Trim() ?? "";
+        if (string.IsNullOrEmpty(raw)) return [];
+        long now = Environment.TickCount64;
+        lock (_localLock)
+        {
+            if (_localIndex != null && _localIndexDirs == raw && now - _localIndexBuiltAt < 120_000)
+                return _localIndex;
+        }
+
+        var list = new List<CandidateTrack>();
+        foreach (var part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!Directory.Exists(part)) continue;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(part, "*.*", SearchOption.AllDirectories))
+                {
+                    var ext = Path.GetExtension(file).ToLowerInvariant();
+                    if (ext is not (".flac" or ".wav" or ".alac" or ".ape" or ".wv" or ".m4a")) continue;
+                    string artist = "";
+                    string title = "";
+                    double dur = 0;
+                    if (ext == ".flac") TryReadFlacHeader(file, out artist, out title, out dur);
+                    if (string.IsNullOrWhiteSpace(title))
+                    {
+                        var stem = Path.GetFileNameWithoutExtension(file);
+                        // Strip leading track numbers like "01 - " or "01. "
+                        stem = Regex.Replace(stem, @"^\d{1,3}[\s._-]+", "").Trim();
+                        var dash = stem.IndexOf(" - ", StringComparison.Ordinal);
+                        if (dash > 0)
+                        {
+                            if (string.IsNullOrWhiteSpace(artist)) artist = stem[..dash].Trim();
+                            title = stem[(dash + 3)..].Trim();
+                        }
+                        else
+                        {
+                            title = stem;
+                            if (string.IsNullOrWhiteSpace(artist))
+                                artist = Path.GetFileName(Path.GetDirectoryName(file) ?? "") ?? "";
+                        }
+                    }
+                    if (string.IsNullOrWhiteSpace(title)) continue;
+                    list.Add(new CandidateTrack("local", part, file, title, string.IsNullOrWhiteSpace(artist) ? [] : [artist], dur));
+                }
+            }
+            catch (Exception ex) { Paths.Log($"lossless local scan '{part}': {ex.Message}"); }
+        }
+
+        lock (_localLock)
+        {
+            _localIndex = list;
+            _localIndexDirs = raw;
+            _localIndexBuiltAt = now;
+        }
+        return list;
+    }
+
+    private static void TryReadFlacHeader(string path, out string artist, out string title, out double durSec)
+    {
+        artist = ""; title = ""; durSec = 0;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> hdr = stackalloc byte[4];
+            if (fs.Read(hdr) < 4 || hdr[0] != 'f' || hdr[1] != 'L' || hdr[2] != 'a' || hdr[3] != 'C') return;
+            for (int blocks = 0; blocks < 12; blocks++)
+            {
+                if (fs.Read(hdr) < 4) break;
+                bool last = (hdr[0] & 0x80) != 0;
+                int btype = hdr[0] & 0x7F;
+                int blen = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+                if (blen < 0 || blen > 262144) break;
+                if (btype == 0 && blen >= 18) // STREAMINFO
+                {
+                    var buf = new byte[blen];
+                    if (fs.Read(buf, 0, blen) < 18) break;
+                    int sr = (buf[10] << 12) | (buf[11] << 4) | (buf[12] >> 4);
+                    long totalSamples = ((long)(buf[13] & 0x0F) << 32) | ((long)buf[14] << 24) | ((long)buf[15] << 16) | ((long)buf[16] << 8) | buf[17];
+                    if (sr > 0 && totalSamples > 0) durSec = totalSamples / (double)sr;
+                }
+                else if (btype == 4 && blen >= 8) // VORBIS_COMMENT
+                {
+                    var buf = new byte[blen];
+                    if (fs.Read(buf, 0, blen) < blen) break;
+                    int pos = 0;
+                    int vlen = BitConverter.ToInt32(buf, pos); pos += 4 + Math.Max(0, vlen);
+                    if (pos + 4 > blen) break;
+                    int count = BitConverter.ToInt32(buf, pos); pos += 4;
+                    for (int i = 0; i < count && pos + 4 <= blen; i++)
+                    {
+                        int clen = BitConverter.ToInt32(buf, pos); pos += 4;
+                        if (clen <= 0 || pos + clen > blen) break;
+                        var kv = Encoding.UTF8.GetString(buf, pos, clen); pos += clen;
+                        int eq = kv.IndexOf('=');
+                        if (eq <= 0) continue;
+                        var k = kv[..eq];
+                        var val = kv[(eq + 1)..].Trim();
+                        if (k.Equals("TITLE", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(title)) title = val;
+                        else if ((k.Equals("ARTIST", StringComparison.OrdinalIgnoreCase) || k.Equals("ALBUMARTIST", StringComparison.OrdinalIgnoreCase)) && string.IsNullOrEmpty(artist)) artist = val;
+                    }
+                }
+                else
+                {
+                    fs.Seek(blen, SeekOrigin.Current);
+                }
+                if (last) break;
+            }
+        }
+        catch { }
+    }
+
+    private static LosslessMatch? TryResolveLocalFolder(string videoId, string artist, string trackTitle, double ytDurationSec)
+    {
+        var idx = GetLocalIndex();
+        if (idx.Count == 0) return null;
+
+        // 1. Exact YouTube [videoId] filename hit (0ms, 100% deterministic for previously saved/archived FLACs!)
+        var idTag = $"[{videoId}]";
+        CandidateTrack? exact = null;
+        foreach (var c in idx)
+        {
+            if (Path.GetFileName(c.RefId).Contains(idTag, StringComparison.Ordinal))
+            {
+                exact = c;
+                break;
+            }
+        }
+        if (exact != null && File.Exists(exact.RefId))
+        {
+            long elen = 0;
+            try { elen = new FileInfo(exact.RefId).Length; } catch { }
+            var eext = Path.GetExtension(exact.RefId).ToLowerInvariant();
+            string emime = eext == ".wav" ? "audio/wav" : eext == ".m4a" ? "audio/mp4" : "audio/flac";
+            double ediff = (ytDurationSec > 0 && exact.DurationSec > 0) ? Math.Abs(ytDurationSec - exact.DurationSec) : 0;
+            return new LosslessMatch(
+                videoId, exact.RefId, elen, emime, "Local FLAC",
+                exact.Title, exact.Artists.Length > 0 ? exact.Artists[0] : artist,
+                exact.DurationSec, ediff, ExactTiming: ediff <= 2.5, SampleRate: 44100);
+        }
+
+        // 2. Fuzzy tag / filename match for user's own FLAC library
+        var best = PickBestCandidate(idx, artist, trackTitle, ytDurationSec);
+        if (best == null) return null;
+        var (cand, score, diffSec) = best.Value;
+        if (score < 0.50) return null;
+        if (ytDurationSec > 0 && cand.DurationSec > 0 && diffSec > 14.0) return null;
+        if (!File.Exists(cand.RefId)) return null;
+        long len = 0;
+        try { len = new FileInfo(cand.RefId).Length; } catch { }
+        var ext = Path.GetExtension(cand.RefId).ToLowerInvariant();
+        string mime = ext == ".wav" ? "audio/wav" : ext == ".m4a" ? "audio/mp4" : "audio/flac";
+        return new LosslessMatch(
+            videoId, cand.RefId, len, mime, "Local FLAC",
+            cand.Title, cand.Artists.Length > 0 ? cand.Artists[0] : artist,
+            cand.DurationSec, diffSec, ExactTiming: diffSec <= 2.5, SampleRate: 44100);
+    }
+
+    /// <summary>
+    /// Permanently saves a downloaded FLAC stream from MediaCache into the user's configured LocalLosslessFolder
+    /// as "{Artist} - {Title} [{videoId}].flac" so future plays attach in 0ms even when all remote servers are offline.
+    /// </summary>
+    public static void ArchiveToLocalFolder(string videoId, string sourceFilePath, string? artist, string? title, string? mime)
+    {
+        try
+        {
+            var raw = AppSettings.Current.LocalLosslessFolder?.Trim() ?? "";
+            if (string.IsNullOrEmpty(raw) || string.IsNullOrEmpty(sourceFilePath) || !File.Exists(sourceFilePath)) return;
+            var targetDir = raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
+            if (string.IsNullOrEmpty(targetDir)) return;
+            Directory.CreateDirectory(targetDir);
+
+            // Already archived under this videoId? Skip duplicate copy!
+            var idTag = $"[{videoId}]";
+            foreach (var existing in Directory.EnumerateFiles(targetDir, $"*{idTag}*.*", SearchOption.TopDirectoryOnly))
+                return;
+
+            string ext = (mime ?? "").Contains("wav", StringComparison.OrdinalIgnoreCase) ? ".wav"
+                : (mime ?? "").Contains("mp4", StringComparison.OrdinalIgnoreCase) ? ".m4a"
+                : ".flac";
+            string baseName = !string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(title)
+                ? $"{artist} - {title}"
+                : (!string.IsNullOrWhiteSpace(title) ? title : videoId);
+            baseName = SanitizeFileName(baseName);
+            if (baseName.Length > 120) baseName = baseName[..120].Trim();
+
+            var finalPath = Path.Combine(targetDir, $"{baseName} {idTag}{ext}");
+            var tmpPath = finalPath + ".tmp";
+            using (var src = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                src.CopyTo(dst);
+            File.Move(tmpPath, finalPath, overwrite: true);
+            InvalidateLocalIndex();
+            Paths.Log($"lossless archive {videoId}: saved permanently to '{finalPath}'");
+        }
+        catch (Exception ex)
+        {
+            Paths.Log($"lossless archive {videoId}: {ex.Message}");
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name)
+            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+        return sb.ToString().Trim().TrimEnd('.');
+    }
+
+    // ---------------- Personal Navidrome / OpenSubsonic Server ----------------
+
+    private static string SubsonicAuthParams(string user, string pass)
+    {
+        var salt = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        var token = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(pass + salt))).ToLowerInvariant();
+        return $"u={Uri.EscapeDataString(user)}&t={token}&s={salt}&v=1.16.1&c=FluxTube&f=json";
+    }
+
+    private static async Task<(LosslessMatch? Match, bool Responded)> TryResolveSubsonicAsync(
+        string videoId, string artist, string trackTitle, string query, double ytDurationSec, CancellationToken ct)
+    {
+        var s = AppSettings.Current;
+        var baseUrl = s.SubsonicUrl?.Trim().TrimEnd('/');
+        var user = s.SubsonicUser?.Trim();
+        var pass = s.SubsonicPassword ?? "";
+        if (string.IsNullOrEmpty(baseUrl) || string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pass))
+            return (null, false);
+
+        try
+        {
+            var cands = await SearchSubsonicAsync(baseUrl, user, pass, query, ct).ConfigureAwait(false);
+            var best = PickBestCandidate(cands, artist, trackTitle, ytDurationSec);
+            if ((best == null || best.Value.Score < 0.55) && !string.Equals(query, trackTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                var more = await SearchSubsonicAsync(baseUrl, user, pass, trackTitle, ct).ConfigureAwait(false);
+                if (more.Count > 0)
+                {
+                    var best2 = PickBestCandidate(more, artist, trackTitle, ytDurationSec);
+                    if (best2 != null && (best == null || best2.Value.Score > best.Value.Score)) best = best2;
+                }
+            }
+            if (best == null) return (null, true);
+            var (cand, score, diffSec) = best.Value;
+            if (score < 0.48) return (null, true);
+            if (ytDurationSec > 0 && cand.DurationSec > 0 && diffSec > 14.0) return (null, true);
+
+            // Parse encoded metadata in cand.BaseUrl ("size|mime")
+            long len = 0; string mime = "audio/flac";
+            var meta = cand.BaseUrl.Split('|');
+            if (meta.Length >= 1) long.TryParse(meta[0], out len);
+            if (meta.Length >= 2 && !string.IsNullOrEmpty(meta[1])) mime = meta[1];
+
+            var streamUrl = $"{baseUrl}/rest/stream.view?id={Uri.EscapeDataString(cand.RefId)}&format=raw&{SubsonicAuthParams(user, pass)}";
+            return (new LosslessMatch(
+                videoId, streamUrl, len, mime, "Navidrome",
+                cand.Title, cand.Artists.Length > 0 ? cand.Artists[0] : artist,
+                cand.DurationSec, diffSec, ExactTiming: diffSec <= 2.5, SampleRate: 44100), true);
+        }
+        catch (Exception ex)
+        {
+            Paths.Log($"lossless navidrome {baseUrl}: {ex.Message}");
+            return (null, false);
+        }
+    }
+
+    private static async Task<List<CandidateTrack>> SearchSubsonicAsync(string baseUrl, string user, string pass, string query, CancellationToken ct)
+    {
+        var url = $"{baseUrl}/rest/search3.view?query={Uri.EscapeDataString(query)}&artistCount=0&albumCount=0&songCount=15&{SubsonicAuthParams(user, pass)}";
+        using var resp = await Http.GetAsync(url, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return [];
+        var root = JsonNode.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var songs = root?["subsonic-response"]?["searchResult3"]?["song"] as JsonArray;
+        if (songs == null || songs.Count == 0) return [];
+
+        var list = new List<CandidateTrack>(songs.Count);
+        foreach (var song in songs)
+        {
+            var id = song.S("id");
+            var title = song.S("title");
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(title)) continue;
+            var art = song.S("artist") ?? "";
+            double dur = song?["duration"] is JsonValue dv && dv.TryGetValue<double>(out var d) ? d : 0;
+            long size = song?["size"] is JsonValue sv && sv.TryGetValue<long>(out var sz) ? sz : 0;
+            var mime = song.S("contentType") ?? "audio/flac";
+            list.Add(new CandidateTrack("subsonic", $"{size}|{mime}", id, title, string.IsNullOrEmpty(art) ? [] : [art], dur));
+        }
+        return list;
     }
 
     // ---------------- Source Registry (6h disk + memory cache) ----------------

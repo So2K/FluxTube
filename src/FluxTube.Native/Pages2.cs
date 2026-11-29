@@ -363,7 +363,9 @@ public sealed class DownloadsPage : IPage
 
 public sealed class SettingsPage : IPage
 {
-    private Edit? _searchEdit, _proxy, _hl, _gl;
+    private Edit? _searchEdit, _proxy, _hl, _gl, _flacFolder, _subUrl, _subUser, _subPass;
+    private string _flacProbeSummary = "";
+    private bool _flacProbing;
     private string _query = "";
     private string[] _terms = [];
     private bool _searching;
@@ -458,13 +460,28 @@ public sealed class SettingsPage : IPage
             _hl.Changed = () => { s.Hl = string.IsNullOrWhiteSpace(_hl.Text) ? "ru" : _hl.Text.Trim(); Saved(); InnerTube.Instance.ResetSession(); };
             _gl.Changed = () => { s.Gl = _gl.Text.Trim().ToUpperInvariant(); Saved(); InnerTube.Instance.ResetSession(); };
         }
+        if (_flacFolder == null)
+        {
+            _flacFolder = new Edit(L.T("напр. D:\\Music\\FLAC", "e.g. D:\\Music\\FLAC"));
+            _subUrl = new Edit("http://192.168.1.100:4533");
+            _subUser = new Edit(L.T("логин", "username"));
+            _subPass = new Edit(L.T("пароль", "password"));
+            _flacFolder.Changed = () => { s.LocalLosslessFolder = _flacFolder.Text.Trim(); LosslessResolver.InvalidateLocalIndex(); Saved(); };
+            _subUrl.Changed = () => { s.SubsonicUrl = _subUrl.Text.Trim().TrimEnd('/'); Saved(); };
+            _subUser.Changed = () => { s.SubsonicUser = _subUser.Text.Trim(); Saved(); };
+            _subPass.Changed = () => { s.SubsonicPassword = _subPass.Text; Saved(); };
+        }
+        if (_flacFolder.Text != s.LocalLosslessFolder) _flacFolder.Text = s.LocalLosslessFolder;
+        if (_subUrl != null && _subUrl.Text != s.SubsonicUrl) _subUrl.Text = s.SubsonicUrl;
+        if (_subUser != null && _subUser.Text != s.SubsonicUser) _subUser.Text = s.SubsonicUser;
+        if (_subPass != null && _subPass.Text != s.SubsonicPassword) _subPass.Text = s.SubsonicPassword;
         if (_proxy.Text != s.Proxy) _proxy.Text = s.Proxy;
         if (_hl != null && _hl.Text != s.Hl) _hl.Text = s.Hl;
         if (_gl != null && _gl.Text != s.Gl) _gl.Text = s.Gl;
         _ = ShowVersionAsync();
     }
 
-    public void Hidden() { _searchEdit?.Hide(); _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); }
+    public void Hidden() { _searchEdit?.Hide(); _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); _flacFolder?.Hide(); _subUrl?.Hide(); _subUser?.Hide(); _subPass?.Hide(); }
     public void Refresh() { }
     public void FocusSearch() => _searchEdit?.Focus();
 
@@ -531,6 +548,7 @@ public sealed class SettingsPage : IPage
         if (_cat == key && !hadQuery) return;
         _cat = key;
         if (_cat != "system") { _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); }
+        if (_cat != "audio") { _flacFolder?.Hide(); _subUrl?.Hide(); _subUser?.Hide(); _subPass?.Hide(); }
         UI.ScrollReset(_scroll);
         _contentH = 600;
         App.Invalidate();
@@ -748,6 +766,7 @@ public sealed class SettingsPage : IPage
 
         _searching = _terms.Length > 0;
         if (!_searching && _cat != "system") { _proxy?.Hide(); _hl?.Hide(); _gl?.Hide(); }
+        if (!_searching && _cat != "audio") { _flacFolder?.Hide(); _subUrl?.Hide(); _subUser?.Hide(); _subPass?.Hide(); }
         if (!UI.Down && _dragSfxVol)
         {
             _dragSfxVol = false;
@@ -1408,6 +1427,88 @@ public sealed class SettingsPage : IPage
                 var vpMinus = new R(vx - 30, vbRow.Y + 13, 30, 30);
                 Gfx.Fill(vpMinus, Th.A(0.10f), 15);
                 if (UI.IconButton(UI.Id("set:vb-"), vpMinus, "\uE738", 11)) { s.VisualizerBoost = Math.Clamp(MathF.Round((s.VisualizerBoost - 0.2f) * 10f) / 10f, 0.6f, 3.0f); Saved(); App.Invalidate(); }
+            }
+        }
+
+        Section(L.T("Личный ULTRA FLAC (локальная папка и Navidrome)", "Personal ULTRA FLAC (Local Folder & Navidrome)"));
+        ToggleRow("losslessauto", L.T("Авто-поиск ULTRA FLAC для музыки", "Auto-upgrade music to ULTRA FLAC"), s.LosslessAutoUpgrade, v => s.LosslessAutoUpgrade = v,
+            L.T("Сначала ищет в вашей локальной папке и личном Navidrome (0 мс), затем в публичных источниках", "Checks your local folder and personal Navidrome first (0 ms), then public sources"),
+            "flac lossless ultra navidrome subsonic музыка качество");
+        var lfTitle = L.T("Папка хранения FLAC-треков (постоянный кэш)", "FLAC storage folder (permanent cache)");
+        var lfHint = L.T("Сюда автоматически сохраняются скачанные FLAC и отсюда мгновенно включаются без серверов (можно несколько через ;)", "Downloaded FLACs are saved here permanently and loaded in 0ms even when servers are offline (semicolon-separated)");
+        if (Matches(lfTitle, lfHint, "flac папка музыка локальная nas local folder lossless"))
+        {
+            EnsureCatHeader();
+            EditInRow(_flacFolder, Row(lfTitle, lfHint, 58, 390), 360);
+        }
+        else _flacFolder?.Hide();
+
+        var suTitle = L.T("Сервер Navidrome / Subsonic (URL)", "Navidrome / OpenSubsonic server URL");
+        var suHint = L.T("Ваш личный FLAC-сервер в локальной сети (напр. http://192.168.1.100:4533)", "Your personal LAN/NAS FLAC server (e.g. http://192.168.1.100:4533)");
+        if (Matches(suTitle, suHint, "navidrome subsonic сервер url nas flac lossless"))
+        {
+            EnsureCatHeader();
+            EditInRow(_subUrl, Row(suTitle, suHint, 58, 390), 360);
+        }
+        else _subUrl?.Hide();
+
+        var snTitle = L.T("Navidrome — логин", "Navidrome — username");
+        var snHint = L.T("Имя пользователя в Navidrome / Subsonic", "Username for your Navidrome / Subsonic account");
+        if (Matches(snTitle, snHint, "navidrome subsonic логин user username"))
+        {
+            EnsureCatHeader();
+            EditInRow(_subUser, Row(snTitle, snHint, 54, 240), 210);
+        }
+        else _subUser?.Hide();
+
+        var spTitle = L.T("Navidrome — пароль", "Navidrome — password");
+        var spHint = L.T("Пароль от аккаунта Navidrome (передаётся как salted MD5 токен)", "Navidrome password (sent as salted MD5 Subsonic token)");
+        if (Matches(spTitle, spHint, "navidrome subsonic пароль password"))
+        {
+            EnsureCatHeader();
+            EditInRow(_subPass, Row(spTitle, spHint, 54, 240), 210);
+        }
+        else _subPass?.Hide();
+
+        var stTitle = L.T("Статус FLAC-серверов и хранилища", "FLAC servers & storage status");
+        var snap = LosslessResolver.GetStatusSnapshot();
+        string autoHint = !string.IsNullOrEmpty(_flacProbeSummary)
+            ? _flacProbeSummary
+            : string.Join("  ·  ", [
+                snap.LocalConfigured
+                    ? L.T($"Папка: {snap.LocalTrackCount} FLAC (0 мс, без лимитов)", $"Folder: {snap.LocalTrackCount} FLAC (0 ms, unlimited)")
+                    : L.T("Папка: не задана", "Folder: not set"),
+                snap.SubsonicConfigured
+                    ? (snap.SubsonicHasAuth ? L.T("Navidrome: готов (LAN, без лимитов)", "Navidrome: ready (LAN, unlimited)") : L.T("Navidrome: нужен логин/пароль", "Navidrome: needs login"))
+                    : L.T("Navidrome: выкл", "Navidrome: off"),
+                snap.PublicPlayableCount > 0
+                    ? L.T($"Публичные: {snap.PublicPlayableCount} (лимиты)", $"Public: {snap.PublicPlayableCount} (rate-limited)")
+                    : L.T("Публичные: 0 (офлайн)", "Public: 0 (offline)")
+            ]);
+        if (Matches(stTitle, autoHint, "flac серверы статус ограничения лимиты папка сеть navidrome public servers status"))
+        {
+            EnsureCatHeader();
+            var stRow = Row(stTitle, autoHint, 60, 180);
+            if (Visible(stRow.Y, stRow.H))
+            {
+                var pLbl = _flacProbing ? L.T("Проверка…", "Probing…") : L.T("Проверить", "Probe");
+                var pw = UI.PillWidth(Th.Refresh, pLbl);
+                if (UI.Pill(UI.Id("set:flacprobe"), stRow.Right - pw - 14, stRow.Y + 13, 34, Th.Refresh, pLbl, out _) && !_flacProbing)
+                {
+                    _flacProbing = true;
+                    App.Invalidate();
+                    _ = Task.Run(async () =>
+                    {
+                        var res = await LosslessResolver.ProbeAllSourcesAsync();
+                        App.Post(() =>
+                        {
+                            _flacProbeSummary = res;
+                            _flacProbing = false;
+                            Shell.Toast(res, 0xFF20F0BEu, 4200);
+                            App.Invalidate();
+                        });
+                    });
+                }
             }
         }
 
