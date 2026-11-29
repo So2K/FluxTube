@@ -1233,9 +1233,19 @@ local function set_volume_from_mouse(final)
     end
 end
 
+local function toggle_play_or_replay()
+    local eof = mp.get_property_bool("eof-reached", false)
+    if S.paused and (eof or (S.dur and S.dur > 1 and S.time and S.time >= S.dur - 0.6)) then
+        mp.commandv("seek", "0", "absolute+exact")
+        mp.set_property_bool("pause", false)
+    else
+        mp.commandv("cycle", "pause")
+    end
+end
+
 local function activate(id)
     if id == "play" or id == "video" then
-        mp.commandv("cycle", "pause")
+        toggle_play_or_replay()
         if id == "video" then S.bezel = { g = S.paused and G.play or G.pause, t = now() } end
     elseif id == "next" then app("next")
     elseif id == "mute" then mp.commandv("cycle", "mute")
@@ -1317,7 +1327,7 @@ mp.add_forced_key_binding("MBTN_RIGHT", "flux-right", function()
     layout()
     local h = hit()
     if (h == "video" or h == nil) and S.rclick == "pause" then
-        mp.commandv("cycle", "pause")
+        toggle_play_or_replay()
         S.bezel = { g = S.paused and G.play or G.pause, t = now() }
         S.last_move = now()
         wake(true)

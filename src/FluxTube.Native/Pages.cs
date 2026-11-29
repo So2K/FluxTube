@@ -1384,6 +1384,7 @@ public sealed class WatchPage : IPage
 
     private void StartLiveChat(string token)
     {
+        if (Shell.Current != this) return;
         _chatToken = token;
         var vid = Video.VideoId;
         var gen = ++_chatGen;
@@ -2636,6 +2637,7 @@ public sealed class WatchPage : IPage
                         sOpt.MusicImpactEffects && mpv.CurrentVideoId == id && !mpv.Paused && !mpv.Muted && mpv.Volume > 0);
                     MusicBounce.Pop(tfArt);
                 }
+                if (AppSettings.Current.RightClickPause && UI.RightClick(video)) mpv.TogglePause();
 
                 void DrawLosslessPill(float bx, float by)
                 {

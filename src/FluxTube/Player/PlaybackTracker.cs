@@ -250,7 +250,7 @@ public sealed class PlaybackTracker
             else
             {
                 // 3. never opened: one direct player request gives working links (see QuickStream); yt-dlp only if that fails
-                _p.Command("stop");
+                _p.Stop();
                 if (startPaused) _p.SetPause(true);
                 _ = Task.Run(async () =>
                 {

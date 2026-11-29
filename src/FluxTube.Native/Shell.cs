@@ -64,7 +64,29 @@ public static class Shell
     private static long _helperExitedAt;
     private static long _lastVolSfxAt, _volSaveDueAt, _suppressVolSfxUntil;
     private static bool _userMuted, _handoffMute, _pendingVideoRestore;
+    private static int _handoffMuteGen;
     private static long _videoHiddenSince;
+
+    /// <summary>Sets mpv mute programmatically with generation-guarded suppression so async libmpv events NEVER poison _userMuted.</summary>
+    private static void SetProgrammaticMute(bool mute, bool holdUntilFileLoaded = false)
+    {
+        int gen = ++_handoffMuteGen;
+        _handoffMute = true;
+        P.Command("set", "mute", mute ? "yes" : "no");
+        if (!holdUntilFileLoaded)
+            App.After(220, () => { if (_handoffMuteGen == gen) _handoffMute = false; });
+    }
+
+    private static void ClearPendingHandoff(bool restoreMute = true)
+    {
+        _pendingBgHandoff = null;
+        _pendingBgVideoId = null;
+        if (restoreMute && _handoffMute)
+        {
+            var owner = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : null;
+            SetProgrammaticMute(App.Mute || _userMuted || (owner is { CustomMuted: true }));
+        }
+    }
     public static bool UserMuted => _userMuted;
     public static string? MainTabKey => _mainTabKey;
     public static string? ActiveTabKey => _tab >= 0 && _tab < _tabs.Count ? _tabs[_tab].Key : null;
@@ -462,8 +484,7 @@ public static class Shell
             int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, 150);
             bool handoffMuted = App.Mute || _userMuted || owner.CustomMuted;
             // Silence main player immediately before spawning BgPlayer so both never overlap (+6 dB spike eliminated)
-            _handoffMute = true;
-            P.Command("set", "mute", "yes");
+            SetProgrammaticMute(true, holdUntilFileLoaded: true);
             P.SetPause(true);
             BgPlayers.Play(owner.PlayKey, pos, handoffVol, handoffMuted);
         }
@@ -489,8 +510,7 @@ public static class Shell
                 {
                     int handoffVol = prev.CustomVolume >= 0 ? prev.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, 150);
                     bool handoffMuted = App.Mute || _userMuted || prev.CustomMuted;
-                    _handoffMute = true;
-                    P.Command("set", "mute", "yes");
+                    SetProgrammaticMute(true, holdUntilFileLoaded: true);
                     P.SetPause(true);
                     BgPlayers.Play(prev.PlayKey, pos, handoffVol, handoffMuted);
                 }
@@ -559,10 +579,17 @@ public static class Shell
             if (_mainTabKey == removed.Key && T.CurrentSource != "shorts")
             {
                 if (Pip.Active) Pip.Exit();
+                _playReqGen++;
+                ClearPendingHandoff(restoreMute: true);
                 T.Stop();
                 _mainTabKey = null;
                 VideoReady = false;
             }
+        }
+        else if (_mainTabKey == removed.Key)
+        {
+            _mainTabKey = null;
+            ClearPendingHandoff(restoreMute: true);
         }
         _closedTabs.Add(new Tab { Kind = removed.Kind, Arg = removed.Arg, Title = removed.Title, Sub = removed.Sub, KeepInBg = removed.KeepInBg, StartPaused = wasPaused, Position = removed.Position });
         if (_closedTabs.Count > 12) _closedTabs.RemoveAt(0);
@@ -593,6 +620,9 @@ public static class Shell
                 if (rem.Arg != kept.Arg) _tabPos.Remove(rem.Arg);
                 if (_mainTabKey == rem.Key && T.CurrentSource != "shorts")
                 {
+                    if (Pip.Active) Pip.Exit();
+                    _playReqGen++;
+                    ClearPendingHandoff(restoreMute: true);
                     T.Stop();
                     _mainTabKey = null;
                     VideoReady = false;
@@ -603,13 +633,25 @@ public static class Shell
         _tab = 0;
         if (_cur == null || needSwitch)
         {
-            if (kept.Kind == "video" && BgPlayers.Has(kept.PlayKey))
+            if (kept.Kind == "video" && !Pip.Active)
             {
-                var pos = BgPlayers.GetTimePos(kept.PlayKey);
-                kept.Position = pos;
-                kept.StartPaused = BgPlayers.IsPaused(kept.PlayKey);
-                SaveTabPos(kept.Arg, pos);
+                if (AppSettings.Current.AudioOnlyMode != kept.AudioOnly)
+                {
+                    AppSettings.Current.AudioOnlyMode = kept.AudioOnly;
+                    if (kept.AudioOnly) { _pendingVideoRestore = false; P.SetVideoEnabled(false); }
+                    else _pendingVideoRestore = true;
+                }
+                if (BgPlayers.Has(kept.PlayKey))
+                {
+                    var pos = BgPlayers.GetTimePos(kept.PlayKey);
+                    kept.Position = pos;
+                    kept.StartPaused = BgPlayers.IsPaused(kept.PlayKey);
+                    SaveTabPos(kept.Arg, pos);
+                }
             }
+            _back.Clear();
+            _forward.Clear();
+            SharePanel.Close();
             Navigate(PageFor(kept), push: false);
         }
         App.Invalidate();
@@ -630,6 +672,9 @@ public static class Shell
                 if (!VideoStillOpenInOtherTab(rem.Arg, -1)) _tabPos.Remove(rem.Arg);
                 if (_mainTabKey == rem.Key && T.CurrentSource != "shorts")
                 {
+                    if (Pip.Active) Pip.Exit();
+                    _playReqGen++;
+                    ClearPendingHandoff(restoreMute: true);
                     T.Stop();
                     _mainTabKey = null;
                     VideoReady = false;
@@ -1277,16 +1322,22 @@ public static class Shell
         {
             if (_handoffMute) return;
             _userMuted = m;
+            var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : null;
+            if (ownerTab != null && !m) ownerTab.CustomMuted = false;
             Sfx.Toggle(!m);
             App.Invalidate();
         };
-        T.PlaybackUnavailable += msg => Toast(msg, Th.Brand, 9000);
+        T.PlaybackUnavailable += msg => { ClearPendingHandoff(restoreMute: true); Toast(msg, Th.Brand, 9000); };
         T.VerificationRequired += VerifyYouTube;
         P.LoadFailed += msg =>
         {
             if (T.Retrying) Toast(L.T("Поток оборвался, открываю заново…", "Stream interrupted, reconnecting…"), Th.Warn, 2500);
-            else Toast(L.T($"Видео не открылось ({msg}). Попробуйте другое качество в настройках или обновите страницу.",
-                           $"Could not open video ({msg}). Try another quality in Settings or refresh the page."), Th.Brand, 9000);
+            else
+            {
+                ClearPendingHandoff(restoreMute: true);
+                Toast(L.T($"Видео не открылось ({msg}). Попробуйте другое качество в настройках или обновите страницу.",
+                          $"Could not open video ({msg}). Try another quality in Settings or refresh the page."), Th.Brand, 9000);
+            }
         };
         P.EndOfFile += OnEnded;
         P.TimeChanged += t =>
@@ -1330,11 +1381,9 @@ public static class Shell
             _pendingBgVideoId = null;
             var live = BgPlayers.Stop(id, saveToDb: false);
             if (live > 0.3 && Math.Abs(live - P.TimePos) > 0.2) P.SeekAbsolute(live);
-            var activeTab = _tab >= 0 && _tab < _tabs.Count ? _tabs[_tab] : null;
-            bool wantMute = App.Mute || _userMuted || (activeTab is { CustomMuted: true });
-            _handoffMute = true;
-            P.Command("set", "mute", wantMute ? "yes" : "no");
-            App.After(120, () => _handoffMute = false);
+            var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : (_tab >= 0 && _tab < _tabs.Count ? _tabs[_tab] : null);
+            bool wantMute = App.Mute || _userMuted || (ownerTab is { CustomMuted: true });
+            SetProgrammaticMute(wantMute);
         };
         _ = Task.Run(YtDlp.UpdateIfStaleAsync);
         _cookieStamp = CookieStamp();
@@ -1444,8 +1493,8 @@ public static class Shell
             _forward.Add(_cur);
             if (_forward.Count > 16) _forward.RemoveAt(0);
         }
-        Navigate(prev, push: false);
         SyncTab(prev);
+        Navigate(prev, push: false);
     }
 
     public static void Forward()
@@ -1460,8 +1509,8 @@ public static class Shell
             _back.Add(_cur);
             if (_back.Count > 16) _back.RemoveAt(0);
         }
-        Navigate(next, push: false);
         SyncTab(next);
+        Navigate(next, push: false);
     }
 
     /// <summary>The active tab follows the page on screen, also when the user steps back.</summary>
@@ -1620,30 +1669,28 @@ public static class Shell
         void StartNow()
         {
             if (reqGen != _playReqGen || !P.IsReady) return;
+            if (tab != null && (_tab < 0 || _tab >= _tabs.Count || _tabs[_tab].Key != tab.Key)) return;
             _mainTabKey = tab?.Key;
             if (Pip.Active && forceReplacePip) Pip.UpdatePinned(v.VideoId, tab?.Key);
             _pendingBgHandoff = fromBackground ? playKey : null;
             _pendingBgVideoId = fromBackground ? v.VideoId : null;
 
-            // Keep exact volume consistent across tab switches (zero jump, zero bogus SFX!)
+            // Keep exact volume consistent across tab switches (never auto-unmute before handoff mute is configured!)
             int wantVol = tab is { CustomVolume: >= 0 } ? tab.CustomVolume : Math.Clamp(AppSettings.Current.Volume, 0, 150);
             if (Math.Abs(P.Volume - wantVol) > 0.5)
             {
                 _suppressVolSfxUntil = Environment.TickCount64 + 350;
-                P.SetVolumeSmooth(wantVol, 0);
+                P.SetVolumeSmooth(wantVol, 0, autoUnmute: false);
             }
 
             if (fromBackground)
             {
-                _handoffMute = true;
-                P.Command("set", "mute", "yes");
+                SetProgrammaticMute(true, holdUntilFileLoaded: true);
             }
             else
             {
                 bool wantMute = App.Mute || _userMuted || (tab is { CustomMuted: true });
-                _handoffMute = true;
-                P.Command("set", "mute", wantMute ? "yes" : "no");
-                App.After(120, () => _handoffMute = false);
+                SetProgrammaticMute(wantMute);
             }
             if (v.IsShort && source == "shorts") P.Command("set", "loop-file", "inf");
             else if (T.Current?.VideoId != v.VideoId || T.CurrentSource == "shorts") P.Command("set", "loop-file", "no");
@@ -2985,7 +3032,8 @@ public static class Shell
         if (!Pip.Active)
         {
             var vis = _videoRect.Intersect(_videoClip);
-            var show = _videoWanted && _videoFor != null && VideoShown(_videoFor) && vis.W > 1 && vis.H > 1;
+            bool allowRestore = _pendingVideoRestore && _videoWanted && _videoFor != null && T.Current?.VideoId == _videoFor && vis.W > 1 && vis.H > 1;
+            var show = (_videoWanted && _videoFor != null && VideoShown(_videoFor) && vis.W > 1 && vis.H > 1) || allowRestore;
             if (show)
             {
                 var s = Gfx.Scale;
@@ -3149,7 +3197,7 @@ public static class Shell
         }
         else if (T.Current != null && P.HasMedia)
         {
-            P.Command("keypress", "SPACE");
+            P.TogglePause();
         }
         return true;
     }
@@ -3181,6 +3229,7 @@ public static class Shell
     public static bool Key(int vk, bool ctrl, bool alt)
     {
         if (Menus.Open && Menus.Key(vk)) return true;
+        if (Menus.Open && vk != W.VK_ESCAPE) return true;
         if (vk == W.VK_ESCAPE)
         {
             if (UI.AutoScrollActive) UI.StopAutoScroll();

@@ -674,6 +674,7 @@ public static partial class Images
         while (n < 24 && _ready.TryDequeue(out var img))
         {
             if (Volatile.Read(ref img.State) != 1) continue;
+            if (!_map.TryGetValue(img.Key, out var cur) || !ReferenceEquals(cur, img)) { Volatile.Write(ref img.State, 4); continue; }
             Upload(img, fade: !img.Warm);
             n++;
             if (System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds > budgetMs) break;
@@ -717,7 +718,10 @@ public static partial class Images
             foreach (var img in _map.Values)
             {
                 if (Volatile.Read(ref img.State) is 1 or 3 or 4 && frame - Volatile.Read(ref img.WantedFrame) > age)
+                {
+                    Volatile.Write(ref img.State, 4);
                     _staleKeyBuf.Add(img.Key);
+                }
             }
             for (int i = 0; i < _staleKeyBuf.Count; i++) _map.Remove(_staleKeyBuf[i]);
             _staleKeyBuf.Clear();

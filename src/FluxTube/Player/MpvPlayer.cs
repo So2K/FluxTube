@@ -536,7 +536,7 @@ public sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>Smoothly ramps mpv volume to target (0..150) over ~100ms instead of a harsh step jump.</summary>
-    public void SetVolumeSmooth(double target, int durationMs = 95)
+    public void SetVolumeSmooth(double target, int durationMs = 95, bool autoUnmute = true)
     {
         target = Math.Clamp(Math.Round(target), 0, 150);
         var start = _volTarget >= 0 ? Volume : Volume;
@@ -546,7 +546,7 @@ public sealed class MpvPlayer : IDisposable
             Volume = target;
             return;
         }
-        if (target > 0 && Muted)
+        if (autoUnmute && target > 0 && Muted)
         {
             Muted = false;
             Set("mute", "no");
@@ -690,6 +690,7 @@ public sealed class MpvPlayer : IDisposable
         AudioBitrateKbps = expectedBitrateKbps;
         _ = Task.Run(async () =>
         {
+            Interlocked.Increment(ref _internalVolFade);
             try
             {
                 // Soft dip down to 25% over 6 steps (~96ms)
@@ -717,8 +718,17 @@ public sealed class MpvPlayer : IDisposable
                 Volume = baseVol;
             }
             catch { }
+            finally
+            {
+                if (rampGen == Volatile.Read(ref _volRampGen) && IsReady)
+                    Command("set", "volume", baseVol.ToString("0.#", CultureInfo.InvariantCulture));
+                Interlocked.Decrement(ref _internalVolFade);
+            }
         });
     }
+
+    private int _internalVolFade;
+    public volatile bool EofReached;
 
     /// <summary>Instant A/B toggle between the attached Lossless FLAC track and the original YouTube audio track (aid=1).</summary>
     public bool ToggleLosslessAB()
@@ -733,9 +743,19 @@ public sealed class MpvPlayer : IDisposable
         return true; // switched to FLAC
     }
 
-    public void TogglePause() => Command("cycle", "pause");
+    public void TogglePause()
+    {
+        if (Paused && (EofReached || (Duration > 1.0 && TimePos >= Duration - 0.6)))
+        {
+            EofReached = false;
+            SeekAbsolute(0);
+            SetPause(false);
+            return;
+        }
+        Command("cycle", "pause");
+    }
     public void SetPause(bool p) { Paused = p; Set("pause", p ? "yes" : "no"); }
-    public void SeekAbsolute(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute");
+    public void SeekAbsolute(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute"); }
     /// <summary>Keyframe-aligned seek for SponsorBlock auto-skips: instant video+audio lock with zero frozen D3D11VA frames.</summary>
     public void SeekKeyframe(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
     public void ShowText(string text, int ms = 1800) => Command("show-text", text, ms.ToString());
@@ -1419,17 +1439,24 @@ public sealed class MpvPlayer : IDisposable
                             break;
                         }
                         case 5:
-                            if (Marshal.ReadInt32(p.data) != 0)
+                        {
+                            bool eof = Marshal.ReadInt32(p.data) != 0;
+                            EofReached = eof;
+                            if (eof)
                             {
                                 var gen = Volatile.Read(ref _loadGen);
                                 Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) EndOfFile?.Invoke(true); });
                             }
                             break;
+                        }
                         case 6:
                         {
                             var v = Marshal.PtrToStructure<double>(p.data);
-                            Volume = v;
-                            if (volSeen) Ui(() => VolumeChanged?.Invoke(v));
+                            if (Volatile.Read(ref _internalVolFade) == 0)
+                            {
+                                Volume = v;
+                                if (volSeen) Ui(() => VolumeChanged?.Invoke(v));
+                            }
                             volSeen = true;
                             break;
                         }

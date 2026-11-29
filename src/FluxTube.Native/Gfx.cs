@@ -934,6 +934,7 @@ public static unsafe class Gfx
     public static void ApplyScale()
     {
         if (DC == null || _hwnd == 0) return;
+        if (_drawing) { App.Post(ApplyScale); return; }
         var next = TargetScale();
         if (MathF.Abs(next - Scale) < 0.001f) return;
         DC.Target = null;
@@ -1335,17 +1336,24 @@ public static unsafe class Gfx
     public static bool End()
     {
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_activeTarget == _sceneBmp && _sceneBmp != null && _target != null)
+        SharpGen.Runtime.Result hr;
+        try
         {
             for (int i = _clipDepth - 1; i >= 0; i--) DC.PopAxisAlignedClip();
             _clipDepth = 0;
-            DC.Transform = Matrix3x2.Identity;
-            DC.Target = _target;
-            // Bit-exact 1:1 physical pixel blit preserves razor-sharp DirectWrite vector text!
-            DC.DrawBitmap(_sceneBmp, new Vortice.RawRectF(0, 0, W, H), 1f, Vortice.Direct2D1.InterpolationMode.NearestNeighbor, null, null);
+            if (_activeTarget == _sceneBmp && _sceneBmp != null && _target != null)
+            {
+                DC.Transform = Matrix3x2.Identity;
+                DC.Target = _target;
+                // Bit-exact 1:1 physical pixel blit preserves razor-sharp DirectWrite vector text!
+                DC.DrawBitmap(_sceneBmp, new Vortice.RawRectF(0, 0, W, H), 1f, Vortice.Direct2D1.InterpolationMode.NearestNeighbor, null, null);
+            }
+            hr = DC.EndDraw();
         }
-        var hr = DC.EndDraw();
-        _drawing = false;
+        finally
+        {
+            _drawing = false;
+        }
         FlushMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         if (hr.Success) hr = _swap.Present(IsLiveResizing ? 0u : 1u, PresentFlags.None);
         Occluded = hr.Code == 0x087A0001; // DXGI_STATUS_OCCLUDED
@@ -1596,11 +1604,12 @@ public static unsafe class Gfx
             DC.FillRectangle(new Vortice.RawRectF(0, 0, w, h), _grainBrush);
         }
 
-        // Deep cinema dimming veil across the entire backdrop in Audio-Only mode (tames light themes & bright videos cleanly!)
-        float audioDim = UI.Anim(UI.Id("gfx:audiodim"), Shell.IsAudioOnlyActive ? 1f : 0f, 10);
+        // Subtle cinema dimming veil ONLY on WatchPage in Audio-Only mode (never darkens Settings/Home or breaks Light theme contrast!)
+        bool wantAudioDim = Shell.IsAudioOnlyActive && Shell.Current is Pages.WatchPage;
+        float audioDim = UI.Anim(UI.Id("gfx:audiodim"), wantAudioDim ? 1f : 0f, 10);
         if (audioDim > 0.01f)
         {
-            float dimStrength = Th.Light ? 0.62f : 0.42f;
+            float dimStrength = Th.Light ? 0.08f : 0.38f;
             Fill(new R(0, 0, w, h), Fade(0xFF030308, audioDim * dimStrength));
         }
     }
@@ -2545,15 +2554,40 @@ public static class MusicBounce
         {
             if (Active)
             {
-                Active = false;
-                Kick = Bass = Mid = High = HighPeak = LoudnessGain = _bassAvg = 0f;
-                _sprX = _sprY = _velX = _velY = _sprRot = _velRot = _sprSc = _velSc = 0f;
-                _wPiston = _wCross = _wBuildup = _wDrop = 0f; _wSway = 1f;
-                Array.Clear(_cx); Array.Clear(_cy); Array.Clear(_cvx); Array.Clear(_cvy);
-                Array.Clear(_crot); Array.Clear(_csc);
-                Array.Clear(_bandAvg);
-                Array.Clear(_bandPulse);
-                Array.Clear(_bandTrans);
+                // Smooth cinematic decay to rest on pause (~0.3s) instead of jarring instant snap-to-zero!
+                dt = Math.Clamp(dt, 0.003f, 0.04f);
+                float k = MathF.Exp(-dt * 9.5f);
+                Kick *= k; Bass *= k; Mid *= k; High *= k; HighPeak *= k; LoudnessGain *= k; _bassAvg *= k;
+                _sprX *= k; _sprY *= k; _velX *= k; _velY *= k;
+                _sprRot *= k; _velRot *= k; _sprSc *= k; _velSc *= k;
+                float rem = MathF.Abs(_sprX) + MathF.Abs(_sprY) + MathF.Abs(_sprRot) * 10f + MathF.Abs(_sprSc) * 20f + Kick + Bass;
+                for (int i = 0; i < ChainLen; i++)
+                {
+                    _cx[i] *= k; _cy[i] *= k; _cvx[i] *= k; _cvy[i] *= k;
+                    _crot[i] *= k; _csc[i] *= k;
+                    rem += MathF.Abs(_cx[i]) + MathF.Abs(_cy[i]) + MathF.Abs(_crot[i]) * 10f;
+                }
+                for (int i = 0; i < 32; i++)
+                {
+                    _bandPulse[i] *= k;
+                    _bandTrans[i] *= k;
+                    _bandAvg[i] *= k;
+                    rem += _bandPulse[i] + _bandTrans[i];
+                }
+                if (rem < 0.015f)
+                {
+                    Active = false;
+                    Kick = Bass = Mid = High = HighPeak = LoudnessGain = _bassAvg = 0f;
+                    _sprX = _sprY = _velX = _velY = _sprRot = _velRot = _sprSc = _velSc = 0f;
+                    _wPiston = _wCross = _wBuildup = _wDrop = 0f; _wSway = 1f;
+                    Array.Clear(_cx); Array.Clear(_cy); Array.Clear(_cvx); Array.Clear(_cvy);
+                    Array.Clear(_crot); Array.Clear(_csc);
+                    Array.Clear(_bandAvg); Array.Clear(_bandPulse); Array.Clear(_bandTrans);
+                }
+                else
+                {
+                    UI.Animate();
+                }
             }
             return;
         }

@@ -221,12 +221,15 @@ public static class BgPlayers
 
         public void TogglePause()
         {
+            bool next;
             lock (_stateLock)
             {
-                _wantPaused = !Paused;
-                if (Volatile.Read(ref _ctx) == IntPtr.Zero) { Paused = _wantPaused; return; }
+                next = !Paused;
+                _wantPaused = next;
+                Paused = next;
+                if (Volatile.Read(ref _ctx) == IntPtr.Zero) return;
             }
-            Cmd("cycle", "pause");
+            Cmd("set", "pause", next ? "yes" : "no");
         }
 
         public void SetPause(bool p)
@@ -234,19 +237,23 @@ public static class BgPlayers
             lock (_stateLock)
             {
                 _wantPaused = p;
-                if (Volatile.Read(ref _ctx) == IntPtr.Zero) { Paused = p; return; }
+                Paused = p;
+                if (Volatile.Read(ref _ctx) == IntPtr.Zero) return;
             }
             Cmd("set", "pause", p ? "yes" : "no");
         }
 
         public void ToggleMute()
         {
+            bool next;
             lock (_stateLock)
             {
-                _wantMuted = !Muted;
-                if (Volatile.Read(ref _ctx) == IntPtr.Zero) { Muted = _wantMuted; return; }
+                next = !Muted;
+                _wantMuted = next;
+                Muted = next;
+                if (Volatile.Read(ref _ctx) == IntPtr.Zero) return;
             }
-            Cmd("cycle", "mute");
+            Cmd("set", "mute", next ? "yes" : "no");
         }
 
         public void SetVolumeSmooth(int target)
