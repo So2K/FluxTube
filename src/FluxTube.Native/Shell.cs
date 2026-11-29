@@ -2507,12 +2507,13 @@ public static class Shell
             else Gfx.Fill(new R(sideW, h - barH, w - sideW, barH), Th.Panel);
         }
 
-        // Audio-Only cinema UI dimming veil over app chrome (keeps topbar, tabs, sidebar & bright UI comfortably dark!)
-        float chromeDim = UI.Anim(UI.Id("shell:audiodim"), IsAudioOnlyActive ? 1f : 0f, 10);
-        float quietUiDim = (IsAudioOnlyActive && stagePlaying) ? AudioAnalyzer.QuietDim * 0.24f : 0f;
+        // Audio-Only cinema UI dimming veil over app chrome ONLY on WatchPage (and never muddy-darkens Light themes or Settings/Home!)
+        bool wantChromeDim = IsAudioOnlyActive && _cur is WatchPage && MusicStageRect.W > 10f && MusicStageRect.H > 10f && !Th.Light;
+        float chromeDim = UI.Anim(UI.Id("shell:audiodim"), wantChromeDim ? 1f : 0f, 10);
+        float quietUiDim = (wantChromeDim && stagePlaying) ? AudioAnalyzer.QuietDim * 0.24f : 0f;
         if (chromeDim > 0.01f || quietUiDim > 0.01f)
         {
-            float baseVeil = chromeDim * (Th.Light ? 0.34f : 0.22f) + quietUiDim;
+            float baseVeil = chromeDim * 0.22f + quietUiDim;
             uint veil = Gfx.Fade(0xFF020206, Math.Clamp(baseVeil, 0f, 0.62f));
             // Top bar + Tab strip
             Gfx.Fill(new R(0, 0, w, TopH + tabsH), veil);

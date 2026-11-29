@@ -1604,13 +1604,12 @@ public static unsafe class Gfx
             DC.FillRectangle(new Vortice.RawRectF(0, 0, w, h), _grainBrush);
         }
 
-        // Subtle cinema dimming veil ONLY on WatchPage in Audio-Only mode (never darkens Settings/Home or breaks Light theme contrast!)
-        bool wantAudioDim = Shell.IsAudioOnlyActive && Shell.Current is Pages.WatchPage;
+        // Subtle cinema dimming veil ONLY on WatchPage in Audio-Only mode on dark themes (never dims Settings/Home or muddies Light themes!)
+        bool wantAudioDim = Shell.IsAudioOnlyActive && Shell.Current is Pages.WatchPage && !Th.Light;
         float audioDim = UI.Anim(UI.Id("gfx:audiodim"), wantAudioDim ? 1f : 0f, 10);
         if (audioDim > 0.01f)
         {
-            float dimStrength = Th.Light ? 0.08f : 0.38f;
-            Fill(new R(0, 0, w, h), Fade(0xFF030308, audioDim * dimStrength));
+            Fill(new R(0, 0, w, h), Fade(0xFF030308, audioDim * 0.38f));
         }
     }
 
