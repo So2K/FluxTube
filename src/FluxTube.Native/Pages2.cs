@@ -261,7 +261,12 @@ public sealed class DownloadsPage : IPage
             var t = Gfx.Draw(d.Title, tx, ry + 6, 15, Th.Text, 600, w, 2);
             Gfx.Draw(d.Channel, tx, ry + t.H + 10, 13, Th.Sub, 400, w);
             Gfx.Draw(d.StatusText, tx, ry + t.H + 30, 12.5f, d.Status == "error" ? Th.Warn : Th.Sub, 400, w);
-            if (d.IsActive) UI.Progress(new R(tx, ry + t.H + 54, w, 4), d.Progress / 100, Th.A(0.2f));
+            if (d.IsActive)
+            {
+                var barR = new R(tx, ry + t.H + 54, w, 4);
+                if (d.IsIndeterminate) UI.ProgressIndeterminate(barR, Th.A(0.2f));
+                else UI.Progress(barR, d.Progress / 100, Th.A(0.2f));
+            }
 
             bx -= 36; if (UI.IconButton(UI.Id(id, 1), new R(bx, ry + 34, 36, 36), Th.Delete)) App.Post(() => Delete(d));
             if (!d.IsActive && !d.IsDone) { bx -= 40; if (UI.IconButton(UI.Id(id, 2), new R(bx, ry + 34, 36, 36), Th.Refresh)) Downloader.Instance.Retry(d); }

@@ -27,17 +27,60 @@ public sealed class DownloadItem : INotifyPropertyChanged
     public string Status
     {
         get => _status;
-        set { if (Set(ref _status, value)) { On(nameof(StatusText)); On(nameof(IsActive)); On(nameof(IsDone)); } }
+        set
+        {
+            if (Set(ref _status, value))
+            {
+                On(nameof(StatusText));
+                On(nameof(IsActive));
+                On(nameof(IsDone));
+                On(nameof(IsIndeterminate));
+            }
+        }
     }
 
     private double _progress;
-    public double Progress { get => _progress; set => Set(ref _progress, value); }
+    public double Progress
+    {
+        get => _progress;
+        set
+        {
+            var wasZero = _progress <= 0;
+            if (Set(ref _progress, value))
+            {
+                On(nameof(StatusText));
+                if (wasZero != (_progress <= 0)) On(nameof(IsIndeterminate));
+            }
+        }
+    }
 
     private string _speed = "";
     public string Speed { get => _speed; set { if (Set(ref _speed, value)) On(nameof(StatusText)); } }
 
+    private bool _isPostProcessing;
+    public bool IsPostProcessing
+    {
+        get => _isPostProcessing;
+        set
+        {
+            if (Set(ref _isPostProcessing, value))
+            {
+                On(nameof(StatusText));
+                On(nameof(IsIndeterminate));
+            }
+        }
+    }
+
+    private string _postProcessText = "";
+    public string PostProcessText
+    {
+        get => _postProcessText;
+        set { if (Set(ref _postProcessText, value)) On(nameof(StatusText)); }
+    }
+
     public bool IsActive => Status is "queued" or "downloading";
     public bool IsDone => Status == "done";
+    public bool IsIndeterminate => Status == "downloading" && (IsPostProcessing || Progress <= 0);
 
     public string Thumb => ThumbFile != null && System.IO.File.Exists(ThumbFile)
         ? new Uri(ThumbFile).AbsoluteUri
@@ -46,14 +89,20 @@ public sealed class DownloadItem : INotifyPropertyChanged
     public string StatusText => Status switch
     {
         "queued" => L.T("В очереди", "Queued"),
-        "downloading" => $"{Progress:0.0}% · {Speed}",
+        "downloading" => IsPostProcessing
+            ? (!string.IsNullOrEmpty(PostProcessText) ? PostProcessText : L.T("Обработка файла…", "Processing file…"))
+            : Progress <= 0 && string.IsNullOrEmpty(Speed)
+                ? L.T("Подготовка…", "Preparing…")
+                : string.IsNullOrEmpty(Speed)
+                    ? $"{Progress:0.0}%"
+                    : $"{Progress:0.0}% · {Speed}",
         "done" => $"{Fmt.Size(SizeBytes)} · {Fmt.Time(DurationS)} · {Quality}",
         "error" => L.T("Ошибка: ", "Error: ") + Error,
         "canceled" => L.T("Отменено", "Canceled"),
         _ => Status,
     };
 
-    public void Refresh() { On(nameof(StatusText)); On(nameof(Thumb)); }
+    public void Refresh() { On(nameof(StatusText)); On(nameof(Thumb)); On(nameof(IsIndeterminate)); }
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private void On([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));

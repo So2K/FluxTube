@@ -31,9 +31,42 @@ public static class YtDlp
         if (s.Impersonate && !forPlayer) yield return "impersonate=chrome";
         if (EffectiveProxy is { } proxy) yield return "proxy=" + proxy;
         if (forPlayer && s.MarkWatched && CookieStore.IsLoggedIn) yield return "mark-watched=";
-        if (Paths.Ffmpeg != null) yield return "ffmpeg-location=" + Paths.Ffmpeg;
+        if (Paths.FfmpegDir is { } ffDir) yield return "ffmpeg-location=" + ffDir;
         // yt-dlp's automatic Deno discovery can fail on blocked Windows mount points in PATH.
         if (Paths.Deno is { } deno) yield return "js-runtimes=deno:" + deno;
+    }
+
+    private static string? _sanitizedPath;
+
+    /// <summary>
+    /// Filters out broken or untrusted Windows mount points from PATH (e.g. WinError 448)
+    /// that crash Python's shutil.which inside yt-dlp, and prepends the bundled ffmpeg dir.
+    /// </summary>
+    public static string SanitizePathEnv()
+    {
+        if (_sanitizedPath != null) return _sanitizedPath;
+        var kept = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void TryAdd(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            var dir = raw.Trim().Trim('"');
+            if (dir.Length == 0 || !seen.Add(dir)) return;
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                // Reading the first entry immediately catches WinError 448 (untrusted mount point)
+                // without scanning the full directory.
+                using var e = Directory.EnumerateFileSystemEntries(dir).GetEnumerator();
+                e.MoveNext();
+                kept.Add(dir);
+            }
+            catch { }
+        }
+        TryAdd(Paths.FfmpegDir);
+        foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            TryAdd(entry);
+        return _sanitizedPath = string.Join(';', kept);
     }
 
     /// <summary>Same options as command-line arguments.</summary>

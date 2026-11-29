@@ -52,7 +52,7 @@
                             <TextBlock Text="{Binding Title}" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
                             <TextBlock Text="{Binding Channel}" FontSize="13" Foreground="{StaticResource SubtleTextBrush}" />
                             <TextBlock Text="{Binding StatusText}" FontSize="12.5" Foreground="{StaticResource SubtleTextBrush}" TextWrapping="Wrap" MaxLines="2" />
-                            <ProgressBar Value="{Binding Progress}" Maximum="100" Foreground="{StaticResource BrandBrush}"
+                            <ProgressBar Value="{Binding Progress}" Maximum="100" IsIndeterminate="{Binding IsIndeterminate}" Foreground="{StaticResource BrandBrush}"
                                          Visibility="{Binding IsActive, Converter={StaticResource VisibleIf}}" />
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">

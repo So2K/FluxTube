@@ -362,15 +362,18 @@ public sealed class ShortsPage : IPage
         else if (_commentsFor != null && _commentsFor != v.VideoId) ResetComments();
 
         for (int k = 3; k >= 1; k--)
-            if (_i + k < _items.Count) PrefetchShort(_items[_i + k]);
-        if (_i - 1 >= 0) PrefetchShort(_items[_i - 1]);
+            if (_i + k < _items.Count) PrefetchShort(_items[_i + k], resolverBackup: k <= 2);
+        if (_i - 1 >= 0) PrefetchShort(_items[_i - 1], resolverBackup: false);
         if (_feed && _i >= _items.Count - 5 && _next != null) LoadMore();
     }
 
-    private void PrefetchShort(VideoItem item)
+    private void PrefetchShort(VideoItem item, bool resolverBackup)
     {
         if (!QuickStream.IsBlocked) QuickStream.Prefetch(item.VideoId);
-        else if (item.VideoId == NextItem?.VideoId) Resolver.Instance.Prefetch(item.VideoId, urgent: true);
+        // The direct player request often answers LOGIN_REQUIRED for Shorts; then the swipe used to wait 2-12 s for
+        // yt-dlp with a frozen poster. Keep a yt-dlp link ready for the next two Shorts so a swipe always starts at once.
+        if (resolverBackup || QuickStream.IsBlocked)
+            Resolver.Instance.Prefetch(item.VideoId, urgent: item.VideoId == NextItem?.VideoId);
         NeedInfo(item);
         Images.Get($"https://i.ytimg.com/vi/{item.VideoId}/oar2.jpg", _videoW, _videoH);
     }

@@ -76,6 +76,7 @@ public sealed class MpvPlayer : IDisposable
     private LiveFrameSample _latestSample;
     private int _frameSampleInFlight;
     private long _frameSampleSentAt;
+    private long _lastFrameSampleAt;
     private int _frameSampleReqLoadGen;
     private int _frameSampleGen;
     private int _frameDirty;
@@ -279,8 +280,9 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "osd-font", "Segoe UI");
             Opt(ctx, "osd-font-size", "28");
             Opt(ctx, "demuxer-thread", "yes");
-            Opt(ctx, "demuxer-max-bytes", "64MiB");
-            Opt(ctx, "demuxer-max-back-bytes", "32MiB");
+            // 64 MiB held only ~15 s of 4K/1440p VP9/AV1, so the cache ran dry on bitrate spikes: room for the full 30 s readahead
+            Opt(ctx, "demuxer-max-bytes", "160MiB");
+            Opt(ctx, "demuxer-max-back-bytes", "48MiB");
             // Allow dropping non-reference frames during exact HR-seek so 4K/60 seeks snap to exact A/V sync without multi-second stalls
             Opt(ctx, "hr-seek", "yes");
             Opt(ctx, "hr-seek-framedrop", "yes");
@@ -801,6 +803,15 @@ public sealed class MpvPlayer : IDisposable
         long now = Environment.TickCount64;
         // Never issue screenshot-raw during load/seek/reconfig settling (prevents GPU readback races with VO init!)
         if (now - Volatile.Read(ref _lastTransitionAt) < 1200) return;
+        // screenshot-raw converts the FULL decoded frame to RGB on mpv's playback thread: at 1080p+ doing that several
+        // times a second steals 10-50 ms per call and makes playback visibly stutter. Throttle by resolution.
+        long pixels = (long)Volatile.Read(ref _videoWidth) * Math.Max(1, Volatile.Read(ref _videoHeight));
+        long minGap = Paused ? 250
+            : pixels > 2560L * 1440 ? 3000
+            : pixels > 1920L * 1080 ? 1800
+            : pixels > 1280L * 720 ? 1000
+            : 600;
+        if (now - Volatile.Read(ref _lastFrameSampleAt) < minGap) return;
         if (Interlocked.CompareExchange(ref _frameSampleInFlight, 1, 0) != 0)
         {
             if (now - Volatile.Read(ref _frameSampleSentAt) < 1800) return;
@@ -812,6 +823,7 @@ public sealed class MpvPlayer : IDisposable
             Volatile.Write(ref _frameSampleSentAt, now);
         }
         Volatile.Write(ref _frameSampleReqLoadGen, Volatile.Read(ref _loadGen));
+        Volatile.Write(ref _lastFrameSampleAt, now);
 
         fixed (byte* pCmd = "screenshot-raw\0"u8)
         fixed (byte* pMode = "video\0"u8)

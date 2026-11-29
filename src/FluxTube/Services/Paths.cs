@@ -32,28 +32,57 @@ public static class Paths
     }
 
     private static string? _ffmpeg;
-    public static string? Ffmpeg => _ffmpeg ??= FindOnPath("ffmpeg.exe");
+    public static string? Ffmpeg => _ffmpeg ??= FindFfmpeg();
+    /// <summary>Directory containing ffmpeg.exe (and ideally ffprobe.exe) for yt-dlp --ffmpeg-location.</summary>
+    public static string? FfmpegDir => Ffmpeg is { } f ? Path.GetDirectoryName(f) ?? f : null;
     private static string? _deno;
     public static string? Deno => _deno ??= FindOnPath("deno.exe");
 
-    public static string? FindOnPath(string exe)
+    private static IEnumerable<string> ToolSearchDirs()
     {
-        var bundled = Path.Combine(AppContext.BaseDirectory, "tools", exe);
-        if (File.Exists(bundled)) return bundled;
+        yield return Path.Combine(AppContext.BaseDirectory, "tools");
         // The packaged WinUI helper lives in web/ and shares the native app's tools.
         var baseDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         if (Path.GetFileName(baseDirectory).Equals("web", StringComparison.OrdinalIgnoreCase) &&
             Path.GetDirectoryName(baseDirectory) is { } installDirectory &&
             File.Exists(Path.Combine(installDirectory, "FluxTube.exe")))
         {
-            var sharedTool = Path.Combine(installDirectory, "tools", exe);
-            if (File.Exists(sharedTool)) return sharedTool;
+            yield return Path.Combine(installDirectory, "tools");
         }
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        foreach (var raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        {
+            var dir = raw.Trim().Trim('"');
+            if (dir.Length > 0) yield return dir;
+        }
+        // Fallback for dev/local builds when the installed app ships bundled tools.
+        var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FluxTube", "tools");
+        yield return installed;
+    }
+
+    private static string? FindFfmpeg()
+    {
+        string? firstOnlyFfmpeg = null;
+        foreach (var dir in ToolSearchDirs())
         {
             try
             {
-                var p = Path.Combine(dir.Trim(), exe);
+                var ff = Path.Combine(dir, "ffmpeg.exe");
+                if (!File.Exists(ff)) continue;
+                if (File.Exists(Path.Combine(dir, "ffprobe.exe"))) return ff;
+                firstOnlyFfmpeg ??= ff;
+            }
+            catch { }
+        }
+        return firstOnlyFfmpeg;
+    }
+
+    public static string? FindOnPath(string exe)
+    {
+        foreach (var dir in ToolSearchDirs())
+        {
+            try
+            {
+                var p = Path.Combine(dir, exe);
                 if (File.Exists(p)) return p;
             }
             catch { }

@@ -467,6 +467,21 @@ public static class UI
         if (value > 0) Gfx.Fill(new R(r.X, r.Y, (float)(r.W * Math.Clamp(value, 0, 1)), r.H), fill ?? Th.Brand, r.H / 2);
     }
 
+    /// <summary>Animated indeterminate progress bar for preparing and post-processing stages.</summary>
+    public static void ProgressIndeterminate(R r, uint? track = null, uint? fill = null)
+    {
+        Gfx.Fill(r, track ?? Th.A(0.4f), r.H / 2);
+        if (r.W <= 2) return;
+        const float period = 1350f;
+        float t = (float)((Now - StartTick) % (long)period) / period;
+        float segW = MathF.Max(r.H * 4f, r.W * 0.28f);
+        float rawX = r.X - segW + (r.W + segW) * t;
+        float x1 = MathF.Max(r.X, rawX);
+        float x2 = MathF.Min(r.Right, rawX + segW);
+        if (x2 > x1) Gfx.Fill(new R(x1, r.Y, x2 - x1, r.H), fill ?? Th.Brand, r.H / 2);
+        Animate();
+    }
+
     /// <summary>Loading placeholder with a slow pulse, so a page that is on its way does not look frozen.</summary>
     public static uint Pulse(uint color)
     {
