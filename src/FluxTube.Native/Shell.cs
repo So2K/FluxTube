@@ -1328,6 +1328,7 @@ public static class Shell
             App.Invalidate();
         };
         T.PlaybackUnavailable += msg => { ClearPendingHandoff(restoreMute: true); Toast(msg, Th.Brand, 9000); };
+        T.LosslessNotice += (msg, ok) => Toast(msg, ok ? 0xFF20F0BEu : Th.Warn, 3800);
         T.VerificationRequired += VerifyYouTube;
         P.LoadFailed += msg =>
         {

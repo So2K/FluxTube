@@ -199,8 +199,6 @@ public sealed class PlaybackTracker
             IsLocal = false;
             _clickAt = System.Diagnostics.Stopwatch.GetTimestamp();
             var id = v.VideoId;
-            if (!v.IsShort && !v.IsLive && (AppSettings.Current.LosslessAutoUpgrade || AppSettings.Current.AudioOnlyMode))
-                _ = LosslessResolver.ResolveAsync(id, v.Title, v.Channel, ParseDuration(v.Duration));
             var quality = AppSettings.Current.PlayerQuality;
             MediaCache.Pinned = id;
             IsPreview = false;
@@ -417,6 +415,7 @@ public sealed class PlaybackTracker
         return "searching";
     }
 
+    public event Action<string, bool>? LosslessNotice;
     private CancellationTokenSource? _losslessCts;
 
     private void StartLosslessUpgrade(VideoItem v, double durationSec, bool manual)
@@ -447,7 +446,13 @@ public sealed class PlaybackTracker
                     int estKbps = (cachedFlac.Length > 0 && durationSec > 1) ? (int)Math.Round(cachedFlac.Length * 8.0 / durationSec / 1000.0) : 0;
                     UiThread.Post(() =>
                     {
-                        if (playGen != _gen || lGen != Volatile.Read(ref _losslessGen) || _p.CurrentVideoId != id) return;
+                        if (playGen != _gen || lGen != Volatile.Read(ref _losslessGen)) return;
+                        if (_p.CurrentVideoId != id)
+                        {
+                            _p.LosslessSearching = false;
+                            CurrentChanged?.Invoke();
+                            return;
+                        }
                         _p.AttachLosslessTrack(localUrl, "Cache", autoSelect: true, expectedBitrateKbps: estKbps);
                         Paths.Log($"lossless {id}: instant 100% SSD attach ({estKbps} kbps)");
                         CurrentChanged?.Invoke();
@@ -464,7 +469,14 @@ public sealed class PlaybackTracker
                         if (playGen != _gen || lGen != Volatile.Read(ref _losslessGen)) return;
                         _p.LosslessSearching = false;
                         _p.LosslessDownloadPercent = -1;
-                        if (manual) _p.ShowText(L.T("FLAC для этого трека не найден", "No Lossless FLAC found for this track"), 2400);
+                        if (manual)
+                        {
+                            var msg = LosslessResolver.LastAllSourcesOffline
+                                ? L.T("Публичные FLAC-серверы сейчас недоступны — укажите свой HiFi API в Настройках", "Public FLAC servers are currently offline — set custom HiFi API in Settings")
+                                : L.T("FLAC для этого трека не найден", "No Lossless FLAC found for this track");
+                            _p.ShowText(msg, 3000);
+                            LosslessNotice?.Invoke(msg, false);
+                        }
                         CurrentChanged?.Invoke();
                     });
                     return;

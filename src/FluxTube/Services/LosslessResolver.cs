@@ -50,6 +50,9 @@ public static partial class LosslessResolver
     private static readonly ConcurrentDictionary<string, LosslessMatch?> _matchCache = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, long> _deadHostsUntil = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>True when the most recent ResolveAsync failed because every configured/public lossless source was offline or unreachable.</summary>
+    public static volatile bool LastAllSourcesOffline;
+
     private static readonly object _sourcesLock = new();
     private static List<SourceHost>? _cachedSources;
     private static DateTime _sourcesFetchedAt;
@@ -115,19 +118,21 @@ public static partial class LosslessResolver
             return null;
 
         var sources = await GetSourcesAsync(ct).ConfigureAwait(false);
-        if (sources.Count == 0) return null;
+        if (sources.Count == 0) { LastAllSourcesOffline = true; return null; }
 
         var nowTick = Environment.TickCount64;
+        int respondedOk = 0;
         foreach (var src in sources)
         {
             if (ct.IsCancellationRequested) return null;
-            if (_deadHostsUntil.TryGetValue(src.BaseUrl, out var until) && nowTick < until) continue;
+            if (!manualRequest && _deadHostsUntil.TryGetValue(src.BaseUrl, out var until) && nowTick < until) continue;
 
             try
             {
                 var candidates = src.Type == "monochrome"
                     ? await SearchMonochromeAsync(src.BaseUrl, query, ct).ConfigureAwait(false)
                     : await SearchHifiApiAsync(src.BaseUrl, query, ct).ConfigureAwait(false);
+                respondedOk++;
 
                 var best = PickBestCandidate(candidates, artist, trackTitle, ytDurationSec);
 
@@ -157,6 +162,7 @@ public static partial class LosslessResolver
 
                 if (resolved != null)
                 {
+                    LastAllSourcesOffline = false;
                     CacheResult(videoId, resolved);
                     Paths.Log($"lossless {videoId}: matched [{resolved.SourceLabel}] '{resolved.MatchedArtist} - {resolved.MatchedTitle}' (score={score:0.00}, diff={diffSec:0.1}s, len={resolved.ContentLength / 1024}KB)");
                     return resolved;
@@ -169,11 +175,12 @@ public static partial class LosslessResolver
             catch (Exception ex)
             {
                 Paths.Log($"lossless {src.BaseUrl}: {ex.Message}");
-                _deadHostsUntil[src.BaseUrl] = Environment.TickCount64 + 5 * 60_000L;
+                _deadHostsUntil[src.BaseUrl] = Environment.TickCount64 + 2 * 60_000L;
             }
         }
 
-        if (!manualRequest) CacheResult(videoId, null);
+        LastAllSourcesOffline = respondedOk == 0;
+        if (!manualRequest && respondedOk > 0) CacheResult(videoId, null);
         return null;
     }
 
