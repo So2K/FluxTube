@@ -1134,6 +1134,16 @@ public static class Shell
     }
     public static bool IsFullscreen => _fullscreen;
 
+    /// <summary>True when fullscreen video fully covers the window with no modals/menus open and transition settled (0% UI CPU/GPU).</summary>
+    public static bool IsFullscreenIdle
+        => _fullscreen
+        && !AnyModalOpen
+        && !Menus.Open
+        && _hostVisible
+        && T.Current is { } cur
+        && VideoShown(cur.VideoId)
+        && (Environment.TickCount64 - _fsAnimAt >= 360);
+
     // rectangles of the controls in the top bar: everything else there drags the window
     private static readonly List<R> _topHits = new(8);
     private static readonly List<R> _holes = new(8);
@@ -2235,10 +2245,10 @@ public static class Shell
         _toastRect = default;
         if (AnyModalOpen) UI.Modal = new R(-1e6f, -1e6f, 0, 0);
         var cur = T.Current;
-        UpdateVideoBeat();
-
         if (_fullscreen)
         {
+            VideoBeatShift = default;
+            VideoBeatGlow = 0f;
             if (cur != null)
             {
                 WantVideo(new R(0, 0, w, h), cur.VideoId);
@@ -2249,6 +2259,7 @@ public static class Shell
             Menus.Draw();
             return;
         }
+        UpdateVideoBeat();
 
         // Single-instance active-tab shake: ONLY shake/render beat physics when THIS active WatchPage tab owns the playing audio!
         MusicStageRect = default;

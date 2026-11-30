@@ -234,7 +234,7 @@ public static unsafe class App
             W.MSG msg;
             while (true)
             {
-                if (_animating && !Gfx.Occluded && !W.IsIconic(Hwnd))
+                if (_animating && !Gfx.Occluded && !W.IsIconic(Hwnd) && !Shell.IsFullscreenIdle)
                 {
                     // Drain all queued high-polling-rate mouse/wheel messages first so scrolling never starves rendering
                     bool quit = false;
@@ -317,7 +317,7 @@ public static unsafe class App
 
     private static void Frame()
     {
-        if (_inFrame || W.IsIconic(Hwnd)) return;
+        if (_inFrame || W.IsIconic(Hwnd) || Shell.IsFullscreenIdle) return;
         _inFrame = true;
         try
         {

@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Максимальная оптимизация полноэкранного режима",
+            "В полноэкранном режиме полностью отключаются все анимации интерфейса, адаптивная подсветка, чтение кадров и фоновая отрисовка Direct2D (0% нагрузки UI на CPU/GPU — все ресурсы отдаются видео).",
+            "Zero-overhead fullscreen mode",
+            "In fullscreen, all UI animations, ambient/adaptive frame sampling, and parent Direct2D redraws are completely paused (0% UI CPU/GPU overhead)."),
+        new(
             "Zero-copy D3D11VA видео без лагов и зависаний в играх",
             "Перевели аппаратное декодирование на прямой zero-copy d3d11va без копирования кадров через CPU и убрали бесконечный цикл пере-синка watchdog при высокой нагрузке GPU (Unreal Engine / DX12).",
             "Zero-copy D3D11VA playback without freezes in games",
@@ -26,11 +31,6 @@ public static class WhatsNewModal
             "Починили слетающие горячие клавиши (F, стрелки, Пробел, Esc) в полноэкранном режиме на русской и английской раскладках. Стрелки Влево/Вправо теперь точно перематывают на 5 секунд назад и вперёд.",
             "Reliable fullscreen hotkeys & exact ±5s seeking",
             "Fixed fullscreen hotkeys (F, arrows, Space, Esc) dropping or ignoring keyboard layout. Left/Right arrows now seek exactly 5 seconds backward and forward."),
-        new(
-            "Список изменений после обновления",
-            "При первом запуске новой версии один раз появляется это окно с описанием всех нововведений и исправлений.",
-            "Post-update What's New dialog",
-            "First launch after installing an update now displays a one-time summary of what changed."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>
