@@ -266,7 +266,7 @@ public static class Themes
     /// <summary>Pumps async live-frame color sampling from libmpv when video is actively playing (or once on pause/seek).</summary>
     public static void PumpLiveVideoSample()
     {
-        if (App.Test || !WantsLiveVideoFrames()) return;
+        if (App.Test || !App.IsForeground || !WantsLiveVideoFrames()) return;
         if (App.Hwnd != 0 && W.IsIconic(App.Hwnd)) return;
         if (Gfx.Occluded) return;
 

@@ -67,6 +67,8 @@ public static unsafe class Gfx
     public static bool Occluded { get; private set; }
     /// <summary>True while the user is actively dragging a window border (enables zero-black-bar synchronous resize).</summary>
     public static bool IsLiveResizing;
+    /// <summary>True when presenting a software-paced background frame (avoids stalling on secondary-monitor DWM VBlank).</summary>
+    public static bool BackgroundPresent;
     public static event Action? DeviceLost;
 
     public const string Font = "Segoe UI";
@@ -1355,7 +1357,7 @@ public static unsafe class Gfx
             _drawing = false;
         }
         FlushMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-        if (hr.Success) hr = _swap.Present(IsLiveResizing ? 0u : 1u, PresentFlags.None);
+        if (hr.Success) hr = _swap.Present((IsLiveResizing || BackgroundPresent) ? 0u : 1u, PresentFlags.None);
         Occluded = hr.Code == 0x087A0001; // DXGI_STATUS_OCCLUDED
         if (hr.Failure && IsDeviceLost(hr.Code))
         {

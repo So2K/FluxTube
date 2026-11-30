@@ -146,7 +146,8 @@ public static class Ambient
 
         var mp = MpvPlayer.Instance;
         bool canUseLiveFrame = !Shell.IsAudioOnlyActive && mp.HasActiveVideo && mp.CurrentVideoId == videoId;
-        if (canUseLiveFrame && !mp.Paused && !mp.Buffering && !UI.Down && !App.Test && UI.Now - _lastSampleAt > 320)
+        // Skip full-frame RGB readback (screenshot-raw) when unfocused so mpv's playback thread never stalls on a secondary monitor.
+        if (canUseLiveFrame && App.IsForeground && !mp.Paused && !mp.Buffering && !UI.Down && !App.Test && UI.Now - _lastSampleAt > 320)
             mp.RequestFrameColorSample();
 
         if (UI.Now - _lastSampleAt > 320)

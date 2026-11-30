@@ -66,10 +66,32 @@ public static unsafe class App
     private static extern nint GetCurrentProcess();
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int SetPriorityClass(nint hProcess, uint dwPriorityClass);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern int SetProcessInformation(nint hProcess, int processInformationClass, ref ProcessPowerThrottlingState info, int infoSize);
 
-    /// <summary>Opt out of Windows 11 EcoQoS background throttling so WASAPI audio never stutters when Alt-Tabbing into games or other apps.</summary>
-    private static void DisableBackgroundAudioThrottling()
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
+    public static bool IsForeground
+    {
+        get
+        {
+            if (Hwnd == 0) return false;
+            var fg = W.GetForegroundWindow();
+            return fg == Hwnd || (Pip.Active && Pip.Hwnd != 0 && fg == Pip.Hwnd);
+        }
+    }
+
+    /// <summary>
+    /// Opt out of Windows 11 EcoQoS background throttling, keep 1ms timer resolution, and raise process priority to
+    /// AboveNormal so secondary-monitor video playback and WASAPI audio never starve when a game or browser is focused.
+    /// </summary>
+    private static void ConfigurePlaybackPriority()
     {
         try
         {
@@ -83,6 +105,12 @@ public static unsafe class App
             SetProcessInformation(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, ref state, Marshal.SizeOf<ProcessPowerThrottlingState>());
         }
         catch { }
+        try
+        {
+            // ABOVE_NORMAL_PRIORITY_CLASS (0x00008000): protects mpv decode/VO/WASAPI from foreground priority starvation
+            SetPriorityClass(GetCurrentProcess(), 0x00008000u);
+        }
+        catch { }
     }
 
     [STAThread]
@@ -94,7 +122,9 @@ public static unsafe class App
         ProfileOptimization.SetProfileRoot(Paths.Data);
         // SustainedLowLatency prevents stop-the-world Gen2 GC pauses during 144Hz scrolling & Music Mode
         GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-        DisableBackgroundAudioThrottling();
+        ConfigurePlaybackPriority();
+        bool highResTimer = false;
+        try { highResTimer = timeBeginPeriod(1) == 0; } catch { }
         try
         {
             return Run(args);
@@ -103,6 +133,28 @@ public static unsafe class App
         {
             Paths.Log("FATAL: " + e);
             return 1;
+        }
+        finally
+        {
+            if (highResTimer) try { timeEndPeriod(1); } catch { }
+        }
+    }
+
+    private static void DispatchAppMessage(ref W.MSG msg)
+    {
+        // Route keyboard messages from any child window (VideoHwnd, mpv's internal VO window, or hidden Edit in fullscreen)
+        // straight to App.Hwnd so fullscreen hotkeys (F, Left/Right, Space, Esc, etc.) NEVER stop working.
+        if (msg.message is W.WM_KEYDOWN or W.WM_SYSKEYDOWN or W.WM_KEYUP or W.WM_SYSKEYUP
+            && msg.hwnd != Hwnd && Hwnd != 0
+            && (Shell.IsFullscreen || !Edit.AnyFocused)
+            && (msg.hwnd == VideoHwnd || W.IsChild(Hwnd, msg.hwnd) != 0))
+        {
+            msg.hwnd = Hwnd;
+        }
+        fixed (W.MSG* p = &msg)
+        {
+            W.TranslateMessage(p);
+            W.DispatchMessageW(p);
         }
     }
 
@@ -189,8 +241,7 @@ public static unsafe class App
                     while (W.PeekMessageW(&msg, 0, 0, 0, 1 /*PM_REMOVE*/))
                     {
                         if (msg.message == 0x0012 /*WM_QUIT*/) { quit = true; break; }
-                        W.TranslateMessage(&msg);
-                        W.DispatchMessageW(&msg);
+                        DispatchAppMessage(ref msg);
                     }
                     if (quit) break;
                     if (_animating && !Gfx.Occluded && !W.IsIconic(Hwnd))
@@ -199,15 +250,17 @@ public static unsafe class App
                         // redrawn at the monitor's full 144/240 Hz forever, even with nobody touching it.
                         //   - touching it (mouse, wheel, keys within the last 2 s, or a button held): full native refresh rate
                         //   - focused but idle: 60 fps
-                        //   - in the background: 30 fps, or 60 fps while the audio stage (music visualiser) is playing
+                        //   - in the background with active video: 1 fps (0% D2D/shader contention with 99%-GPU games & mpv on Monitor 2)
+                        //   - in the background otherwise: 30 fps, or 60 fps while the audio stage (music visualiser) is playing
                         long nowMs = Environment.TickCount64;
                         bool interacting = Bench || UI.Down || (nowMs - UI.LastInput <= 2000);
+                        bool foreground = IsForeground;
                         if (!interacting)
                         {
-                            bool foreground = W.GetForegroundWindow() == Hwnd;
                             var mp = MpvPlayer.Instance;
                             bool stageLive = AppSettings.Current.AudioOnlyMode && mp.HasMedia && !mp.Paused;
-                            int minGap = foreground || stageLive ? 15 : 32;
+                            bool bgVideoLive = !foreground && mp.HasActiveVideo && !mp.Paused && !stageLive;
+                            int minGap = foreground || stageLive ? 15 : (bgVideoLive ? 1000 : 32);
                             long sinceLast = nowMs - _lastPresentedAt;
                             if (sinceLast < minGap)
                             {
@@ -215,6 +268,7 @@ public static unsafe class App
                                 continue; // re-check PeekMessageW so any mouse/wheel event wakes immediately at 0ms latency!
                             }
                         }
+                        Gfx.BackgroundPresent = !foreground && !interacting;
                         _animating = false;
                         _lastPresentedAt = Environment.TickCount64;
                         Frame();
@@ -232,8 +286,7 @@ public static unsafe class App
                 }
                 int r = W.GetMessageW(&msg, 0, 0, 0);
                 if (r <= 0) break;
-                W.TranslateMessage(&msg);
-                W.DispatchMessageW(&msg);
+                DispatchAppMessage(ref msg);
             }
             return 0;
         }
@@ -352,6 +405,7 @@ public static unsafe class App
             {
                 case W.WM_PAINT:
                     _animating = false;
+                    Gfx.BackgroundPresent = !IsForeground && (Environment.TickCount64 - UI.LastInput > 2000);
                     Frame();
                     W.ValidateRect(h, null);
                     if (UI.TakeAnimate())
@@ -926,6 +980,11 @@ internal static unsafe class VideoHost
                 }
                 return 0;
             }
+            case W.WM_KEYDOWN:
+            case W.WM_SYSKEYDOWN:
+            case W.WM_KEYUP:
+            case W.WM_SYSKEYUP:
+                return W.SendMessageW(App.Hwnd, m, w, l);
             case W.WM_ERASEBKGND:
                 return 1;
         }

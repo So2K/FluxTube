@@ -235,6 +235,8 @@ public sealed class AppSettings
     public string SubsonicUser { get; set; } = "";
     /// <summary>Password for personal Navidrome / OpenSubsonic server.</summary>
     public string SubsonicPassword { get; set; } = "";
+    /// <summary>Last FluxTube version for which the one-time "What's New" modal was shown.</summary>
+    public string LastSeenVersion { get; set; } = "";
     /// <summary>Bit-Perfect WASAPI Exclusive mode (bypasses Windows mixer when DSP/8D are off).</summary>
     public bool AudioWasapiExclusive { get; set; } = false;
     /// <summary>User-saved custom DSP Studio presets.</summary>

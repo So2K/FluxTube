@@ -781,7 +781,7 @@ public static partial class SoundCloudBar
 
         bool activePlaying = playing && Shell.CurrentTabOwnsMainPlayer;
         float beatPulse = activePlaying ? (1f + AudioAnalyzer.BassEnergy * 0.16f + MusicBounce.Kick * 0.12f) : 1f;
-        if (activePlaying) AudioAnalyzer.RequestFrame();
+        if (activePlaying && (App.IsForeground || musicStage)) AudioAnalyzer.RequestFrame();
 
         uint playedTop = musicStage ? Gfx.Mix(0xFFFFFFFF, Th.Brand, 0.35f) : Th.Brand;
         uint playedBot = musicStage ? Gfx.Fade(Th.Brand, 0.50f) : Gfx.Fade(Th.Brand, 0.44f);

@@ -251,11 +251,14 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "vo", "gpu-next");
             Opt(ctx, "gpu-api", "d3d11");
             Opt(ctx, "d3d11-flip", "yes");
-            Opt(ctx, "d3d11-sync-interval", "1");
-            Opt(ctx, "swapchain-depth", "2");
+            Opt(ctx, "d3d11-exclusive-fs", "no");
+            // sync-interval=0 with video-sync=audio + DWM FlipDiscard stays 100% tear-free while preventing
+            // cross-monitor VBlank stalls when FluxTube is unfocused on a secondary monitor (ApplySettingsTo overrides to 1 for AppleSmoothMotion).
+            Opt(ctx, "d3d11-sync-interval", "0");
+            Opt(ctx, "swapchain-depth", "3");
             Opt(ctx, "video-sync", "audio");
             Opt(ctx, "initial-audio-sync", "yes");
-            Opt(ctx, "framedrop", "vo");
+            Opt(ctx, "framedrop", "decoder+vo");
             // 250ms WASAPI buffer prevents audio crackle/stutter on Windows Alt-Tab & DXGI mode switches without breaking A/V clock alignment
             Opt(ctx, "audio-buffer", "0.25");
             Opt(ctx, "audio-stream-silence", "no");
@@ -263,6 +266,12 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "osd-on-seek", "no");
             // auto-copy (d3d11va-copy on Windows): full GPU hardware decode WITHOUT zero-copy D3D11VA surface deadlocks on seeks/Alt-Tab/screenshot-raw!
             Opt(ctx, "hwdec", "auto-copy");
+            Opt(ctx, "hwdec-extra-frames", "8");
+            // Async video decoder queue absorbs transient GPU/PCIe spikes when 3D/Unreal Engine games saturate GPU on Monitor 1
+            Opt(ctx, "vd-queue-enable", "yes");
+            Opt(ctx, "vd-queue-max-bytes", "256MiB");
+            Opt(ctx, "vd-queue-max-samples", "12");
+            Opt(ctx, "vd-queue-max-secs", "0.5");
             Opt(ctx, "idle", "yes");
             Opt(ctx, "input-ipc-server", @"\\.\pipe\fluxtube-mpv-" + Environment.ProcessId);
             Opt(ctx, "force-window", "immediate");
@@ -273,7 +282,8 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "osd-bar", "no");
             Opt(ctx, "border", "no");
             Opt(ctx, "input-default-bindings", "yes");
-            Opt(ctx, "input-vo-keyboard", "yes");
+            // App.WndProc + Shell.Key own all layout-independent keyboard shortcuts (works in both RU & EN layouts and never drops in fullscreen)
+            Opt(ctx, "input-vo-keyboard", "no");
             Opt(ctx, "cursor-autohide", "1000");
             Opt(ctx, "window-dragging", "no");
             Opt(ctx, "background-color", "#000000");
@@ -339,7 +349,7 @@ public sealed class MpvPlayer : IDisposable
 
             // Publish _ctx only after full initialization so other threads never touch an uninitialized handle
             Volatile.Write(ref _ctx, ctx);
-            _eventThread = new Thread(EventLoop) { IsBackground = true, Name = "mpv-events" };
+            _eventThread = new Thread(EventLoop) { IsBackground = true, Name = "mpv-events", Priority = ThreadPriority.AboveNormal };
             _eventThread.Start();
         }
         catch
@@ -380,9 +390,14 @@ public sealed class MpvPlayer : IDisposable
         }
         else
         {
-            mpv_set_option_string(ctx, "d3d11-sync-interval", "1");
+            mpv_set_option_string(ctx, "d3d11-sync-interval", "0");
             mpv_set_option_string(ctx, "video-sync", "audio");
             mpv_set_option_string(ctx, "interpolation", "no");
+            // Lightweight GPU 3D pass (<0.2ms) so secondary-monitor video stays silky smooth even when Unreal/DX12 games hit 99% GPU
+            mpv_set_option_string(ctx, "scale", "bilinear");
+            mpv_set_option_string(ctx, "dscale", "bilinear");
+            mpv_set_option_string(ctx, "cscale", "bilinear");
+            mpv_set_option_string(ctx, "dither-depth", "no");
         }
         if (s.AudioFxEnabled && MathF.Abs(s.FxSpeed - 1f) > 0.01f)
         {
@@ -415,9 +430,13 @@ public sealed class MpvPlayer : IDisposable
         }
         else
         {
-            Set("d3d11-sync-interval", "1");
+            Set("d3d11-sync-interval", "0");
             Set("video-sync", "audio");
             Set("interpolation", "no");
+            Set("scale", "bilinear");
+            Set("dscale", "bilinear");
+            Set("cscale", "bilinear");
+            Set("dither-depth", "no");
         }
         ApplyAudioDsp(syncSpeed: false);
     }

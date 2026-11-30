@@ -1172,7 +1172,7 @@ public static class Shell
         return false;
     }
 
-    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || AnalyticsPanel.Open;
+    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open;
 
     /// <summary>Closes top-most floating modal/menu when clicking outside it (e.g. on VideoHwnd backdrop). Returns true if consumed.</summary>
     public static bool CloseModalOnOutsideClick()
@@ -1182,6 +1182,7 @@ public static class Shell
         if (SharePanel.Open) { SharePanel.Close(); return true; }
         if (AudioStudioPanel.Open) { AudioStudioPanel.Close(); return true; }
         if (AnalyticsPanel.Open) { AnalyticsPanel.Close(); return true; }
+        if (WhatsNewModal.Open) { WhatsNewModal.Close(); return true; }
         if (LoginModal.Open) { LoginModal.Close(); return true; }
         if (ThemeCodeEditor.Open) return true; // never dismiss unsaved code editor on stray click
         return false;
@@ -1392,6 +1393,7 @@ public static class Shell
         AccountMenu.LoadCached();
         AccountMenu.Refresh();
         if (!App.Test) App.After(4000, () => Updater.Check(manual: false));
+        if (!App.Test && !App.Bench) App.After(650, WhatsNewModal.ShowIfUpdated);
 
         OpenRoot("home");
         for (int i = 0; i + 1 < args.Length; i++)
@@ -1429,6 +1431,7 @@ public static class Shell
                 case "--test-dsp": App.After(int.Parse(v), AudioStudioPanel.Show); break;
                 case "--test-dj": App.After(int.Parse(v), AudioStudioPanel.ShowDj); break;
                 case "--test-login": App.After(int.Parse(v), () => LoginModal.Show()); break;
+                case "--test-whatsnew": App.After(int.Parse(v), WhatsNewModal.Show); break;
                 case "--lang": AppSettings.Current.UiLanguage = v; OnLanguageChanged(); break;
                 case "--test-pip": App.After(int.Parse(v), Pip.Enter); break;
                 case "--test-pip-lock": App.After(int.Parse(v), () => { Pip.Enter(); App.After(1500, () => Pip.SetLocked(true)); }); break;
@@ -2108,7 +2111,7 @@ public static class Shell
     public static bool OverVideo(float x, float y)
     {
         if (Pip.Active || !_hostVisible || !_hostRect.Contains(x, y)) return false;
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || AnalyticsPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
         if (_tabPreviewRect.W > 0 && _tabPreviewRect.Contains(x, y)) return false;
         if (_toastRect.W > 0 && _toastRect.Contains(x, y)) return false;
         return true;
@@ -2548,13 +2551,14 @@ public static class Shell
         UI.DrawAutoScrollIndicator();
         UI.Modal = null;
         // Pass 3: only when a frosted-glass modal/overlay is actually open (never on tab hover or opaque popup menu!)
-        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || AccountMenu.Open || DropTarget.IsDragging)
+        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || WhatsNewModal.Open || AccountMenu.Open || DropTarget.IsDragging)
             Gfx.CaptureGlassLayer();
         DrawTabPreview();
         ThemeCodeEditor.Draw();
         AudioStudioPanel.Draw();
         AnalyticsPanel.Draw();
         LoginModal.Draw();
+        WhatsNewModal.Draw();
         AccountMenu.Draw();
         Menus.Draw();
     }
@@ -3085,6 +3089,7 @@ public static class Shell
                 if (AudioStudioPanel.Open) Hole(AudioStudioPanel.PanelRect, Gfx.Corner(16));
                 if (AnalyticsPanel.Open) Hole(AnalyticsPanel.PanelRect, Gfx.Corner(18));
                 if (LoginModal.Open) Hole(LoginModal.Rect, 16);
+                if (WhatsNewModal.Open) Hole(WhatsNewModal.Rect, 16);
                 if (AccountMenu.Open) Hole(AccountMenu.Rect, 14);
                 if (Menus.Open)
                     foreach (var mr in Menus.ActiveRects) Hole(mr, Menus.Radius);
@@ -3154,7 +3159,7 @@ public static class Shell
 
     public static bool SpaceDown(bool repeat)
     {
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || AnalyticsPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
         if (T.Current == null || !P.HasMedia) return false;
         if (!repeat)
         {
@@ -3235,6 +3240,7 @@ public static class Shell
         if (vk == W.VK_ESCAPE)
         {
             if (UI.AutoScrollActive) UI.StopAutoScroll();
+            else if (WhatsNewModal.Open) WhatsNewModal.Close();
             else if (LoginModal.Open) LoginModal.Close();
             else if (AnalyticsPanel.Open) AnalyticsPanel.Close();
             else if (AudioStudioPanel.Open) AudioStudioPanel.Close();
@@ -3245,9 +3251,10 @@ public static class Shell
             else if (_cur is WatchPage || _cur is ChannelPage || _cur is ShortsPage { Tag: "" } || _cur is FeedPage { Tag: "" }) Back();
             return true;
         }
+        if (WhatsNewModal.Open && (vk == W.VK_RETURN || vk == W.VK_SPACE)) { WhatsNewModal.Close(); return true; }
         if (ctrl && !alt && vk == 'E' && !Edit.AnyFocused) { AudioStudioPanel.Toggle(); return true; }
         // Block navigation/player hotkeys while an overlay panel is open
-        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || AnalyticsPanel.Open) return false;
+        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
 
         // Global Ctrl+V anywhere outside Edit boxes -> immediately paste link or text into search!
         if (ctrl && !alt && vk == 'V' && !Edit.AnyFocused)
@@ -3310,14 +3317,29 @@ public static class Shell
             if (vk == 'T') { wpKey.ToggleTheater(); return true; }
             if (vk == 'C') { wpKey.TracksMenu(); return true; }
         }
-        if (playing && (onWatch || vk == W.VK_SPACE || vk == 'K' || vk == 'M'))
+        if (playing && (onWatch || _fullscreen || vk == W.VK_SPACE || vk == 'K' || vk == 'M'))
         {
+            // Direct fullscreen toggle (layout-independent VK_F, works in RU & EN without relying on mpv keypress)
+            if (vk == 'F')
+            {
+                P.SetFullscreenFlag(!_fullscreen);
+                return true;
+            }
+            // Exact ±5s arrow-key seek (avoids YouTube 10s keyframe jumps in both fullscreen and windowed modes)
+            if (vk is W.VK_LEFT or W.VK_RIGHT)
+            {
+                double delta = vk == W.VK_LEFT ? -5.0 : 5.0;
+                T.OnManualSeek(Math.Max(0, P.TimePos + delta));
+                P.Command("seek", delta.ToString(System.Globalization.CultureInfo.InvariantCulture), "relative+exact");
+                P.ShowText(delta < 0 ? L.T("-5 сек", "-5s") : L.T("+5 сек", "+5s"), 700);
+                return true;
+            }
             // Explicit safe allowlist: NEVER forward 'Q' (Russian 'Й') or unmapped letters to libmpv where 'q' = quit!
             var key = vk switch
             {
-                W.VK_SPACE => "SPACE", W.VK_LEFT => "LEFT", W.VK_RIGHT => "RIGHT", W.VK_UP => "UP", W.VK_DOWN => "DOWN",
+                W.VK_SPACE => "SPACE", W.VK_UP => "UP", W.VK_DOWN => "DOWN",
                 W.VK_HOME => "HOME", W.VK_BACK => "BS", W.VK_OEM_COMMA => ",", W.VK_OEM_PERIOD => ".", W.VK_OEM_4 => "[", W.VK_OEM_6 => "]",
-                'K' => "k", 'M' => "m", 'J' => "j", 'L' => "l", 'F' => "f", 'S' => "s",
+                'K' => "k", 'M' => "m", 'J' => "j", 'L' => "l", 'S' => "s",
                 >= '0' and <= '9' => ((char)vk).ToString(),
                 _ => null,
             };
@@ -3375,6 +3397,9 @@ public static class Shell
             _savedStyle = W.GetWindowLongPtrW(h, W.GWL_STYLE);
             W.SetWindowLongPtrW(h, W.GWL_STYLE, unchecked((nint)(W.WS_POPUP | W.WS_VISIBLE | W.WS_CLIPCHILDREN)));
             W.SetWindowPos(h, 0, mi.rcMonitor.L, mi.rcMonitor.T, mi.rcMonitor.R - mi.rcMonitor.L, mi.rcMonitor.B - mi.rcMonitor.T, W.SWP_NOZORDER | W.SWP_FRAMECHANGED);
+            // Ensure keyboard focus lands on main window so Left/Right/F/Space/Esc always work immediately in fullscreen
+            Suggest.Hide();
+            W.SetFocus(h);
         }
         else
         {
