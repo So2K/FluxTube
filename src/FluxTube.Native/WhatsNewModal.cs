@@ -17,10 +17,10 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Плавное видео на втором мониторе и во время игр",
-            "Исправлены лаги и рассинхрон на втором мониторе даже при 99% нагрузке GPU в играх (Unreal Engine / DX12): добавлена очередь декодера, неблокирующий D3D11 VSync, лёгкий шейдер и повышенный приоритет процесса.",
-            "Smooth playback on secondary monitors during games",
-            "Fixed stuttering and A/V drift on second monitors even under 99% GPU load (Unreal Engine / DX12) via async decode queue, non-blocking D3D11 flip, lightweight scaling, and higher process priority."),
+            "Zero-copy D3D11VA видео без лагов и зависаний в играх",
+            "Перевели аппаратное декодирование на прямой zero-copy d3d11va без копирования кадров через CPU и убрали бесконечный цикл пере-синка watchdog при высокой нагрузке GPU (Unreal Engine / DX12).",
+            "Zero-copy D3D11VA playback without freezes in games",
+            "Switched hardware decoding to zero-copy d3d11va (eliminating GPU->CPU readback stalls under Unreal Engine / DX12 load) and fixed the watchdog exact-seek freeze loop."),
         new(
             "Полноэкранные бинды и точная перемотка (±5 сек)",
             "Починили слетающие горячие клавиши (F, стрелки, Пробел, Esc) в полноэкранном режиме на русской и английской раскладках. Стрелки Влево/Вправо теперь точно перематывают на 5 секунд назад и вперёд.",

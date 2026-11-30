@@ -264,14 +264,10 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "audio-stream-silence", "no");
             Opt(ctx, "audio-wait-open", "0");
             Opt(ctx, "osd-on-seek", "no");
-            // auto-copy (d3d11va-copy on Windows): full GPU hardware decode WITHOUT zero-copy D3D11VA surface deadlocks on seeks/Alt-Tab/screenshot-raw!
-            Opt(ctx, "hwdec", "auto-copy");
+            // Zero-copy d3d11va directly shares NVDEC/D3D11VA textures with gpu-next (0% GPU->CPU readback stalls under 99% Unreal/DX12 load!),
+            // falling back to auto-copy only if a codec/driver cannot use zero-copy.
+            Opt(ctx, "hwdec", "d3d11va,auto-copy");
             Opt(ctx, "hwdec-extra-frames", "8");
-            // Async video decoder queue absorbs transient GPU/PCIe spikes when 3D/Unreal Engine games saturate GPU on Monitor 1
-            Opt(ctx, "vd-queue-enable", "yes");
-            Opt(ctx, "vd-queue-max-bytes", "256MiB");
-            Opt(ctx, "vd-queue-max-samples", "12");
-            Opt(ctx, "vd-queue-max-secs", "0.5");
             Opt(ctx, "idle", "yes");
             Opt(ctx, "input-ipc-server", @"\\.\pipe\fluxtube-mpv-" + Environment.ProcessId);
             Opt(ctx, "force-window", "immediate");
@@ -614,7 +610,7 @@ public sealed class MpvPlayer : IDisposable
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so there is zero start/sync race
         Paused = startPaused;
         Set("pause", startPaused ? "yes" : "no");
-        Set("hwdec", _forceSwDecode ? "no" : "auto-copy");
+        Set("hwdec", _forceSwDecode ? "no" : "d3d11va,auto-copy");
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
@@ -648,7 +644,7 @@ public sealed class MpvPlayer : IDisposable
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so mpv opens both tracks cleanly in sync
         Paused = keepPause;
         Set("pause", keepPause ? "yes" : "no");
-        Set("hwdec", _forceSwDecode ? "no" : "auto-copy");
+        Set("hwdec", _forceSwDecode ? "no" : "d3d11va,auto-copy");
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string>();
@@ -1600,8 +1596,9 @@ public sealed class MpvPlayer : IDisposable
         // Grace period after load/seek/unpause/recovery so mpv can buffer & align A/V cleanly
         if (now - Volatile.Read(ref _lastTransitionAt) < 3500) return;
 
-        // If mpv core is idle (buffering/EOF/reconfiguring), don't treat it as a video stall
-        if (mpv_get_property(ctx, "core-idle", Format.Flag, out int coreIdle) >= 0 && coreIdle != 0)
+        // If mpv core is idle or actively seeking (buffering/EOF/reconfiguring), don't treat it as a video stall
+        if ((mpv_get_property(ctx, "core-idle", Format.Flag, out int coreIdle) >= 0 && coreIdle != 0)
+            || (mpv_get_property(ctx, "seeking", Format.Flag, out int isSeeking) >= 0 && isSeeking != 0))
         {
             _wdAnchorTime = -1;
             _wdDesyncSince = 0;
@@ -1619,18 +1616,19 @@ public sealed class MpvPlayer : IDisposable
         int vw = Volatile.Read(ref _videoWidth);
         bool voOk = _voConfigured && vw > 0;
 
-        // Check for sustained A/V desync (> 0.65s for >= 2.0s) even when frames are still rendering
-        if (voOk && hasAvsync && Math.Abs(avsync) >= 0.65 && !IsLiveStream)
+        // Check for sustained severe A/V desync (>= 2.0s for >= 5.0s); use fast keyframe seek (never exact seek, which
+        // forces AV1/VP9 to re-decode hundreds of frames and can stall playback under heavy GPU load!).
+        if (voOk && hasAvsync && Math.Abs(avsync) >= 2.0 && !IsLiveStream)
         {
             if (_wdDesyncSince == 0) _wdDesyncSince = now;
-            else if (now - _wdDesyncSince >= 2000 && now - _wdLastDesyncFixAt >= 10_000)
+            else if (now - _wdDesyncSince >= 5000 && now - _wdLastDesyncFixAt >= 30_000)
             {
                 _wdDesyncSince = 0;
                 _wdLastDesyncFixAt = now;
                 Volatile.Write(ref _lastTransitionAt, now);
                 _wdAnchorTime = -1;
-                Paths.Log($"avsync watchdog: drift {avsync:+0.00;-0.00}s at {tp:F1}s -> exact re-sync");
-                SeekAbsolute(Math.Max(0, tp));
+                Paths.Log($"avsync watchdog: drift {avsync:+0.00;-0.00}s at {tp:F1}s -> keyframe re-sync");
+                SeekKeyframe(Math.Max(0, tp));
                 return;
             }
         }
