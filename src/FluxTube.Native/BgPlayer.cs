@@ -45,7 +45,7 @@ public static class BgPlayers
             VideoId = videoId;
             Volatile.Write(ref _timePos, initialPos);
             var liveVol = volumeOverride ?? (MpvPlayer.Instance.IsReady ? (int)Math.Round(MpvPlayer.Instance.Volume) : AppSettings.Current.Volume);
-            Volume = Math.Clamp(liveVol, 0, 150);
+            Volume = Math.Clamp(liveVol, 0, MpvPlayer.MaxVolume);
             _wantMuted = muteOverride ?? (App.Mute || Shell.UserMuted);
             Muted = _wantMuted;
         }
@@ -273,7 +273,7 @@ public static class BgPlayers
 
         public void SetVolumeSmooth(int target)
         {
-            target = Math.Clamp(target, 0, 150);
+            target = Math.Clamp(target, 0, MpvPlayer.MaxVolume);
             int start;
             lock (_stateLock)
             {
@@ -342,7 +342,7 @@ public static class BgPlayers
     public static bool IsPaused(string videoId) => _all.TryGetValue(videoId, out var i) && i.Paused;
     public static bool IsMuted(string videoId) => _all.TryGetValue(videoId, out var i) && i.Muted;
     public static bool IsLoading(string videoId) => _all.TryGetValue(videoId, out var i) && i.Loading;
-    public static int GetVolume(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Volume : Math.Clamp(AppSettings.Current.Volume, 0, 150);
+    public static int GetVolume(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Volume : Math.Clamp(AppSettings.Current.Volume, 0, MpvPlayer.MaxVolume);
     public static double GetTimePos(string videoId) => _all.TryGetValue(videoId, out var i) ? i.LivePos() : 0;
     public static double GetDuration(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Duration : 0;
     public static void AdjustVolume(string videoId, int delta)

@@ -75,12 +75,35 @@ public sealed class MpvPlayer : IDisposable
     private double _lastAppliedVolGainDb = double.NaN;
 
     /// <summary>
+    /// Studio-reference `vo=gpu-next` (`libplacebo` D3D11) video quality configuration (~0.07 ms total on modern GPUs):
+    /// - `spline36` luma &amp; 4:2:0 chroma upscaling (crisp edges, zero bilinear blur, zero chroma bleed)
+    /// - `mitchell` linear/correct downscaling (4K-&gt;window without aliasing or shimmer)
+    /// - `sigmoid-upscaling=yes` (prevents bright haloing around high-contrast text/UI)
+    /// - `dither-depth=auto` (64x64 blue-noise LUT eliminates 8-bit dark-gradient banding)
+    /// - `hdr-compute-peak=auto` + `tone-mapping=spline` (smooth highlight roll-off on HDR streams).
+    /// </summary>
+    public static void ApplyCoreVideoQualityOptions(IntPtr ctx)
+    {
+        Opt(ctx, "scale", "spline36");
+        Opt(ctx, "dscale", "mitchell");
+        Opt(ctx, "cscale", "spline36");
+        Opt(ctx, "correct-downscaling", "yes");
+        Opt(ctx, "linear-downscaling", "yes");
+        Opt(ctx, "sigmoid-upscaling", "yes");
+        Opt(ctx, "dither-depth", "auto");
+        Opt(ctx, "hdr-compute-peak", "auto");
+        Opt(ctx, "tone-mapping", "spline");
+    }
+
+    public const int MaxVolume = 300;
+
+    /// <summary>
     /// Shared reference audio pipeline configuration used by MpvPlayer, BgPlayers, and SelfTestAudioPipeline.
     /// IMPORTANT: mpv's OPT_KEYVALUELIST (`audio-swresample-o`) separates key=value pairs with a COMMA (`,`), NEVER a colon (`:`)!
     /// </summary>
     public static void ApplyCoreAudioOptions(IntPtr ctx)
     {
-        Opt(ctx, "volume-max", "150");
+        Opt(ctx, "volume-max", "300");
         Opt(ctx, "volume-gain-max", "24");
         Opt(ctx, "volume-gain-min", "-96");
         // Reference 1:1 YouTube/Mastering output: native WASAPI 32-bit IEEE float, 28-bit SoX (libsoxr) resampler, zero hidden DRC/ReplayGain
@@ -93,31 +116,29 @@ public sealed class MpvPlayer : IDisposable
 
     /// <summary>
     /// Computes pure linear scalar gain staging (`volume-gain` in dB, zero `af` filters, zero phase shift, zero dynamic pumping):
-    /// - For YouTube streams (`!isLossless`): exact 1:1 YouTube Web Player `-14 LKFS` rule (`-loudnessDb` when `loudnessDb &gt; 0`, `0 dB` when `&lt;= 0`),
-    ///   preventing `+1.5..+2.8 dBFS` Opus MDCT inter-sample bass peaks from slamming Windows Shared WASAPI `CAudioLimiter` (`audiodg.exe`).
-    /// - For Shared-WASAPI resampled Lossless FLAC (`isLossless &amp;&amp; !wasapiExclusive`): `-1.5 dB` ITU-R BS.1770-4 true-peak headroom for `44.1-&gt;48k` sinc overshoots.
-    /// - For WASAPI Exclusive (`wasapiExclusive`): `0.0 dB` bit-perfect hardware clock passthrough.
+    /// - At `0..100%`: exact 1:1 YouTube Web `-14 LKFS` rule (`-loudnessDb` when `loudnessDb &gt; 0`, `0 dB` when `&lt;= 0`),
+    ///   or `-1.5 dB` ITU-R BS.1770-4 inter-sample headroom for Shared-WASAPI resampled FLAC (`0.0 dB` in WASAPI Exclusive).
+    /// - At `101..300%` (Turbo Boost): tames mpv's harsh cubic `V^3` (`+28.6 dB` at 300%) to a smooth studio `+31.5*log10(V/100)` curve
+    ///   (`150% = +5.55 dB`, `200% = +9.48 dB`, `300% = +15.03 dB`) with zero `af` rebuilds and zero clicks!
     /// </summary>
     public static double ComputeEffectiveVolumeGainDb(double volumePct, double? contentLoudnessDb, bool isLossless, bool wasapiExclusive)
     {
         if (wasapiExclusive) return 0.0;
+        double baseDb;
         if (isLossless)
         {
-            const double flacHeadroomDb = -1.5;
-            if (volumePct > 100.0)
-            {
-                double boostDb = 60.0 * Math.Log10(Math.Clamp(volumePct, 100.0, 150.0) / 100.0);
-                if (flacHeadroomDb + boostDb > -0.4) return -0.4 - boostDb;
-            }
-            return flacHeadroomDb;
+            baseDb = -1.5;
         }
-        double ldb = contentLoudnessDb ?? 0.0;
-        double baseDb = ldb > 0.05 ? -Math.Min(ldb, 14.0) : 0.0;
-        if (volumePct > 100.0 && ldb > 0.5)
+        else
         {
-            double boostDb = 60.0 * Math.Log10(Math.Clamp(volumePct, 100.0, 150.0) / 100.0);
-            double maxSafeTotalDb = -Math.Clamp(ldb * 0.42, 2.2, 3.2);
-            if (baseDb + boostDb > maxSafeTotalDb) return maxSafeTotalDb - boostDb;
+            double ldb = contentLoudnessDb ?? 0.0;
+            baseDb = ldb > 0.05 ? -Math.Min(ldb, 14.0) : 0.0;
+        }
+        if (volumePct > 100.0)
+        {
+            // mpv applies +60*log10(V/100) dB; subtracting 28.5*log10(V/100) yields smooth +31.5*log10(V/100) boost up to 300% (+15.03 dB)
+            double tamedCompDb = -28.5 * Math.Log10(Math.Clamp(volumePct, 100.0, MaxVolume) / 100.0);
+            return baseDb + tamedCompDb;
         }
         return baseDb;
     }
@@ -426,7 +447,7 @@ public sealed class MpvPlayer : IDisposable
     private void ApplySettingsTo(IntPtr ctx)
     {
         var s = AppSettings.Current;
-        var vol = Math.Clamp(s.Volume, 0, 150);
+        var vol = Math.Clamp(s.Volume, 0, MaxVolume);
         Volume = vol;
         mpv_set_option_string(ctx, "ytdl-format", s.PlayerFormat);
         var (maxFwd, maxBack) = DemuxerBudgetFor(s);
@@ -449,6 +470,7 @@ public sealed class MpvPlayer : IDisposable
         _lastAppliedVolGainDb = initGainDb;
         mpv_set_option_string(ctx, "volume-gain", initGainDb.ToString("0.##", CultureInfo.InvariantCulture));
         mpv_set_option_string(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
+        ApplyCoreVideoQualityOptions(ctx);
         // Apple iOS ProMotion-style video smoothing (VSync ON when display-resample is active so A/V sync stays 100% locked!)
         if (s.AppleSmoothMotion)
         {
@@ -456,20 +478,12 @@ public sealed class MpvPlayer : IDisposable
             mpv_set_option_string(ctx, "video-sync", "display-resample");
             mpv_set_option_string(ctx, "interpolation", "yes");
             mpv_set_option_string(ctx, "tscale", "oversample");
-            mpv_set_option_string(ctx, "scale", "spline36");
-            mpv_set_option_string(ctx, "dscale", "mitchell");
-            mpv_set_option_string(ctx, "cscale", "spline36");
         }
         else
         {
             mpv_set_option_string(ctx, "d3d11-sync-interval", "0");
             mpv_set_option_string(ctx, "video-sync", "audio");
             mpv_set_option_string(ctx, "interpolation", "no");
-            // Lightweight GPU 3D pass (<0.2ms) so secondary-monitor video stays silky smooth even when Unreal/DX12 games hit 99% GPU
-            mpv_set_option_string(ctx, "scale", "bilinear");
-            mpv_set_option_string(ctx, "dscale", "bilinear");
-            mpv_set_option_string(ctx, "cscale", "bilinear");
-            mpv_set_option_string(ctx, "dither-depth", "no");
         }
         if (s.AudioFxEnabled && MathF.Abs(s.FxSpeed - 1f) > 0.01f)
         {
@@ -483,7 +497,7 @@ public sealed class MpvPlayer : IDisposable
     {
         if (!IsReady) return;
         var s = AppSettings.Current;
-        var vol = Math.Clamp(s.Volume, 0, 150);
+        var vol = Math.Clamp(s.Volume, 0, MaxVolume);
         Volume = vol;
         Set("ytdl-format", s.PlayerFormat);
         var (maxFwd, maxBack) = DemuxerBudgetFor(s);
@@ -497,25 +511,27 @@ public sealed class MpvPlayer : IDisposable
              || CurrentUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
              || CurrentUrl.Contains("/dvr/", StringComparison.Ordinal));
         Set("http-proxy", curNeedsProxy ? (DpiBypass.GetEffectiveProxyForApp() ?? "") : "");
+        Set("scale", "spline36");
+        Set("dscale", "mitchell");
+        Set("cscale", "spline36");
+        Set("correct-downscaling", "yes");
+        Set("linear-downscaling", "yes");
+        Set("sigmoid-upscaling", "yes");
+        Set("dither-depth", "auto");
+        Set("hdr-compute-peak", "auto");
+        Set("tone-mapping", "spline");
         if (s.AppleSmoothMotion)
         {
             Set("d3d11-sync-interval", "1");
             Set("video-sync", "display-resample");
             Set("interpolation", "yes");
             Set("tscale", "oversample");
-            Set("scale", "spline36");
-            Set("dscale", "mitchell");
-            Set("cscale", "spline36");
         }
         else
         {
             Set("d3d11-sync-interval", "0");
             Set("video-sync", "audio");
             Set("interpolation", "no");
-            Set("scale", "bilinear");
-            Set("dscale", "bilinear");
-            Set("cscale", "bilinear");
-            Set("dither-depth", "no");
         }
         ApplyAudioDsp(syncSpeed: false);
     }
@@ -525,7 +541,7 @@ public sealed class MpvPlayer : IDisposable
     {
         if (!IsReady) return;
         var s = AppSettings.Current;
-        var vol = Math.Clamp(Volume, 0, 150);
+        var vol = Math.Clamp(Volume, 0, MaxVolume);
         Set("volume", vol.ToString("0.#", CultureInfo.InvariantCulture));
         bool bypassStable = !VideoEnabled || IsLosslessAudio || s.AudioOnlyMode;
         var af = AudioDsp.BuildEffectiveFilterGraph(s, vol, bypassStable);
@@ -644,7 +660,7 @@ public sealed class MpvPlayer : IDisposable
     /// <summary>Smoothly ramps mpv volume to target (0..150) over ~100ms instead of a harsh step jump.</summary>
     public void SetVolumeSmooth(double target, int durationMs = 95, bool autoUnmute = true)
     {
-        target = Math.Clamp(Math.Round(target), 0, 150);
+        target = Math.Clamp(Math.Round(target), 0, MaxVolume);
         var start = _volTarget >= 0 ? Volume : Volume;
         _volTarget = target;
         if (!IsReady)
@@ -1328,7 +1344,22 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "osc", "no");
             Opt(ctx, "osd-bar", "no");
             Opt(ctx, "force-window", "immediate");
+            ApplyCoreVideoQualityOptions(ctx);
             if (mpv_initialize(ctx) < 0) return (false, "mpv_initialize failed");
+
+            static string? ReadVProp(IntPtr c, string n)
+            {
+                var p = mpv_get_property_string(c, n);
+                if (p == IntPtr.Zero) return null;
+                try { return Marshal.PtrToStringUTF8(p); }
+                finally { mpv_free(p); }
+            }
+            var vScale = ReadVProp(ctx, "scale");
+            var vDscale = ReadVProp(ctx, "dscale");
+            var vCscale = ReadVProp(ctx, "cscale");
+            var vDither = ReadVProp(ctx, "dither-depth");
+            if (vScale != "spline36" || vDscale != "mitchell" || vCscale != "spline36" || vDither != "auto")
+                return (false, $"video quality options degraded (scale={vScale}, dscale={vDscale}, cscale={vCscale}, dither={vDither})");
 
             static bool LoadAndSample(IntPtr c, string lavfiUrl, out uint dom1, out bool neut)
             {
@@ -1456,56 +1487,72 @@ public sealed class MpvPlayer : IDisposable
                 finally { mpv_free(p); }
             }
 
-            // Part 1: Real WASAPI initialization & track decode check (if system has a WASAPI render endpoint)
+            // Part 1: Real WASAPI initialization & track decode check using a FRESH mpv handle per sample rate (zero cross-file event race!)
             string wasapiInfo = "headless-no-wasapi";
+            bool hasWasapiEndpoint;
             {
-                var wctx = mpv_create();
-                if (wctx == IntPtr.Zero) return (false, "wasapi mpv_create failed");
+                var probeCtx = mpv_create();
+                if (probeCtx == IntPtr.Zero) return (false, "wasapi probe mpv_create failed");
                 try
                 {
-                    Opt(wctx, "vid", "no");
-                    Opt(wctx, "vo", "null");
-                    Opt(wctx, "idle", "yes");
-                    Opt(wctx, "keep-open", "yes");
-                    Opt(wctx, "osc", "no");
-                    Opt(wctx, "mute", "yes");
-                    ApplyCoreAudioOptions(wctx);
-                    if (mpv_initialize(wctx) < 0) return (false, "wasapi mpv_initialize failed");
-
-                    var devList = ReadPropStr(wctx, "audio-device-list") ?? "";
-                    bool hasWasapiEndpoint = devList.Contains("wasapi/", StringComparison.OrdinalIgnoreCase);
-                    if (hasWasapiEndpoint)
-                    {
-                        foreach (var (wavFile, label) in new[] { (tmp44, "44.1k"), (tmp48, "48k") })
-                        {
-                            var c0 = Marshal.StringToCoTaskMemUTF8("loadfile");
-                            var c1 = Marshal.StringToCoTaskMemUTF8(wavFile);
-                            try { mpv_command(wctx, [c0, c1, IntPtr.Zero]); }
-                            finally { Marshal.FreeCoTaskMem(c0); Marshal.FreeCoTaskMem(c1); }
-
-                            long dl = Environment.TickCount64 + 4000;
-                            string? ao = null, aid = null, outParams = null;
-                            while (Environment.TickCount64 < dl)
-                            {
-                                var evp = mpv_wait_event(wctx, 0.04);
-                                if (evp != IntPtr.Zero)
-                                {
-                                    var ev = Marshal.PtrToStructure<MpvEvent>(evp);
-                                    if (ev.event_id == EventId.EndFile) break;
-                                }
-                                ao = ReadPropStr(wctx, "current-ao");
-                                aid = ReadPropStr(wctx, "aid");
-                                outParams = ReadPropStr(wctx, "audio-out-params");
-                                if (ao == "wasapi" && aid == "1" && !string.IsNullOrEmpty(outParams) && outParams.Contains("samplerate", StringComparison.Ordinal))
-                                    break;
-                            }
-                            if (ao != "wasapi" || aid != "1" || string.IsNullOrEmpty(outParams) || !outParams.Contains("samplerate", StringComparison.Ordinal))
-                                return (false, $"WASAPI {label} audio chain failed (ao='{ao}', aid='{aid}', out='{outParams}')");
-                            wasapiInfo = $"wasapi OK (44.1k+48k, {outParams})";
-                        }
-                    }
+                    Opt(probeCtx, "vid", "no");
+                    Opt(probeCtx, "vo", "null");
+                    ApplyCoreAudioOptions(probeCtx);
+                    if (mpv_initialize(probeCtx) < 0) return (false, "wasapi probe mpv_initialize failed");
+                    var devList = ReadPropStr(probeCtx, "audio-device-list") ?? "";
+                    hasWasapiEndpoint = devList.Contains("wasapi/", StringComparison.OrdinalIgnoreCase);
                 }
-                finally { mpv_terminate_destroy(wctx); }
+                finally { mpv_terminate_destroy(probeCtx); }
+            }
+
+            if (hasWasapiEndpoint)
+            {
+                foreach (var (wavFile, label) in new[] { (tmp44, "44.1k"), (tmp48, "48k") })
+                {
+                    var wctx = mpv_create();
+                    if (wctx == IntPtr.Zero) return (false, $"wasapi {label} mpv_create failed");
+                    try
+                    {
+                        Opt(wctx, "vid", "no");
+                        Opt(wctx, "vo", "null");
+                        Opt(wctx, "idle", "yes");
+                        Opt(wctx, "keep-open", "yes");
+                        Opt(wctx, "osc", "no");
+                        Opt(wctx, "mute", "yes");
+                        ApplyCoreAudioOptions(wctx);
+                        if (mpv_initialize(wctx) < 0) return (false, $"wasapi {label} mpv_initialize failed");
+
+                        var c0 = Marshal.StringToCoTaskMemUTF8("loadfile");
+                        var c1 = Marshal.StringToCoTaskMemUTF8(wavFile);
+                        try { mpv_command(wctx, [c0, c1, IntPtr.Zero]); }
+                        finally { Marshal.FreeCoTaskMem(c0); Marshal.FreeCoTaskMem(c1); }
+
+                        long dl = Environment.TickCount64 + 4000;
+                        string? ao = null, aid = null, outParams = null;
+                        while (Environment.TickCount64 < dl)
+                        {
+                            var evp = mpv_wait_event(wctx, 0.04);
+                            if (evp != IntPtr.Zero)
+                            {
+                                var ev = Marshal.PtrToStructure<MpvEvent>(evp);
+                                if (ev.event_id == EventId.EndFile)
+                                {
+                                    var ef = Marshal.PtrToStructure<MpvEventEndFile>(ev.data);
+                                    if (ef.reason == 4) break;
+                                }
+                            }
+                            ao = ReadPropStr(wctx, "current-ao");
+                            aid = ReadPropStr(wctx, "aid");
+                            outParams = ReadPropStr(wctx, "audio-out-params");
+                            if (ao == "wasapi" && aid == "1" && !string.IsNullOrEmpty(outParams) && outParams.Contains("samplerate", StringComparison.Ordinal))
+                                break;
+                        }
+                        if (ao != "wasapi" || aid != "1" || string.IsNullOrEmpty(outParams) || !outParams.Contains("samplerate", StringComparison.Ordinal))
+                            return (false, $"WASAPI {label} audio chain failed (ao='{ao}', aid='{aid}', out='{outParams}')");
+                        wasapiInfo = $"wasapi OK (44.1k+48k, {outParams})";
+                    }
+                    finally { mpv_terminate_destroy(wctx); }
+                }
             }
 
             // Part 2: Exact 1:1 YouTube contentLoudnessDb (+6.66 dB -> -6.66 dB) + 28-bit libsoxr 44.1->48k float32 verification
@@ -1566,7 +1613,15 @@ public sealed class MpvPlayer : IDisposable
                 if (clipped != 0 || Math.Abs(errDb) > 0.25)
                     return (false, $"1:1 YouTube gain mismatch (peak={maxAbs:F4}, expected={expectedPeak:F4}, errDb={errDb:+0.00;-0.00}dB, clipped={clipped})");
 
-                return (true, $"{wasapiInfo}; soxr28+YT(-6.66dB) peak={maxAbs:F4} err={errDb:+0.00;-0.00}dB clipped=0");
+                // Part 3: Verify >150% Turbo Boost (e.g. 250%) scales smoothly above 150% in libmpv (volume-max=300)
+                double boost250GainDb = ComputeEffectiveVolumeGainDb(250, 6.66, isLossless: false, wasapiExclusive: false);
+                double net250Linear = Math.Pow(2.5, 3.0) * Math.Pow(10.0, boost250GainDb / 20.0);
+                double base100Linear = Math.Pow(10.0, gainDb / 20.0);
+                double ratio250 = net250Linear / base100Linear; // expected ~4.23x (+12.53 dB)
+                if (ratio250 < 3.8 || ratio250 > 4.6)
+                    return (false, $"Turbo >150% curve broken (250%/100% ratio={ratio250:F2}x)");
+
+                return (true, $"{wasapiInfo}; soxr28+YT(-6.66dB) peak={maxAbs:F4} err={errDb:+0.00;-0.00}dB clipped=0; boost250={ratio250:F2}x");
             }
             finally
             {

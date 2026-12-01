@@ -130,7 +130,7 @@ public static class QuickStream
 
     // ---- subtitles, dubbed audio & real available video qualities: listed in the player answer we already have ----
     public sealed record CaptionTrack(string Lang, string Name, bool Auto, string Url);
-    public sealed record AudioTrack(string Id, string Lang, string Name, bool IsDefault, string Url);
+    public sealed record AudioTrack(string Id, string Lang, string Name, bool IsDefault, string Url, double? LoudnessDb = null, bool IsAutoDub = false);
     public sealed record VideoQualityOption(int Height, int Fps, bool Hdr)
     {
         public string Key => Height.ToString();
@@ -386,10 +386,11 @@ public static class QuickStream
             {
                 var best = g.OrderByDescending(AudioRank).ThenByDescending(f => Num(f, "bitrate")).First();
                 var isDef = best.P("audioTrack", "audioIsDefault") is JsonValue dv && dv.TryGetValue<bool>(out var d) && d;
+                bool isAuto = IsAutoDubbedFormat(best);
                 var dispName = best.S("audioTrack", "displayName") ?? g.Key;
-                if (IsAutoDubbedFormat(best) && !dispName.Contains("AI", StringComparison.OrdinalIgnoreCase))
+                if (isAuto && !dispName.Contains("AI", StringComparison.OrdinalIgnoreCase) && !dispName.Contains("авто", StringComparison.OrdinalIgnoreCase))
                     dispName += " [AI]";
-                x.Audio.Add(new AudioTrack(g.Key, g.Key.Split('.')[0], dispName, isDef, best.S("url")!));
+                x.Audio.Add(new AudioTrack(g.Key, g.Key.Split('.')[0], dispName, isDef, best.S("url")!, ExtractLoudnessDb(best, n), isAuto));
             }
             x.Audio.Sort((a, b) => a.IsDefault != b.IsDefault ? (a.IsDefault ? -1 : 1) : string.Compare(a.Name, b.Name, StringComparison.CurrentCulture));
         }
@@ -805,7 +806,27 @@ public static class QuickStream
         catch { return 0; }
     }
 
-    // the order yt-dlp itself prefers, so that a later yt-dlp link is usually for the very same format
+    internal static bool IsPremiumVideoFormat(JsonNode? f)
+    {
+        var q = f.S("qualityLabel");
+        return !string.IsNullOrEmpty(q) && (q.Contains("Premium", StringComparison.OrdinalIgnoreCase)
+            || q.Contains("Enhanced", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// VMAF-equivalent perceptual bitrate (`AV1 * 1.38`, `VP9 * 1.18`, `H.264 * 1.00`) so a crisp high-bitrate VP9/Premium stream
+    /// is never beaten by a bitrate-starved AV1 encode, while normal/high-bitrate AV1 still wins cleanly at equal visual quality.
+    /// </summary>
+    internal static long EffectiveVideoBitrate(JsonNode? f)
+    {
+        long br = Num(f, "bitrate");
+        if (br <= 0) return 0;
+        var m = f.S("mimeType") ?? "";
+        double mult = m.Contains("av01", StringComparison.OrdinalIgnoreCase) ? 1.38
+            : (m.Contains("vp09", StringComparison.OrdinalIgnoreCase) || m.Contains("vp9", StringComparison.OrdinalIgnoreCase)) ? 1.18
+            : 1.00;
+        return (long)Math.Round(br * mult);
+    }
     private static int CodecRank(JsonNode? f)
     {
         var m = f.S("mimeType") ?? "";
@@ -946,14 +967,14 @@ public static class QuickStream
             audios = usable.Where(f => Num(f, "itag") == (wantA > 0 ? wantA : wantV))
                 .OrderByDescending(f =>
                 {
-                    if (!string.IsNullOrEmpty(prefLangExact) && !IsAutoDubbedFormat(f))
+                    if (!string.IsNullOrEmpty(prefLangExact))
                     {
                         var lang = (f.S("audioTrack", "id") ?? "").Split('.')[0];
                         if (lang.Equals(prefLangExact, StringComparison.OrdinalIgnoreCase)
                             || lang.StartsWith(prefLangExact + "-", StringComparison.OrdinalIgnoreCase))
-                            return 2;
+                            return IsAutoDubbedFormat(f) ? 2 : 3; // Human dub > Auto-dub in user's chosen language > Default original
                     }
-                    return f?["audioTrack"] == null || (f.P("audioTrack", "audioIsDefault") is JsonValue ov && ov.TryGetValue<bool>(out var od) && od) ? 1 : 0;
+                    return !IsAutoDubbedFormat(f) && (f?["audioTrack"] == null || (f.P("audioTrack", "audioIsDefault") is JsonValue ov && ov.TryGetValue<bool>(out var od) && od)) ? 1 : 0;
                 }).Take(1).ToList();
             if (audios.Count == 0 || (wantA > 0 && videos.Count == 0)) return null;
         }
@@ -962,7 +983,12 @@ public static class QuickStream
             var allVideo = usable.Where(f => !IsAudio(f)).ToList();
             static int TierOf(JsonNode? f) => NormalizeTierHeight((int)Num(f, "width"), (int)Num(f, "height"), f.S("qualityLabel"));
             videos = allVideo.Where(f => TierOf(f) <= cap && f.S("qualityLabel")?.Contains("HDR") != true)
-                .OrderByDescending(TierOf).ThenByDescending(f => Num(f, "fps")).ThenByDescending(CodecRank).ThenByDescending(f => Num(f, "contentLength") > 0 ? 1 : 0).ThenByDescending(f => Num(f, "bitrate"))
+                .OrderByDescending(TierOf)
+                .ThenByDescending(f => IsPremiumVideoFormat(f) ? 1 : 0)
+                .ThenByDescending(f => Num(f, "fps"))
+                .ThenByDescending(EffectiveVideoBitrate)
+                .ThenByDescending(CodecRank)
+                .ThenByDescending(f => Num(f, "contentLength") > 0 ? 1 : 0)
                 .Take(3).ToList();
             // Fallback 1: HDR-only videos (never reject a video just because all streams are HDR!)
             if (videos.Count == 0 && allVideo.Count > 0)
@@ -977,16 +1003,20 @@ public static class QuickStream
             List<JsonNode?> preferred = [];
             if (!string.IsNullOrEmpty(prefLang))
             {
-                // Match official studio human dubs or original language, NEVER robotic low-bitrate AI auto-dubs!
-                preferred = allAudio.Where(f =>
+                // 1:1 YouTube dubbing priority when user configured Default Audio Language (e.g. "ru"):
+                // 1st choice: official studio human dub / native original in prefLang;
+                // 2nd choice: YouTube's non-DRC Opus 251 auto-dub in prefLang when no human dub exists!
+                var langMatches = allAudio.Where(f =>
                 {
-                    if (IsAutoDubbedFormat(f)) return false;
                     var tid = f.S("audioTrack", "id") ?? "";
                     var lang = tid.Split('.')[0];
                     return lang.Equals(prefLang, StringComparison.OrdinalIgnoreCase)
                         || lang.StartsWith(prefLang + "-", StringComparison.OrdinalIgnoreCase);
                 }).ToList();
+                var humanDubs = langMatches.Where(f => !IsAutoDubbedFormat(f)).ToList();
+                preferred = humanDubs.Count > 0 ? humanDubs : langMatches;
             }
+            // When AudioLanguage is "" (Original), strictly pick the original default track (never an AI auto-dub!)
             if (preferred.Count == 0)
                 preferred = allAudio.Where(f => !IsAutoDubbedFormat(f) && (f?["audioTrack"] == null || (f.P("audioTrack", "audioIsDefault") is JsonValue dv && dv.TryGetValue<bool>(out var isDef) && isDef))).ToList();
             if (preferred.Count == 0) preferred = allAudio;

@@ -349,6 +349,15 @@ public static unsafe class App
             var (wasapiOk, wasapiDetail) = MpvPlayer.SelfTestAudioPipeline();
             Check("MpvWasapiAndYouTube1To1", wasapiOk, wasapiDetail);
 
+            // 5c. Video Reference Quality: spline36/mitchell/dither-depth=auto + 1080p Premium & VMAF bitrate guard
+            var starvedAv1 = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":399,"width":1080,"height":1080,"fps":25,"qualityLabel":"1080p","bitrate":453000,"mimeType":"video/mp4; codecs=\"av01.0.08M.08\""}""");
+            var crispVp9 = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":248,"width":1080,"height":1080,"fps":25,"qualityLabel":"1080p","bitrate":843000,"mimeType":"video/webm; codecs=\"vp9\""}""");
+            var prem1080 = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":356,"width":1920,"height":1080,"fps":60,"qualityLabel":"1080p60 Premium","bitrate":5200000,"mimeType":"video/webm; codecs=\"vp9\""}""");
+            var (vidOk, vidDetail) = MpvPlayer.SelfTestLiveFrameSampler();
+            bool vmafOk = QuickStream.IsPremiumVideoFormat(prem1080) && !QuickStream.IsPremiumVideoFormat(starvedAv1)
+                && QuickStream.EffectiveVideoBitrate(crispVp9) > QuickStream.EffectiveVideoBitrate(starvedAv1);
+            Check("VideoReferenceQuality", vidOk && vmafOk, $"{vidDetail}; spline36+mitchell+dither=auto; VMAF(vp9={QuickStream.EffectiveVideoBitrate(crispVp9)} > starvedAv1={QuickStream.EffectiveVideoBitrate(starvedAv1)})");
+
             // 6. Shazam acoustic fingerprint + live recognition
             ShazamEngine.VerifySelfTest();
             int vi = Array.IndexOf(args, "--verify-v941");

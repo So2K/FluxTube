@@ -156,7 +156,7 @@ public sealed class ShortsPage : IPage
     /// <summary>Global smooth volume for all Shorts (persisted in AppSettings.Volume + plays custom volume SFX).</summary>
     public void SetVolume(int vol, bool smooth = true)
     {
-        vol = Math.Clamp(vol, 0, 150);
+        vol = Math.Clamp(vol, 0, MpvPlayer.MaxVolume);
         if (vol != AppSettings.Current.Volume) Shell.PlayVolumeSfx(vol);
         AppSettings.Current.Volume = vol;
         var p = MpvPlayer.Instance;

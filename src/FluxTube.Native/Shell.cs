@@ -497,7 +497,7 @@ public static class Shell
         var owner = _tabs.FirstOrDefault(t => t.Key == _mainTabKey);
         if (owner?.Kind == "video" && owner.Arg == cur.VideoId)
         {
-            int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, 150);
+            int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
             bool handoffMuted = App.Mute || _userMuted || owner.CustomMuted;
             // Silence main player immediately before spawning BgPlayer so both never overlap (+6 dB spike eliminated)
             SetProgrammaticMute(true, holdUntilFileLoaded: true);
@@ -524,7 +524,7 @@ public static class Shell
                 SaveTabPos(prev.Arg, pos);
                 if (target.Kind == "video" && target.Key != prev.Key && !P.Paused && prev.KeepInBg && !BgPlayers.Has(prev.PlayKey))
                 {
-                    int handoffVol = prev.CustomVolume >= 0 ? prev.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, 150);
+                    int handoffVol = prev.CustomVolume >= 0 ? prev.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
                     bool handoffMuted = App.Mute || _userMuted || prev.CustomMuted;
                     SetProgrammaticMute(true, holdUntilFileLoaded: true);
                     P.SetPause(true);
@@ -907,7 +907,7 @@ public static class Shell
                 _tabVolBoostUntil = UI.Now + 1400;
                 if (isMainPlaying)
                 {
-                    var nv = Math.Clamp((int)Math.Round(P.Volume) + delta, 0, 150);
+                    var nv = Math.Clamp((int)Math.Round(P.Volume) + delta, 0, MpvPlayer.MaxVolume);
                     AppSettings.Current.Volume = nv;
                     t.CustomVolume = -1;
                     _volSaveDueAt = UI.Now + 450;
@@ -1104,7 +1104,7 @@ public static class Shell
             if (hasAudio)
             {
                 ty += 4;
-                int vol = isMain ? Math.Clamp((int)Math.Round(P.Volume), 0, 150) : BgPlayers.GetVolume(t.PlayKey);
+                int vol = isMain ? Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume) : BgPlayers.GetVolume(t.PlayKey);
                 bool muted = isMain ? P.Muted : BgPlayers.IsMuted(t.PlayKey);
                 var rowR = new R(card.X + pad, ty, tw, 24);
                 Gfx.Fill(rowR, Gfx.Fade(Th.A(0.08f), ease), 6);
@@ -1183,7 +1183,7 @@ public static class Shell
 
     public static void SetMusicVolume(int volume)
     {
-        int value = Math.Clamp(volume, 0, 150);
+        int value = Math.Clamp(volume, 0, MpvPlayer.MaxVolume);
         if (value != AppSettings.Current.Volume) PlayVolumeSfx(value);
         AppSettings.Current.Volume = value;
         _volSaveDueAt = UI.Now + 450;
@@ -1287,7 +1287,7 @@ public static class Shell
     public static void SetMainVolume(int vol, bool instant = true)
     {
         if (!P.IsReady) return;
-        var nv = Math.Clamp(vol, 0, 150);
+        var nv = Math.Clamp(vol, 0, MpvPlayer.MaxVolume);
         AppSettings.Current.Volume = nv;
         if (_tab >= 0 && _tab < _tabs.Count && _tabs[_tab].Key == _mainTabKey) _tabs[_tab].CustomVolume = -1;
         _volSaveDueAt = Environment.TickCount64 + 450;
@@ -1337,7 +1337,7 @@ public static class Shell
         P.Message += OnPlayerMessage;
         P.VolumeChanged += v =>
         {
-            var iv = Math.Clamp((int)Math.Round(v), 0, 150);
+            var iv = Math.Clamp((int)Math.Round(v), 0, MpvPlayer.MaxVolume);
             if (Environment.TickCount64 >= _suppressVolSfxUntil)
             {
                 if (AppSettings.Current.Volume != iv)
@@ -1715,7 +1715,7 @@ public static class Shell
             _pendingBgVideoId = fromBackground ? v.VideoId : null;
 
             // Keep exact volume consistent across tab switches (never auto-unmute before handoff mute is configured!)
-            int wantVol = tab is { CustomVolume: >= 0 } ? tab.CustomVolume : Math.Clamp(AppSettings.Current.Volume, 0, 150);
+            int wantVol = tab is { CustomVolume: >= 0 } ? tab.CustomVolume : Math.Clamp(AppSettings.Current.Volume, 0, MpvPlayer.MaxVolume);
             if (Math.Abs(P.Volume - wantVol) > 0.5)
             {
                 _suppressVolSfxUntil = Environment.TickCount64 + 350;
@@ -2975,7 +2975,7 @@ public static class Shell
         if (showVol)
         {
             bool muted = P.Muted;
-            int vol = muted ? 0 : Math.Clamp((int)Math.Round(P.Volume), 0, 150);
+            int vol = muted ? 0 : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
             var muteR = new R(volX, by, 30, 36);
             if (UI.IconButton(UI.Id("np:mute"), muteR, muted || vol == 0 ? Th.Mute : Th.Volume, 14, muted ? Th.Warn : Th.Text))
                 P.Command("cycle", "mute");
@@ -2988,7 +2988,7 @@ public static class Shell
             if (_npDragVol && UI.Now - _npLastVolAt >= 40)
             {
                 _npLastVolAt = UI.Now;
-                int nv = (int)MathF.Round(Math.Clamp((UI.MX - vtx) / vtw, 0, 1) * 150);
+                int nv = (int)MathF.Round(Math.Clamp((UI.MX - vtx) / vtw, 0, 1) * MpvPlayer.MaxVolume);
                 AppSettings.Current.Volume = nv;
                 var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : null;
                 if (ownerTab != null) ownerTab.CustomVolume = -1;
@@ -2998,8 +2998,8 @@ public static class Shell
                 PlayVolumeSfx(nv);
             }
             if (vHot) UI.Hand();
-            UI.Progress(new R(vtx, by + 16, vtw, vHot ? 5 : 4), Math.Clamp(vol / 150.0, 0, 1), Th.A(0.22f), muted ? Th.Dim : Th.Brand);
-            Gfx.Circle(vtx + vtw * Math.Clamp(vol / 150f, 0, 1), by + 18, vHot ? 5.5f : 4f, muted ? Th.Sub : Th.Text);
+            UI.Progress(new R(vtx, by + 16, vtw, vHot ? 5 : 4), Math.Clamp(vol / (double)MpvPlayer.MaxVolume, 0, 1), Th.A(0.22f), muted ? Th.Dim : Th.Brand);
+            Gfx.Circle(vtx + vtw * Math.Clamp(vol / (float)MpvPlayer.MaxVolume, 0, 1), by + 18, vHot ? 5.5f : 4f, muted ? Th.Sub : Th.Text);
         }
 
         var rEq = new R(bx, by, 36, 36); var tf1 = MusicBounce.Push(rEq, 4, amp: 0.95f);

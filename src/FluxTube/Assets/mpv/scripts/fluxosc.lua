@@ -1030,15 +1030,19 @@ end
         local label = S.mute and (en and "Muted" or "Без звука") or string.format("%d%%", math.floor(S.vol + 0.5))
         local ev = ease_out_quart(S.vol_pill_a)
         local vy = ((S.speed2x_a > 0.1) and 68 * sc or 22 * sc) - (1 - ev) * 10 * sc
-        local pw_v = 196 * sc
+        local pw_v = 208 * sc
         local ph_v = 36 * sc
         cur_alpha_mul = ev
         ios_glass(W / 2 - pw_v / 2, vy, W / 2 + pw_v / 2, vy + ph_v, ph_v / 2, 0.88, true)
         text(W / 2 - pw_v / 2 + 22 * sc, vy + ph_v / 2, 5, 15 * sc, (S.mute or S.vol <= 0) and G.vol0 or G.vol, 0.95, opts.iconfont)
         local bx0 = W / 2 - pw_v / 2 + 38 * sc
-        local bx1 = W / 2 + pw_v / 2 - 48 * sc
+        local bx1 = W / 2 + pw_v / 2 - 54 * sc
+        local eff_vol = S.mute and 0 or S.vol
         rect(bx0, vy + ph_v / 2 - 2.5 * sc, bx1, vy + ph_v / 2 + 2.5 * sc, "FFFFFF", 0.22, 2.5 * sc)
-        rect(bx0, vy + ph_v / 2 - 2.5 * sc, bx0 + (bx1 - bx0) * clamp((S.mute and 0 or S.vol) / 100, 0, 1), vy + ph_v / 2 + 2.5 * sc, "FFFFFF", 0.96, 2.5 * sc)
+        rect(bx0, vy + ph_v / 2 - 2.5 * sc, bx0 + (bx1 - bx0) * clamp(eff_vol / 100, 0, 1), vy + ph_v / 2 + 2.5 * sc, "FFFFFF", 0.96, 2.5 * sc)
+        if eff_vol > 100 then
+            rect(bx0, vy + ph_v / 2 - 2.5 * sc, bx0 + (bx1 - bx0) * clamp((eff_vol - 100) / 200, 0, 1), vy + ph_v / 2 + 2.5 * sc, opts.brand, 0.98, 2.5 * sc)
+        end
         text(W / 2 + pw_v / 2 - 14 * sc, vy + ph_v / 2, 6, 13 * sc, label, 0.95, nil, true)
         cur_alpha_mul = 1
     end

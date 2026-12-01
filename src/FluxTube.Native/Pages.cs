@@ -2904,7 +2904,7 @@ public sealed class WatchPage : IPage
             {
                 if (UI.Down || UI.Released)
                 {
-                    int target = (int)MathF.Round(Math.Clamp((UI.MX - vx) / MathF.Max(1f, vw), 0f, 1f) * 150f);
+                    int target = (int)MathF.Round(Math.Clamp((UI.MX - vx) / MathF.Max(1f, vw), 0f, 1f) * MpvPlayer.MaxVolume);
                     if (target != _musicVolumeTarget) { _musicVolumeTarget = target; Shell.SetMusicVolume(target); }
                     volume = _musicVolumeTarget;
                     UI.Animate();
@@ -2917,7 +2917,7 @@ public sealed class WatchPage : IPage
                 Shell.SetMusicVolume(volume + (UI.Wheel > 0 ? 5 : -5));
                 UI.Wheel = 0;
             }
-            float volFrac = Math.Clamp(volume / 150f, 0f, 1f);
+            float volFrac = Math.Clamp(volume / (float)MpvPlayer.MaxVolume, 0f, 1f);
             UI.Progress(new R(vx, volPill.Y + btnH * 0.5f - 2f, vw, 4f), volFrac, Gfx.Fade(0xFFFFFFFF, 0.24f), Th.Brand);
             Gfx.Circle(vx + vw * volFrac, volPill.Y + btnH * 0.5f, _musicVolumeDrag || UI.Hover(volumeHit) ? 5.5f : 4.2f, 0xFFFFFFFF);
             var vPct = Gfx.Text($"{volume}%", 10.5f, 600);
@@ -3914,6 +3914,7 @@ public sealed class WatchPage : IPage
     {
         var p = MpvPlayer.Instance;
         _audioId = a.Id;
+        if (a.LoudnessDb is { } ldb) p.UpdateContentLoudness(Video.VideoId, ldb);
         p.Command("audio-add", QuickStream.AudioUrl(x, a), "cached", a.Name, a.Lang);
         Shell.Toast(L.T("Озвучка: ", "Audio track: ") + a.Name, null, 2000);
     }
