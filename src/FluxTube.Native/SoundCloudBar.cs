@@ -302,7 +302,19 @@ public static partial class SoundCloudBar
             psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
             psi.ArgumentList.Add("-vn");
             psi.ArgumentList.Add("-sn");
-            psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(audioUrl);
+            var srcUrl = audioUrl;
+            if (srcUrl.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase))
+                srcUrl += srcUrl.Contains('?') ? "&probe=1" : "?probe=1";
+            else if (srcUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            {
+                var effProxy = DpiBypass.GetEffectiveProxyForApp();
+                if (!string.IsNullOrEmpty(effProxy))
+                {
+                    psi.ArgumentList.Add("-http_proxy");
+                    psi.ArgumentList.Add(effProxy);
+                }
+            }
+            psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(srcUrl);
             psi.ArgumentList.Add("-t"); psi.ArgumentList.Add("2400"); // cap at 40 min so 2h mixes never eat RAM/CPU
             psi.ArgumentList.Add("-ac"); psi.ArgumentList.Add("1");
             psi.ArgumentList.Add("-ar"); psi.ArgumentList.Add("4000");

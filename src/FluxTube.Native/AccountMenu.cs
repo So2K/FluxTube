@@ -287,6 +287,9 @@ public static class AccountMenu
     public static void Toggle(float anchorRight, float anchorTop)
     {
         if (Open) { Close(); return; }
+        ShazamPanel.Close();
+        AnalyticsPanel.Close();
+        AudioStudioPanel.Close();
         _anchorRight = anchorRight; _anchorTop = anchorTop;
         _page = ""; _openedAt = _pageAt = UI.Now;
         Open = true;

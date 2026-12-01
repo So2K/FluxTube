@@ -2,9 +2,19 @@ namespace FluxTube.Models;
 
 public sealed class VideoItem
 {
+    private string _title = "";
+    private string _channel = "";
     public string VideoId { get; init; } = "";
-    public string Title { get; init; } = "";
-    public string Channel { get; init; } = "";
+    public string Title
+    {
+        get => _title;
+        set { _title = value ?? ""; _searchBloom = 0; }
+    }
+    public string Channel
+    {
+        get => _channel;
+        set { _channel = value ?? ""; _channelMeta = null; _searchBloom = 0; }
+    }
     public string? ChannelId { get; init; }
     public string Duration { get; init; } = "";
     public string Meta { get; init; } = "";

@@ -133,6 +133,11 @@ public sealed class Resolver
 {
     public static Resolver Instance { get; } = new();
 
+    private Resolver()
+    {
+        DpiBypass.RouteChanged += Invalidate;
+    }
+
     private readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();
     private readonly ConcurrentDictionary<string, string> _failures = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<StreamInfo?>> _pending = new();
@@ -293,7 +298,11 @@ public sealed class Resolver
             if (!_bg.Ensure()) return;
             _bg.Tell(new JsonObject
             {
-                ["url"] = "https://www.youtube.com/watch?v=" + videoId, ["format"] = Format, ["cookies"] = Paths.Cookies, ["mark"] = true,
+                ["url"] = "https://www.youtube.com/watch?v=" + videoId,
+                ["format"] = Format,
+                ["cookies"] = Paths.Cookies,
+                ["proxy"] = YtDlp.EffectiveProxy,
+                ["mark"] = true,
             });
         });
     }

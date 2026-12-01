@@ -44,15 +44,9 @@ public static class MusicArt
     private const int MaxCachedTracks = 6;
     private static readonly ConcurrentDictionary<string, Entry> _cache = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, (uint Dom1, uint Dom2, bool IsNeutral, float AvgLuma)> _colorCache = new(StringComparer.Ordinal);
-    private static HttpClient _http = MakeClient();
-    private static string _proxySnap = AppSettings.Current.Proxy ?? "";
+    private static readonly HttpClient _http = MakeClient();
 
-    private static HttpClient GetHttp()
-    {
-        var cur = AppSettings.Current.Proxy ?? "";
-        if (cur != _proxySnap) { _proxySnap = cur; _http = MakeClient(); }
-        return _http;
-    }
+    private static HttpClient GetHttp() => _http;
 
     static MusicArt()
     {
@@ -66,8 +60,9 @@ public static class MusicArt
             AutomaticDecompression = DecompressionMethods.All,
             MaxConnectionsPerServer = 4,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            Proxy = DpiBypass.DynamicProxy,
+            UseProxy = true,
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) { h.Proxy = new WebProxy(AppSettings.Current.Proxy); h.UseProxy = true; }
         var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(10) };
         c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", InnerTube.UserAgent);
         return c;

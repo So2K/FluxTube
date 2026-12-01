@@ -127,12 +127,24 @@ public static class BgPlayers
                 }
 
                 var startOpt = startSeconds > 0.3 ? "start=" + startSeconds.ToString("0.00", CultureInfo.InvariantCulture) : "start=0";
+                var effProxy = DpiBypass.GetEffectiveProxyForApp();
                 if (!string.IsNullOrEmpty(localFile))
+                {
+                    Opt(ctx, "http-proxy", "");
                     Cmd("loadfile", localFile, "replace", "-1", startOpt);
+                }
                 else if (stream != null)
-                    Cmd("loadfile", stream.Audio ?? stream.Video, "replace", "-1", startOpt);
+                {
+                    var target = stream.Audio ?? stream.Video;
+                    bool isLocalProxy = target.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
+                    Opt(ctx, "http-proxy", !isLocalProxy && !string.IsNullOrEmpty(effProxy) ? effProxy : "");
+                    Cmd("loadfile", target, "replace", "-1", startOpt);
+                }
                 else
+                {
+                    Opt(ctx, "http-proxy", !string.IsNullOrEmpty(effProxy) ? effProxy : "");
                     Cmd("loadfile", fallbackUrl, "replace", "-1", startOpt);
+                }
                 Cmd("set", "pause", paused ? "yes" : "no");
 
                 _thread = new Thread(Loop) { IsBackground = true, Name = "mpv-bg-" + VideoId };
@@ -335,6 +347,22 @@ public static class BgPlayers
         if (_all.TryGetValue(videoId, out var i)) i.SetVolumeSmooth(i.Volume + delta);
     }
     public static int ActiveCount => _all.Values.Count(i => !i.Paused);
+
+    public static bool TryGetActive(out string videoId, out double pos, out double dur)
+    {
+        foreach (var inst in _all.Values)
+        {
+            if (!inst.Paused && !inst.Loading)
+            {
+                videoId = inst.VideoId;
+                pos = inst.LivePos();
+                dur = inst.Duration;
+                return true;
+            }
+        }
+        videoId = ""; pos = 0; dur = 0;
+        return false;
+    }
 
     /// <summary>Starts playing videoId in a background audio player (or resumes it if already loaded).</summary>
     public static void Play(string key, double? startOverride = null, int? volumeOverride = null, bool? muteOverride = null)

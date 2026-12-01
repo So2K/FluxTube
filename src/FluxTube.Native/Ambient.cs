@@ -26,8 +26,7 @@ public static class Ambient
 
     private static HttpClient MakeClient()
     {
-        var h = new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, MaxConnectionsPerServer = 4 };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) { h.Proxy = new System.Net.WebProxy(AppSettings.Current.Proxy); h.UseProxy = true; }
+        var h = new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, MaxConnectionsPerServer = 4, Proxy = DpiBypass.DynamicProxy, UseProxy = true };
         var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(8) };
         c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", InnerTube.UserAgent);
         return c;

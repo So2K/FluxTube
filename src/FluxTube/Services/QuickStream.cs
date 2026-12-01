@@ -26,7 +26,7 @@ public static class QuickStream
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         "Oculus", "Quest 3", "Android", "12L", 32, WholeStream: false);
 
-    private static volatile HttpClient Http = Make();
+    private static readonly HttpClient Http = Make();
     private static readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();
     private static long _visionBlockedUntil;
     private static long _questBlockedUntil;
@@ -39,7 +39,7 @@ public static class QuickStream
 
     static QuickStream()
     {
-        DpiBypass.RouteChanged += () => { Http = Make(); Invalidate(); };
+        DpiBypass.RouteChanged += () => { lock (_visitorLock) _visitor = null; Invalidate(); };
     }
 
     private static HttpClient Make()
@@ -49,10 +49,10 @@ public static class QuickStream
             AutomaticDecompression = DecompressionMethods.All, UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10), PooledConnectionIdleTimeout = TimeSpan.FromMinutes(4), EnableMultipleHttp2Connections = true,
             ConnectTimeout = TimeSpan.FromSeconds(4),
+            Proxy = DpiBypass.DynamicProxy,
+            UseProxy = true,
         };
-        var prx = DpiBypass.GetEffectiveProxyForApp();
-        if (!string.IsNullOrWhiteSpace(prx)) { h.Proxy = new WebProxy(prx); h.UseProxy = true; }
-        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(6), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(8), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
 
     /// <summary>Gets the anonymous visitor id and opens the connection ahead of the first click.</summary>
@@ -154,6 +154,7 @@ public static class QuickStream
         public List<CaptionTrack> Captions { get; } = [];
         public List<AudioTrack> Audio { get; } = [];
         public string UA = "";
+        public bool WebChecked;
     }
 
     private static readonly ConcurrentDictionary<string, Extras> _extras = new();
@@ -320,31 +321,29 @@ public static class QuickStream
     /// <summary>Ensures subtitle &amp; dubbed-audio tracks are loaded for videoId (queries VISIONOS first, then falls back to WEB player captions).</summary>
     public static async Task EnsureExtrasAsync(string videoId)
     {
-        if (_extras.TryGetValue(videoId, out var existing) && existing.Captions.Count > 0) return;
+        if (_extras.TryGetValue(videoId, out var existing) && (existing.Captions.Count > 0 || existing.WebChecked)) return;
         await EnsureSpecAsync(videoId);
-        if (_extras.TryGetValue(videoId, out existing) && existing.Captions.Count > 0) return;
+        if (_extras.TryGetValue(videoId, out existing) && (existing.Captions.Count > 0 || existing.WebChecked)) return;
 
         try
         {
             var webNode = await InnerTube.Instance.FetchWebPlayerAsync(videoId);
-            if (webNode != null)
+            var x = _extras.TryGetValue(videoId, out var prev) ? prev : new Extras { UA = InnerTube.UserAgent };
+            x.WebChecked = true;
+            if (webNode != null && webNode.P("captions", "playerCaptionsTracklistRenderer", "captionTracks") is JsonArray caps)
             {
-                var x = _extras.TryGetValue(videoId, out var prev) ? prev : new Extras { UA = InnerTube.UserAgent };
-                if (webNode.P("captions", "playerCaptionsTracklistRenderer", "captionTracks") is JsonArray caps)
+                foreach (var t in caps)
                 {
-                    foreach (var t in caps)
+                    if (t.S("baseUrl") is { } url)
                     {
-                        if (t.S("baseUrl") is { } url)
-                        {
-                            var lang = t.S("languageCode") ?? "";
-                            bool isAuto = t.S("kind") == "asr";
-                            if (!x.Captions.Any(c => c.Lang == lang && c.Auto == isAuto))
-                                x.Captions.Add(new CaptionTrack(lang, t.P("name").Text() ?? lang, isAuto, url));
-                        }
+                        var lang = t.S("languageCode") ?? "";
+                        bool isAuto = t.S("kind") == "asr";
+                        if (!x.Captions.Any(c => c.Lang == lang && c.Auto == isAuto))
+                            x.Captions.Add(new CaptionTrack(lang, t.P("name").Text() ?? lang, isAuto, url));
                     }
                 }
-                _extras[videoId] = x;
             }
+            _extras[videoId] = x;
         }
         catch (Exception e) { Paths.Log($"captions web fallback {videoId}: {e.Message}"); }
     }
@@ -357,10 +356,23 @@ public static class QuickStream
 
         static string WithFmt(string rawUrl, string fmt, string? tlang = null)
         {
-            var clean = System.Text.RegularExpressions.Regex.Replace(rawUrl, @"([?&])fmt=[^&]*", "$1").Replace("?&", "?").TrimEnd('&', '?');
-            clean = System.Text.RegularExpressions.Regex.Replace(clean, @"([?&])tlang=[^&]*", "$1").Replace("?&", "?").TrimEnd('&', '?');
-            var sep = clean.Contains('?') ? "&" : "?";
-            return clean + sep + "fmt=" + fmt + (tlang != null ? "&tlang=" + Uri.EscapeDataString(tlang) : "");
+            int qIdx = rawUrl.IndexOf('?');
+            string basePart = qIdx >= 0 ? rawUrl[..qIdx] : rawUrl;
+            var kept = new List<string>(16);
+            if (qIdx >= 0 && qIdx + 1 < rawUrl.Length)
+            {
+                foreach (var kv in rawUrl[(qIdx + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (kv.StartsWith("fmt=", StringComparison.OrdinalIgnoreCase) ||
+                        kv.StartsWith("tlang=", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    kept.Add(kv);
+                }
+            }
+            kept.Add("fmt=" + Uri.EscapeDataString(fmt));
+            if (!string.IsNullOrEmpty(tlang))
+                kept.Add("tlang=" + Uri.EscapeDataString(tlang));
+            return basePart + "?" + string.Join('&', kept);
         }
 
         async Task<string?> Get(string url)
@@ -391,13 +403,19 @@ public static class QuickStream
 
         List<(double Start, double End, string Text)>? cues = null;
 
-        // 1. Try YouTube native json3 translated track first (cleanest timing & zero XML entity issues!)
+        // 1. Try YouTube native json3 / srv1 translated track first
         if (translateTo != null && await Get(WithFmt(t.Url, "json3", translateTo)) is { } trJson)
+        {
             cues = ParseJson3Cues(trJson);
+            if (t.Auto && cues.Count > 0) cues = MergeShortAutoCues(cues);
+        }
         if ((cues == null || cues.Count == 0) && translateTo != null && await Get(WithFmt(t.Url, "srv1", translateTo)) is { } done)
+        {
             cues = ParseCues(done);
+            if (t.Auto && cues.Count > 0) cues = MergeShortAutoCues(cues);
+        }
 
-        // 2. Fetch source track via json3 -> srv3 -> srv1, then machine-translate if requested
+        // 2. Fetch source track via json3 -> srv1 -> srv3, then machine-translate with [#k] anchor alignment if requested
         if (cues == null || cues.Count == 0)
         {
             if (await Get(WithFmt(t.Url, "json3")) is { } j3)
@@ -412,7 +430,7 @@ public static class QuickStream
                 Paths.Log($"captions {videoId}: empty track ({t.Lang})");
                 return null;
             }
-            if (t.Auto) cues = Merge(cues);
+            if (t.Auto) cues = MergeShortAutoCues(cues);
             if (translateTo != null && !await TranslateAsync(cues, translateTo))
             {
                 Paths.Log($"captions {videoId}: translation failed");
@@ -425,7 +443,7 @@ public static class QuickStream
         return file;
     }
 
-    private static List<(double Start, double End, string Text)> ParseJson3Cues(string json)
+    internal static List<(double Start, double End, string Text)> ParseJson3Cues(string json)
     {
         var cues = new List<(double Start, double End, string Text)>();
         try
@@ -433,6 +451,7 @@ public static class QuickStream
             var root = JsonNode.Parse(json);
             if (root?["events"] is not JsonArray events) return cues;
             var sb = new StringBuilder();
+            string prevLine = "";
             foreach (var ev in events)
             {
                 if (ev?["segs"] is not JsonArray segs) continue;
@@ -440,15 +459,41 @@ public static class QuickStream
                 double dMs = Num(ev, "dDurationMs");
                 if (tMs < 0) continue;
                 sb.Clear();
+                double maxOffsetMs = 0;
                 foreach (var s in segs)
                 {
                     var u = s.S("utf8");
-                    if (!string.IsNullOrEmpty(u)) sb.Append(u);
+                    if (!string.IsNullOrEmpty(u))
+                    {
+                        sb.Append(u);
+                        double off = Num(s, "tOffsetMs");
+                        if (off > maxOffsetMs) maxOffsetMs = off;
+                    }
                 }
                 var text = sb.ToString().Replace("\r", "").Trim();
                 if (text.Length == 0 || text == "\n") continue;
+
+                // Strip rolling 2-line YouTube ASR prefix when the first line merely repeats the previous cue verbatim
+                if (prevLine.Length > 0 && text.StartsWith(prevLine, StringComparison.Ordinal))
+                {
+                    var rest = text[prevLine.Length..].Trim();
+                    if (rest.Length == 0) continue;
+                    text = rest;
+                }
+                int lastNl = text.LastIndexOf('\n');
+                prevLine = lastNl >= 0 ? text[(lastNl + 1)..].Trim() : text;
+
                 double start = tMs / 1000.0;
-                double dur = dMs > 0 ? dMs / 1000.0 : 3.0;
+                double dur;
+                if (maxOffsetMs > 0)
+                {
+                    double speechDur = (maxOffsetMs + 750.0) / 1000.0;
+                    dur = dMs > 0 ? Math.Min(dMs / 1000.0, Math.Max(0.8, speechDur)) : Math.Max(0.8, speechDur);
+                }
+                else
+                {
+                    dur = dMs > 0 ? Math.Min(dMs / 1000.0, 6.5) : 3.0;
+                }
                 cues.Add((start, start + dur, text));
             }
         }
@@ -456,28 +501,33 @@ public static class QuickStream
         return cues;
     }
 
-    /// <summary>Automatic captions come two or three words at a time: joined into lines that read (and translate) as phrases.</summary>
-    private static List<(double Start, double End, string Text)> Merge(List<(double Start, double End, string Text)> cues)
+    /// <summary>Merges word-by-word ASR fragments into natural readable phrases without over-merging already-phrased cues.</summary>
+    private static List<(double Start, double End, string Text)> MergeShortAutoCues(List<(double Start, double End, string Text)> cues)
     {
-        var res = new List<(double, double, string)>();
+        var res = new List<(double, double, string)>(cues.Count);
         int i = 0;
         while (i < cues.Count)
         {
             var (start, end, text) = cues[i++];
-            while (i < cues.Count && text.Length + cues[i].Text.Length < 84 && cues[i].Start - start < 5.5 && cues[i].Start - end < 1.2)
+            text = text.Replace('\n', ' ').Trim();
+            while (i < cues.Count && text.Length < 42 && text.Length + cues[i].Text.Length < 84
+                   && cues[i].Start - start < 5.0 && cues[i].Start - end < 0.9)
             {
-                text += " " + cues[i].Text;
-                end = cues[i].End;
+                var nextTxt = cues[i].Text.Replace('\n', ' ').Trim();
+                if (nextTxt.Length > 0 && !string.Equals(text, nextTxt, StringComparison.OrdinalIgnoreCase))
+                    text += " " + nextTxt;
+                end = Math.Max(end, cues[i].End);
                 i++;
             }
-            res.Add((start, end, text.Replace('\n', ' ')));
+            if (text.Length > 0)
+                res.Add((start, end, text));
         }
         return res;
     }
 
     /// <summary>
-    /// The lines through Google Translate's public endpoint, a couple of thousand characters at a time, one line per
-    /// line: the answer keeps the line breaks, so each translated line goes back to its own time.
+    /// Translates cues via Google Translate's gtx endpoint using explicit `[#k]` index anchors so sentence-splitting
+    /// punctuation never shifts subtitle alignment across cues.
     /// </summary>
     private static async Task<bool> TranslateAsync(List<(double Start, double End, string Text)> cues, string to)
     {
@@ -485,22 +535,55 @@ public static class QuickStream
         while (at < cues.Count)
         {
             int n = 0, chars = 0;
-            while (at + n < cues.Count && (n == 0 || chars + cues[at + n].Text.Length < 1800)) { chars += cues[at + n].Text.Length + 1; n++; }
-            var q = string.Join('\n', cues.Skip(at).Take(n).Select(c => c.Text.Replace('\n', ' ')));
+            while (at + n < cues.Count && (n == 0 || chars + cues[at + n].Text.Length + 8 < 1750))
+            {
+                chars += cues[at + n].Text.Length + 8;
+                n++;
+            }
+            var sbReq = new StringBuilder(chars + 32);
+            for (int k = 0; k < n; k++)
+            {
+                if (k > 0) sbReq.Append('\n');
+                sbReq.Append("[#").Append(k).Append("] ").Append(cues[at + k].Text.Replace('\n', ' '));
+            }
             using var req = new HttpRequestMessage(HttpMethod.Post, "https://translate.googleapis.com/translate_a/single")
             {
-                Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client"] = "gtx", ["sl"] = "auto", ["tl"] = to, ["dt"] = "t", ["q"] = q }),
+                Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["client"] = "gtx", ["sl"] = "auto", ["tl"] = to, ["dt"] = "t", ["q"] = sbReq.ToString(),
+                }),
             };
             req.Headers.TryAddWithoutValidation("User-Agent", InnerTube.UserAgent);
             using var resp = await Http.SendAsync(req);
             if (!resp.IsSuccessStatusCode) return false;
             var d = JsonNode.Parse(await resp.Content.ReadAsStringAsync());
             if (d?[0] is not JsonArray segs) return false;
-            var sb = new StringBuilder();
-            foreach (var s in segs) if (s?[0] is JsonValue v && v.TryGetValue<string>(out var piece)) sb.Append(piece);
-            var lines = sb.ToString().Split('\n');
-            for (int k = 0; k < n && k < lines.Length; k++)
-                if (lines[k].Trim().Length > 0) cues[at + k] = (cues[at + k].Start, cues[at + k].End, lines[k].Trim());
+            var sbOut = new StringBuilder();
+            foreach (var s in segs)
+                if (s?[0] is JsonValue v && v.TryGetValue<string>(out var piece))
+                    sbOut.Append(piece);
+
+            var full = sbOut.ToString();
+            var matches = System.Text.RegularExpressions.Regex.Matches(full, @"\[\s*#\s*(\d+)\s*\]");
+            if (matches.Count > 0)
+            {
+                for (int m = 0; m < matches.Count; m++)
+                {
+                    if (!int.TryParse(matches[m].Groups[1].Value, out int idx) || idx < 0 || idx >= n) continue;
+                    int valStart = matches[m].Index + matches[m].Length;
+                    int valEnd = m + 1 < matches.Count ? matches[m + 1].Index : full.Length;
+                    var translated = full[valStart..valEnd].Trim();
+                    if (translated.Length > 0)
+                        cues[at + idx] = (cues[at + idx].Start, cues[at + idx].End, translated);
+                }
+            }
+            else
+            {
+                var lines = full.Split('\n');
+                for (int k = 0; k < n && k < lines.Length; k++)
+                    if (lines[k].Trim().Length > 0)
+                        cues[at + k] = (cues[at + k].Start, cues[at + k].End, lines[k].Trim());
+            }
             at += n;
         }
         return true;
@@ -531,15 +614,19 @@ public static class QuickStream
         return cues;
     }
 
-    private static string WriteSrt(List<(double Start, double End, string Text)> cues)
+    internal static string WriteSrt(List<(double Start, double End, string Text)> cues)
     {
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(cues.Count * 64);
         static string T(double s) { var t = TimeSpan.FromSeconds(Math.Max(0, s)); return $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00},{t.Milliseconds:000}"; }
+        double prevEnd = 0;
+        int written = 0;
         for (int i = 0; i < cues.Count; i++)
         {
-            // automatic captions overlap the next line: each one ends where the next begins
-            var end = i + 1 < cues.Count ? Math.Min(cues[i].End, Math.Max(cues[i].Start + 0.3, cues[i + 1].Start)) : cues[i].End;
-            sb.Append(i + 1).Append('\n').Append(T(cues[i].Start)).Append(" --> ").Append(T(end)).Append('\n').Append(cues[i].Text).Append("\n\n");
+            double start = Math.Max(cues[i].Start, prevEnd);
+            double maxEnd = i + 1 < cues.Count ? Math.Max(start + 0.18, cues[i + 1].Start - 0.02) : cues[i].End;
+            double end = Math.Max(start + 0.18, Math.Min(cues[i].End, maxEnd));
+            prevEnd = end;
+            sb.Append(++written).Append('\n').Append(T(start)).Append(" --> ").Append(T(end)).Append('\n').Append(cues[i].Text).Append("\n\n");
         }
         return sb.ToString();
     }

@@ -61,21 +61,35 @@ public sealed class TimelinePage(bool seen, bool embedded = false) : IPage
                 list.Add(new Entry(y, RowH, null, v, at.ToString("HH:mm"), detail, watchId, source));
                 y += RowH;
             }
+            var terms = string.IsNullOrWhiteSpace(f) ? [] : f.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            ulong qMask = 0;
+            for (int ti = 0; ti < terms.Length; ti++) qMask |= SimdSearch.ComputeBloom64(terms[ti].AsSpan());
             if (seen)
             {
-                var rows = Db.SeenList(f);
+                // Fetch without SQLite ASCII-only LIKE so SimdSearch handles Russian/Ukrainian/Latin case-folding + ё=е!
+                var rows = Db.SeenList(null, terms.Length > 0 ? 2500 : 800);
                 var progress = Db.ProgressFor(rows.Select(r => r.Video.VideoId));
                 foreach (var s in rows)
                 {
+                    var srcLabel = Fmt.Source(s.Source);
+                    if (terms.Length > 0 && !SimdSearch.MatchesTerms(s.Video.Title, s.Video.Channel, srcLabel, 0, qMask, terms))
+                        continue;
                     if (progress.TryGetValue(s.Video.VideoId, out var p)) s.Video.Progress = p;
-                    Add(s.At, s.Video, $"{Fmt.Source(s.Source)} · {s.Video.Meta}".TrimEnd(' ', '·'), 0, s.Source);
+                    Add(s.At, s.Video, $"{srcLabel} · {s.Video.Meta}".TrimEnd(' ', '·'), 0, s.Source);
                 }
             }
             else
-                foreach (var h in Db.History(f))
+            {
+                foreach (var h in Db.History(null, terms.Length > 0 ? 2000 : 500))
+                {
+                    var srcLabel = Fmt.Source(h.Source);
+                    if (terms.Length > 0 && !SimdSearch.MatchesTerms(h.Title, h.Channel, srcLabel, 0, qMask, terms))
+                        continue;
                     Add(h.Last, h.ToVideo(), L.T(
-                        $"Остановились на {Fmt.Time(h.Position)}{(h.Duration > 0 ? " из " + Fmt.Time(h.Duration) : "")} · смотрели {Fmt.Time(h.Watched)} · {Fmt.Source(h.Source)}",
-                        $"Stopped at {Fmt.Time(h.Position)}{(h.Duration > 0 ? " / " + Fmt.Time(h.Duration) : "")} · watched {Fmt.Time(h.Watched)} · {Fmt.Source(h.Source)}"), h.Id, "history");
+                        $"Остановились на {Fmt.Time(h.Position)}{(h.Duration > 0 ? " из " + Fmt.Time(h.Duration) : "")} · смотрели {Fmt.Time(h.Watched)} · {srcLabel}",
+                        $"Stopped at {Fmt.Time(h.Position)}{(h.Duration > 0 ? " / " + Fmt.Time(h.Duration) : "")} · watched {Fmt.Time(h.Watched)} · {srcLabel}"), h.Id, "history");
+                }
+            }
             App.Post(() => { if (gen == _gen) { _entries = list; _total = y; _loading = false; } });
           }
           catch (Exception e)
@@ -596,15 +610,15 @@ public sealed class SettingsPage : IPage
         for (int i = 0; i < _terms.Length; i++)
         {
             var t = _terms[i];
-            bool hit = baseKw.Contains(t, StringComparison.OrdinalIgnoreCase);
+            bool hit = SimdSearch.ContainsFolded(baseKw, t);
             if (!hit)
             {
                 foreach (var (grp, items) in Themes.Groups)
                 {
-                    if (grp.Contains(t, StringComparison.OrdinalIgnoreCase)) { hit = true; break; }
+                    if (SimdSearch.ContainsFolded(grp, t)) { hit = true; break; }
                     for (int j = 0; j < items.Length; j++)
                     {
-                        if (items[j].Name.Contains(t, StringComparison.OrdinalIgnoreCase)) { hit = true; break; }
+                        if (SimdSearch.ContainsFolded(items[j].Name, t)) { hit = true; break; }
                     }
                     if (hit) break;
                 }
@@ -1856,16 +1870,17 @@ public sealed class SettingsPage : IPage
                     px += pw + 6f;
                 }
 
-                // Optional driver launch / stop button on the top-right when a WinDivert mode is selected
+                // Optional driver / ciadpi launch & stop button on the top-right when an active DPI mode is selected
                 var curMode = s.DpiBypassMode ?? "off";
-                if (curMode is "zapret2" or "zapret1" or "goodbyedpi")
+                if (curMode is "zapret2" or "zapret1" or "goodbyedpi" or "byedpi")
                 {
                     bool extRun = DpiBypass.IsExternalRunning();
                     bool hasBin = File.Exists(DpiBypass.GetExternalExePath(curMode));
+                    bool isBye = curMode == "byedpi";
                     string actLbl = DpiBypass.IsInstalling ? L.T("Скачиваю…", "Downloading…")
-                        : extRun ? L.T("Остановить драйвер", "Stop driver")
-                        : hasBin ? L.T("Запустить драйвер (UAC)", "Start driver (UAC)")
-                        : L.T("Скачать и запустить", "Download & Start");
+                        : extRun ? (isBye ? L.T("Остановить ciadpi", "Stop ciadpi") : L.T("Остановить драйвер", "Stop driver"))
+                        : hasBin ? (isBye ? L.T("Запустить ciadpi", "Start ciadpi") : L.T("Запустить драйвер (UAC)", "Start driver (UAC)"))
+                        : (isBye ? L.T("Скачать ciadpi (опц.)", "Get ciadpi (opt.)") : L.T("Скачать и запустить", "Download & Start"));
                     float aw = UI.PillWidth(null, actLbl);
                     if (UI.Pill(UI.Id("set:dpi:act"), dpiRow.Right - aw - 14f, dpiRow.Y + 10f, 30f, null, actLbl, out _,
                         extRun ? Gfx.Fade(Th.Warn, 0.22f) : Th.A(0.11f), extRun ? Th.Warn : Th.Text) && !DpiBypass.IsInstalling)

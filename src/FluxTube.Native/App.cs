@@ -116,6 +116,8 @@ public static unsafe class App
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length >= 4 && args[0] == "--dpi-watchdog")
+            return DpiBypass.RunElevatedWatchdog(args);
         Paths.MigrateOldData();
         // Fast ~12ms URL router: forwards non-YouTube URLs straight to user's browser & routes YouTube URLs to open FluxTube!
         if (LinkRouter.TryHandleCliRoute(args)) return 0;
@@ -158,6 +160,205 @@ public static unsafe class App
         }
     }
 
+    private static int RunLiveVerificationSuite(string[] args)
+    {
+        var report = new System.Text.StringBuilder();
+        int failures = 0;
+        void Check(string name, bool ok, string detail)
+        {
+            string line = $"[VERIFY-v941] {(ok ? "PASS" : "FAIL")} | {name} | {detail}";
+            report.AppendLine(line);
+            Paths.Log(line);
+            if (!ok) failures++;
+        }
+
+        try
+        {
+            // 1. Default settings check ("off" by default!)
+            var def = new AppSettings();
+            Check("DefaultDpiOff", def.DpiBypassMode == "off" && DpiBypass.LocalProxyPort == 0,
+                $"defaultMode='{def.DpiBypassMode}', initialPort={DpiBypass.LocalProxyPort}");
+
+            // 2. Register-resident AVX2/SSE2/Scalar + 64-bit Bloom parity
+            SimdSearch.VerifySelfTest();
+            Check("SimdSearch", true, $"backend='{SimdSearch.ActiveBackend}', Cyrillic/Ukrainian/Latin/CJK/Emoji parity OK");
+
+            // 3. RFC 8484 Wireformat DoH + Local ByeDPI PQ TLS-Slicer HTTPS tunnel
+            var dohIps = DpiBypass.ResolveDohAsync("www.youtube.com", CancellationToken.None).GetAwaiter().GetResult();
+            Check("DohWireformat", dohIps.Length > 0, $"resolved {dohIps.Length} IP(s): {string.Join(", ", dohIps.Take(3).Select(x => x.ToString()))}");
+
+            int port = DpiBypass.EnsureLocalProxyStartedForTest();
+            try
+            {
+                using var h = new System.Net.Http.SocketsHttpHandler
+                {
+                    Proxy = new System.Net.WebProxy($"http://127.0.0.1:{port}"),
+                    UseProxy = true,
+                    ConnectTimeout = TimeSpan.FromSeconds(6),
+                };
+                using var hc = new System.Net.Http.HttpClient(h) { Timeout = TimeSpan.FromSeconds(10) };
+                hc.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", InnerTube.UserAgent);
+                using var resp = hc.GetAsync("https://www.youtube.com/robots.txt").GetAwaiter().GetResult();
+                var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                Check("TlsSlicerTunnel", resp.IsSuccessStatusCode && body.Contains("User-agent", StringComparison.OrdinalIgnoreCase),
+                    $"via 127.0.0.1:{port} -> HTTP {(int)resp.StatusCode} ({body.Length} bytes)");
+            }
+            finally
+            {
+                DpiBypass.Shutdown();
+            }
+
+            // 4. Subtitles: live YouTube fetch + json3/srv1 parse + >ru translation + monotonic SRT check
+            const string testVid = "dQw4w9WgXcQ";
+            QuickStream.EnsureExtrasAsync(testVid).GetAwaiter().GetResult();
+            var extras = QuickStream.ExtrasOf(testVid);
+            bool subsOk = false;
+            string subsDetail = "no captions returned";
+            if (extras is { Captions.Count: > 0 })
+            {
+                var srcTrack = extras.Captions.FirstOrDefault(c => c.Lang.StartsWith("en", StringComparison.OrdinalIgnoreCase)) ?? extras.Captions[0];
+                var subsDir = Path.Combine(Paths.Data, "subs");
+                if (Directory.Exists(subsDir))
+                {
+                    foreach (var oldSrt in Directory.GetFiles(subsDir, $"{testVid}.*.srt"))
+                        try { File.Delete(oldSrt); } catch { }
+                }
+                var srtPath = QuickStream.CaptionFileAsync(testVid, extras, srcTrack, "ru").GetAwaiter().GetResult();
+                if (!string.IsNullOrEmpty(srtPath) && File.Exists(srtPath))
+                {
+                    var srtText = File.ReadAllText(srtPath);
+                    int arrowCount = srtText.Split(" --> ").Length - 1;
+                    bool hasCyrillic = srtText.Any(ch => ch is >= 'а' and <= 'я' or >= 'А' and <= 'Я');
+                    subsOk = arrowCount >= 10 && hasCyrillic;
+                    subsDetail = $"tracks={extras.Captions.Count}, cues={arrowCount}, hasCyrillic={hasCyrillic}, bytes={srtText.Length}";
+                }
+            }
+            Check("SubtitlesTranslateRu", subsOk, subsDetail);
+
+            // 5. YouTube-Style StableVolume DSP + 24kHz Nyquist guard inside real libmpv-2.dll
+            var dspSettings = new AppSettings { StableVolume = true };
+            AudioDsp.ApplyPreset(dspSettings, "BassBoost");
+            string afChain = AudioDsp.BuildEffectiveFilterGraph(dspSettings, 100);
+            var tmpWav = Path.Combine(Path.GetTempPath(), $"flux-dsp-in-{Guid.NewGuid():N}.wav");
+            var tmpPcm = Path.Combine(Path.GetTempPath(), $"flux-dsp-verify-{Guid.NewGuid():N}.pcm");
+            IntPtr mctx = MpvNative.mpv_create();
+            bool dspOk = false;
+            string dspDetail = "mpv_create failed";
+            try
+            {
+                // Generate a real 3.0s 24kHz stereo WAV: 0..1.5s quiet (0.04 = -28 dBFS) -> 1.5..3.0s loud (0.95 = -0.4 dBFS, 23.75x jump!)
+                const int srIn = 24000, chIn = 2, totalFramesIn = srIn * 3;
+                using (var bw = new BinaryWriter(File.Create(tmpWav)))
+                {
+                    int dataBytes = totalFramesIn * chIn * 2;
+                    bw.Write("RIFF"u8); bw.Write(36 + dataBytes); bw.Write("WAVEfmt "u8);
+                    bw.Write(16); bw.Write((short)1); bw.Write((short)chIn); bw.Write(srIn);
+                    bw.Write(srIn * chIn * 2); bw.Write((short)(chIn * 2)); bw.Write((short)16);
+                    bw.Write("data"u8); bw.Write(dataBytes);
+                    for (int f = 0; f < totalFramesIn; f++)
+                    {
+                        double t = f / (double)srIn;
+                        double amp = f < totalFramesIn / 2 ? 0.04 : 0.95;
+                        short sVal = (short)Math.Clamp(amp * Math.Sin(2.0 * Math.PI * 440.0 * t) * 32767.0, -32767.0, 32767.0);
+                        bw.Write(sVal);
+                        bw.Write(sVal);
+                    }
+                }
+
+                if (mctx != IntPtr.Zero)
+                {
+                    MpvNative.mpv_set_option_string(mctx, "vid", "no");
+                    MpvNative.mpv_set_option_string(mctx, "ao", "pcm");
+                    MpvNative.mpv_set_option_string(mctx, "ao-pcm-waveheader", "no");
+                    MpvNative.mpv_set_option_string(mctx, "ao-pcm-file", tmpPcm);
+                    MpvNative.mpv_set_option_string(mctx, "audio-channels", "stereo");
+                    MpvNative.mpv_set_option_string(mctx, "audio-format", "s16");
+                    MpvNative.mpv_set_option_string(mctx, "af", afChain);
+                    if (MpvNative.mpv_initialize(mctx) >= 0)
+                    {
+                        var c0 = Marshal.StringToCoTaskMemUTF8("loadfile");
+                        var c1 = Marshal.StringToCoTaskMemUTF8(tmpWav);
+                        try { MpvNative.mpv_command(mctx, [c0, c1, IntPtr.Zero]); }
+                        finally { Marshal.FreeCoTaskMem(c0); Marshal.FreeCoTaskMem(c1); }
+
+                        var sw = Stopwatch.StartNew();
+                        int endReason = -1;
+                        while (sw.ElapsedMilliseconds < 8000)
+                        {
+                            var evp = MpvNative.mpv_wait_event(mctx, 0.1);
+                            if (evp == IntPtr.Zero) continue;
+                            var ev = Marshal.PtrToStructure<MpvNative.MpvEvent>(evp);
+                            if (ev.event_id == MpvNative.EventId.EndFile)
+                            {
+                                endReason = Marshal.PtrToStructure<MpvNative.MpvEventEndFile>(ev.data).reason;
+                                break;
+                            }
+                        }
+                        MpvNative.mpv_terminate_destroy(mctx);
+                        mctx = IntPtr.Zero;
+
+                        if (File.Exists(tmpPcm))
+                        {
+                            var raw = File.ReadAllBytes(tmpPcm);
+                            int totalSamples = raw.Length / 2;
+                            var samples = new short[totalSamples];
+                            Buffer.BlockCopy(raw, 0, samples, 0, totalSamples * 2);
+                            int peakAbs = 0;
+                            long sqQuiet = 0, sqLoud = 0;
+                            int qStart = totalSamples / 6, qEnd = totalSamples * 2 / 6;
+                            int lStart = totalSamples * 4 / 6, lEnd = totalSamples * 5 / 6;
+                            for (int i = 0; i < totalSamples; i++)
+                            {
+                                int a = Math.Abs((int)samples[i]);
+                                if (a > peakAbs) peakAbs = a;
+                                if (i >= qStart && i < qEnd) sqQuiet += (long)samples[i] * samples[i];
+                                else if (i >= lStart && i < lEnd) sqLoud += (long)samples[i] * samples[i];
+                            }
+                            double rmsQuiet = qEnd > qStart ? Math.Sqrt(sqQuiet / (double)(qEnd - qStart)) : 0;
+                            double rmsLoud = lEnd > lStart ? Math.Sqrt(sqLoud / (double)(lEnd - lStart)) : 0;
+                            double ratio = rmsLoud / Math.Max(1.0, rmsQuiet);
+                            // Raw 24kHz input had a 23.75x (27.5 dB) jump; with StableVolume + BassBoost + limiter, quiet is lifted >1900, loud is leveled ~6300, peak <=32600, ratio <3.6x!
+                            dspOk = endReason == 0 && totalSamples > 100000 && rmsQuiet > 1900 && rmsLoud > 3500 && peakAbs <= 32600 && ratio < 3.6;
+                            dspDetail = $"endReason={endReason}, samples={totalSamples}, rmsQuiet={rmsQuiet:F0}, rmsLoud={rmsLoud:F0}, ratio={ratio:F2}x (raw 23.75x), peak={peakAbs}/32767";
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (mctx != IntPtr.Zero) MpvNative.mpv_terminate_destroy(mctx);
+                try { if (File.Exists(tmpWav)) File.Delete(tmpWav); } catch { }
+                try { if (File.Exists(tmpPcm)) File.Delete(tmpPcm); } catch { }
+            }
+            Check("StableVolumeAndNyquistDsp", dspOk, dspDetail);
+
+            // 6. Shazam acoustic fingerprint + live recognition
+            ShazamEngine.VerifySelfTest();
+            int vi = Array.IndexOf(args, "--verify-v941");
+            string sampleMedia = vi + 1 < args.Length ? args[vi + 1] : "";
+            if (!string.IsNullOrEmpty(sampleMedia) && File.Exists(sampleMedia))
+            {
+                var hit = ShazamEngine.RecognizeMomentAsync(sampleMedia, 35.0, 180.0).GetAwaiter().GetResult();
+                Check("ShazamLiveRecognize", hit != null, hit != null ? $"{hit.Artist} — {hit.Title} ({hit.Album ?? "-"})" : "no match");
+            }
+            else
+            {
+                Check("ShazamSelfTest", true, "FFT + .sig CRC32 verified");
+            }
+        }
+        catch (Exception ex)
+        {
+            Check("UnhandledException", false, ex.ToString());
+        }
+
+        try
+        {
+            File.WriteAllText(Path.Combine(Paths.Logs, "verify-v941.log"), report.ToString());
+        }
+        catch { }
+        return failures == 0 ? 0 : 1;
+    }
+
     private static int Run(string[] args)
     {
         if (args.Contains("--test-loopback")) return AudioAnalyzer.SelfTestProcessLoopback();
@@ -166,6 +367,10 @@ public static unsafe class App
             SimdSearch.VerifySelfTest();
             ShazamEngine.VerifySelfTest();
             return Gfx.RunGpuSelfTest();
+        }
+        if (args.Contains("--verify-v941"))
+        {
+            return RunLiveVerificationSuite(args);
         }
         if (args.Contains("--test-shazam"))
         {
@@ -516,9 +721,13 @@ public static unsafe class App
                             Images.TrimMemory(minimized: true);
                             MusicArt.Trim(MpvPlayer.Instance.CurrentVideoId);
                         }
-                        bool mediaActive = (MpvPlayer.Instance.HasMedia && !MpvPlayer.Instance.Paused) || BgPlayers.ActiveCount > 0;
-                        if (!mediaActive) W.SetEcoQoS(true);
-                        TrimProcessMemory(aggressive: true);
+                        var mpv = MpvPlayer.Instance;
+                        bool busy = (mpv.HasMedia && (!mpv.Paused || mpv.LosslessSearching || mpv.LosslessDownloadPercent is >= 0 and < 100))
+                                 || Pip.Active
+                                 || BgPlayers.ActiveCount > 0
+                                 || Downloader.Instance.Items.Any(i => i.IsActive);
+                        if (!busy) W.SetEcoQoS(true);
+                        TrimProcessMemory(aggressive: !busy);
                     }
                     else if (Gfx.DC != null)
                     {

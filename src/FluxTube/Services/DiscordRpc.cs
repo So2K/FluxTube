@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Text;
@@ -6,21 +7,26 @@ using System.Text.Json.Nodes;
 namespace FluxTube.Services;
 
 /// <summary>
-/// Zero-dependency native Discord Rich Presence client over Windows Named Pipes (discord-ipc-0..9).
-/// Displays "Playing / Watching / Listening to FluxTube" with live video/track title, channel, cover art,
-/// and interactive seek/duration bar. Uses 0 RAM / 0 threads when disabled in Settings.
+/// Non-blocking async Discord Rich Presence client over Windows Named Pipes (discord-ipc-0..9):
+/// - Async ReadFrameAsync / WriteFrameAsync with strict CancellationToken timeouts (never blocks UI or wedges ThreadPool).
+/// - Validates handshake `evt == "READY"` and reads back `SET_ACTIVITY` responses (auto-responds to PING->PONG).
+/// - Automatic schema negotiation: if a Discord client rejects extended fields (`name` / `details_url` or `buttons`)
+///   with `code: 4000 Invalid Payload`, automatically downgrades to strict schema and retries immediately!
 /// </summary>
 public static class DiscordRpc
 {
     private const string DefaultClientId = "1177081335727267940";
 
-    private static readonly object _lock = new();
+    private static readonly SemaphoreSlim _ioGate = new(1, 1);
     private static NamedPipeClientStream? _pipe;
-    private static bool _ready;
-    private static bool _connecting;
+    private static volatile bool _ready;
     private static long _nextRetryTick;
     private static long _lastSentTick;
     private static int _nonceSeq;
+
+    // Adaptive schema capability flags (downgrade automatically if a Discord client returns 4000 Invalid Payload)
+    private static volatile bool _allowExtendedFields = true; // "name" & "details_url"
+    private static volatile bool _allowButtons = true;
 
     private static string _lastVideoId = "";
     private static bool _lastPaused;
@@ -38,11 +44,12 @@ public static class DiscordRpc
         double durationSec,
         bool paused,
         bool isLive,
-        bool audioOnly)
+        bool audioOnly,
+        bool isShort = false)
     {
         if (!AppSettings.Current.DiscordRichPresence)
         {
-            Shutdown();
+            if (_ready || _pipe != null) Shutdown();
             return;
         }
 
@@ -65,34 +72,69 @@ public static class DiscordRpc
         _lastAudioOnly = audioOnly;
         _lastElapsed = elapsedSec;
         _lastSentTick = now;
+        _hadActivity = true;
 
         string safeTitle = SanitizeField(title);
         string safeChannel = SanitizeField(string.IsNullOrWhiteSpace(channel) ? "YouTube" : channel!);
-        string watchUrl = $"https://www.youtube.com/watch?v={videoId}";
+        string watchUrl = isShort
+            ? $"https://www.youtube.com/shorts/{videoId}"
+            : $"https://www.youtube.com/watch?v={videoId}";
         string thumbUrl = $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg";
 
-        var activity = new JsonObject
+        _ = Task.Run(() => SendActivityAsync(safeTitle, safeChannel, watchUrl, thumbUrl, elapsedSec, durationSec, paused, isLive, audioOnly));
+    }
+
+    public static void ClearActivity()
+    {
+        _hadActivity = false;
+        _lastVideoId = "";
+        if (!_ready) return;
+        _ = Task.Run(() => SendClearAsync(closeAfter: false));
+    }
+
+    /// <summary>Non-blocking shutdown safe to call from UI thread or app exit.</summary>
+    public static void Shutdown()
+    {
+        _hadActivity = false;
+        _lastVideoId = "";
+        if (_pipe == null && !_ready) return;
+        _ = Task.Run(() => SendClearAsync(closeAfter: true));
+    }
+
+    private static JsonObject BuildActivity(
+        string safeTitle, string safeChannel, string watchUrl, string thumbUrl,
+        double elapsedSec, double durationSec, bool paused, bool isLive, bool audioOnly,
+        bool includeExtended, bool includeButtons)
+    {
+        var act = new JsonObject
         {
-            ["name"] = "FluxTube",
-            // 2 = Listening (Audio-Only Music Stage), 3 = Watching (Video / Shorts), 0 = Playing
-            ["type"] = audioOnly ? 2 : 3,
+            ["type"] = audioOnly ? 2 : 3, // 2 = Listening, 3 = Watching
             ["details"] = safeTitle,
-            ["details_url"] = watchUrl,
-            ["state"] = paused ? $"⏸ {safeChannel}" : safeChannel,
+            ["state"] = paused ? $"⏸ {safeChannel}" : $"{safeChannel} · FluxTube",
             ["assets"] = new JsonObject
             {
                 ["large_image"] = thumbUrl,
                 ["large_text"] = paused ? "FluxTube · Пауза" : (audioOnly ? "FluxTube · Music Stage" : "FluxTube"),
             },
-            ["buttons"] = new JsonArray
+        };
+
+        if (includeExtended)
+        {
+            act["name"] = "FluxTube";
+            act["details_url"] = watchUrl;
+        }
+
+        if (includeButtons)
+        {
+            act["buttons"] = new JsonArray
             {
                 new JsonObject
                 {
                     ["label"] = L.En ? "Open on YouTube" : "Открыть на YouTube",
                     ["url"] = watchUrl,
                 }
-            }
-        };
+            };
+        }
 
         if (!paused)
         {
@@ -101,191 +143,222 @@ public static class DiscordRpc
             var ts = new JsonObject { ["start"] = startUnix };
             if (!isLive && durationSec > 1 && durationSec < 86400 * 3)
                 ts["end"] = startUnix + (long)Math.Round(durationSec);
-            activity["timestamps"] = ts;
+            act["timestamps"] = ts;
         }
 
-        _hadActivity = true;
-        _ = Task.Run(() => SendActivityCore(activity));
+        return act;
     }
 
-    public static void ClearActivity()
+    private static async Task SendActivityAsync(
+        string safeTitle, string safeChannel, string watchUrl, string thumbUrl,
+        double elapsedSec, double durationSec, bool paused, bool isLive, bool audioOnly)
     {
-        _hadActivity = false;
-        _lastVideoId = "";
-        if (!_ready || _pipe is not { IsConnected: true }) return;
-        _ = Task.Run(() => SendActivityCore(null));
-    }
-
-    public static void Shutdown()
-    {
-        _hadActivity = false;
-        _lastVideoId = "";
-        NamedPipeClientStream? p;
-        lock (_lock)
+        if (!await _ioGate.WaitAsync(1500).ConfigureAwait(false)) return;
+        try
         {
-            p = _pipe;
-            _pipe = null;
-            _ready = false;
-        }
-        if (p != null)
-        {
-            try
+            if (!AppSettings.Current.DiscordRichPresence)
             {
-                if (p.IsConnected)
-                {
-                    var clearPayload = new JsonObject
-                    {
-                        ["cmd"] = "SET_ACTIVITY",
-                        ["args"] = new JsonObject { ["pid"] = Environment.ProcessId, ["activity"] = null },
-                        ["nonce"] = "bye"
-                    };
-                    WriteFrame(p, 1, clearPayload.ToJsonString());
-                }
+                await CloseLockedAsync(sendClear: true).ConfigureAwait(false);
+                return;
             }
-            catch { }
-            try { p.Dispose(); } catch { }
-        }
-    }
+            if (!await EnsureConnectedLockedAsync().ConfigureAwait(false)) return;
 
-    private static void SendActivityCore(JsonObject? activity)
-    {
-        if (!EnsureConnected()) return;
-        lock (_lock)
-        {
-            if (_pipe is not { IsConnected: true } p || !_ready) return;
-            try
+            for (int attempt = 0; attempt < 3 && _pipe is { IsConnected: true } p; attempt++)
             {
-                // Drain any pending PONG/event frames non-blockingly if available
+                var act = BuildActivity(
+                    safeTitle, safeChannel, watchUrl, thumbUrl,
+                    elapsedSec, durationSec, paused, isLive, audioOnly,
+                    _allowExtendedFields, _allowButtons);
+
                 var frame = new JsonObject
                 {
                     ["cmd"] = "SET_ACTIVITY",
                     ["args"] = new JsonObject
                     {
                         ["pid"] = Environment.ProcessId,
-                        ["activity"] = activity,
+                        ["activity"] = act,
                     },
                     ["nonce"] = "ft-" + Interlocked.Increment(ref _nonceSeq),
                 };
-                WriteFrame(p, 1 /*FRAME*/, frame.ToJsonString());
-            }
-            catch
-            {
-                DisconnectLocked();
-            }
-        }
-    }
 
-    private static bool EnsureConnected()
-    {
-        lock (_lock)
-        {
-            if (_ready && _pipe is { IsConnected: true }) return true;
-            long now = Environment.TickCount64;
-            if (_connecting || now < _nextRetryTick) return false;
-            _connecting = true;
-        }
-
-        NamedPipeClientStream? connected = null;
-        try
-        {
-            for (int i = 0; i < 10; i++)
-            {
-                var cand = new NamedPipeClientStream(".", $"discord-ipc-{i}", PipeDirection.InOut, PipeOptions.Asynchronous);
-                try
+                if (!await WriteFrameAsync(p, 1, frame.ToJsonString(), 1500).ConfigureAwait(false))
                 {
-                    cand.Connect(80);
-                    var hs = $"{{\"v\":1,\"client_id\":\"{DefaultClientId}\"}}";
-                    WriteFrame(cand, 0 /*HANDSHAKE*/, hs);
-                    if (ReadFrame(cand, out int op, out _) && op == 1)
-                    {
-                        connected = cand;
-                        break;
-                    }
+                    await CloseLockedAsync(sendClear: false).ConfigureAwait(false);
+                    return;
                 }
-                catch { }
-                try { cand.Dispose(); } catch { }
+
+                var (ok, op, reply) = await ReadNextCommandReplyAsync(p, 1800).ConfigureAwait(false);
+                if (!ok)
+                {
+                    await CloseLockedAsync(sendClear: false).ConfigureAwait(false);
+                    return;
+                }
+
+                if (op == 1 && reply.Contains("\"ERROR\"", StringComparison.Ordinal))
+                {
+                    if (_allowExtendedFields) { _allowExtendedFields = false; continue; }
+                    if (_allowButtons) { _allowButtons = false; continue; }
+                }
+                return;
             }
+        }
+        catch
+        {
+            await CloseLockedAsync(sendClear: false).ConfigureAwait(false);
         }
         finally
         {
-            lock (_lock)
-            {
-                _connecting = false;
-                if (connected != null && AppSettings.Current.DiscordRichPresence)
-                {
-                    _pipe?.Dispose();
-                    _pipe = connected;
-                    _ready = true;
-                }
-                else
-                {
-                    connected?.Dispose();
-                    _ready = false;
-                    _nextRetryTick = Environment.TickCount64 + 12_000;
-                }
-            }
+            _ioGate.Release();
         }
-        return _ready;
     }
 
-    private static void WriteFrame(Stream s, int opcode, string json)
+    private static async Task SendClearAsync(bool closeAfter)
+    {
+        if (!await _ioGate.WaitAsync(1200).ConfigureAwait(false)) return;
+        try
+        {
+            await CloseLockedAsync(sendClear: true, keepOpen: !closeAfter).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
+    }
+
+    private static async Task CloseLockedAsync(bool sendClear, bool keepOpen = false)
+    {
+        if (_pipe is { IsConnected: true } p && sendClear)
+        {
+            try
+            {
+                var clearPayload = new JsonObject
+                {
+                    ["cmd"] = "SET_ACTIVITY",
+                    ["args"] = new JsonObject { ["pid"] = Environment.ProcessId, ["activity"] = null },
+                    ["nonce"] = "clr-" + Interlocked.Increment(ref _nonceSeq),
+                };
+                if (await WriteFrameAsync(p, 1, clearPayload.ToJsonString(), 600).ConfigureAwait(false) && keepOpen)
+                {
+                    _ = await ReadNextCommandReplyAsync(p, 600).ConfigureAwait(false);
+                    return;
+                }
+            }
+            catch { }
+        }
+        if (!keepOpen)
+        {
+            _ready = false;
+            try { _pipe?.Dispose(); } catch { }
+            _pipe = null;
+        }
+    }
+
+    private static async Task<bool> EnsureConnectedLockedAsync()
+    {
+        if (_ready && _pipe is { IsConnected: true }) return true;
+        long now = Environment.TickCount64;
+        if (now < Interlocked.Read(ref _nextRetryTick)) return false;
+
+        try { _pipe?.Dispose(); } catch { }
+        _pipe = null;
+        _ready = false;
+
+        for (int i = 0; i < 10; i++)
+        {
+            var cand = new NamedPipeClientStream(".", $"discord-ipc-{i}", PipeDirection.InOut, PipeOptions.Asynchronous);
+            try
+            {
+                using var cts = new CancellationTokenSource(120);
+                await cand.ConnectAsync(cts.Token).ConfigureAwait(false);
+                var hs = $"{{\"v\":1,\"client_id\":\"{DefaultClientId}\"}}";
+                if (await WriteFrameAsync(cand, 0 /*HANDSHAKE*/, hs, 1200).ConfigureAwait(false))
+                {
+                    var (ok, op, json) = await ReadFrameAsync(cand, 1800).ConfigureAwait(false);
+                    if (ok && op == 1 && json.Contains("\"READY\"", StringComparison.Ordinal) && !json.Contains("\"ERROR\"", StringComparison.Ordinal))
+                    {
+                        _pipe = cand;
+                        _ready = true;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            try { cand.Dispose(); } catch { }
+        }
+
+        Interlocked.Exchange(ref _nextRetryTick, Environment.TickCount64 + 12_000);
+        return false;
+    }
+
+    private static async Task<(bool Ok, int Opcode, string Json)> ReadNextCommandReplyAsync(NamedPipeClientStream p, int timeoutMs)
+    {
+        for (int step = 0; step < 4; step++)
+        {
+            var (ok, op, json) = await ReadFrameAsync(p, timeoutMs).ConfigureAwait(false);
+            if (!ok) return (false, 0, "");
+            if (op == 2 /*CLOSE*/) return (false, 2, json);
+            if (op == 3 /*PING*/)
+            {
+                await WriteFrameAsync(p, 4 /*PONG*/, json, 600).ConfigureAwait(false);
+                continue;
+            }
+            return (true, op, json);
+        }
+        return (true, 1, "");
+    }
+
+    private static async Task<bool> WriteFrameAsync(Stream s, int opcode, string json, int timeoutMs)
     {
         int byteLen = Encoding.UTF8.GetByteCount(json);
-        var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(8 + byteLen);
+        var buf = ArrayPool<byte>.Shared.Rent(8 + byteLen);
         try
         {
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), opcode);
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4, 4), byteLen);
             Encoding.UTF8.GetBytes(json, buf.AsSpan(8, byteLen));
-            s.Write(buf, 0, 8 + byteLen);
-            s.Flush();
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buf);
-        }
-    }
-
-    private static bool ReadFrame(Stream s, out int opcode, out string json)
-    {
-        opcode = 0;
-        json = "";
-        Span<byte> hdr = stackalloc byte[8];
-        int got = 0;
-        while (got < 8)
-        {
-            int r = s.Read(hdr[got..]);
-            if (r <= 0) return false;
-            got += r;
-        }
-        opcode = BinaryPrimitives.ReadInt32LittleEndian(hdr[..4]);
-        int len = BinaryPrimitives.ReadInt32LittleEndian(hdr[4..8]);
-        if (len <= 0 || len > 262_144) return false;
-        var payload = System.Buffers.ArrayPool<byte>.Shared.Rent(len);
-        try
-        {
-            int pGot = 0;
-            while (pGot < len)
-            {
-                int r = s.Read(payload, pGot, len - pGot);
-                if (r <= 0) return false;
-                pGot += r;
-            }
-            json = Encoding.UTF8.GetString(payload, 0, len);
+            using var cts = new CancellationTokenSource(timeoutMs);
+            await s.WriteAsync(buf.AsMemory(0, 8 + byteLen), cts.Token).ConfigureAwait(false);
+            await s.FlushAsync(cts.Token).ConfigureAwait(false);
             return true;
         }
-        finally
-        {
-            System.Buffers.ArrayPool<byte>.Shared.Return(payload);
-        }
+        catch { return false; }
+        finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
-    private static void DisconnectLocked()
+    private static async Task<(bool Ok, int Opcode, string Json)> ReadFrameAsync(Stream s, int timeoutMs)
     {
-        _ready = false;
-        try { _pipe?.Dispose(); } catch { }
-        _pipe = null;
-        _nextRetryTick = Environment.TickCount64 + 10_000;
+        var hdr = ArrayPool<byte>.Shared.Rent(8);
+        try
+        {
+            using var cts = new CancellationTokenSource(timeoutMs);
+            int got = 0;
+            while (got < 8)
+            {
+                int r = await s.ReadAsync(hdr.AsMemory(got, 8 - got), cts.Token).ConfigureAwait(false);
+                if (r <= 0) return (false, 0, "");
+                got += r;
+            }
+            int opcode = BinaryPrimitives.ReadInt32LittleEndian(hdr.AsSpan(0, 4));
+            int len = BinaryPrimitives.ReadInt32LittleEndian(hdr.AsSpan(4, 4));
+            if (len < 0 || len > 262_144) return (false, 0, "");
+            if (len == 0) return (true, opcode, "");
+
+            var payload = ArrayPool<byte>.Shared.Rent(len);
+            try
+            {
+                int pGot = 0;
+                while (pGot < len)
+                {
+                    int r = await s.ReadAsync(payload.AsMemory(pGot, len - pGot), cts.Token).ConfigureAwait(false);
+                    if (r <= 0) return (false, 0, "");
+                    pGot += r;
+                }
+                return (true, opcode, Encoding.UTF8.GetString(payload, 0, len));
+            }
+            finally { ArrayPool<byte>.Shared.Return(payload); }
+        }
+        catch { return (false, 0, ""); }
+        finally { ArrayPool<byte>.Shared.Return(hdr); }
     }
 
     private static string SanitizeField(string s)

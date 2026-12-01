@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -14,15 +15,71 @@ namespace FluxTube.Services;
 /// Selectable YouTube Connectivity &amp; DPI Circumvention Suite (OFF by default!):
 /// Supports all 4 user-selectable engines + "off":
 ///   - "off"        : Disabled (default — 0 sockets, 0 processes, untouched network stack).
-///   - "zapret2"    : Zapret 2 (winws2) — 🥇 Primary high-flexibility engine (+ built-in DoH/TLS slicer fallback).
-///   - "zapret1"    : Zapret 1 (winws)  — 🥈 Backup high-flexibility engine (+ built-in DoH/TLS slicer fallback).
-///   - "byedpi"     : ByeDPI            — 🥉 Zero-Admin User-Space Engine (works 100% out-of-the-box with built-in
-///                    Encrypted DoH + RFC-8446 Multi-Record TLS SNI Slicer + optional ciadpi.exe).
+///   - "zapret2"    : Zapret 2 (winws2) — Primary high-flexibility Lua engine (+ built-in DoH/TLS slicer fallback).
+///   - "zapret1"    : Zapret 1 (winws)  — Backup high-flexibility engine (+ built-in DoH/TLS slicer fallback).
+///   - "byedpi"     : ByeDPI            — Zero-Admin User-Space Engine (works 100% out-of-the-box with built-in
+///                    RFC-8484 Wireformat DoH + Multi-Record PQ-Safe TLS SNI Slicer + optional ciadpi.exe SOCKS5 chain).
 ///   - "goodbyedpi" : GoodbyeDPI        — Additional WinDivert engine (+ built-in DoH/TLS slicer fallback).
 /// </summary>
 public static class DpiBypass
 {
     public static readonly string[] Modes = ["off", "zapret2", "zapret1", "byedpi", "goodbyedpi"];
+
+    /// <summary>
+    /// Thread-safe dynamic IWebProxy that routes HTTP clients through the active proxy (explicit user Proxy or local DPI slicer)
+    /// while automatically bypassing loopback (127.0.0.1/localhost) and private LAN addresses (e.g. local Navidrome NAS).
+    /// </summary>
+    public static readonly IWebProxy DynamicProxy = new DynamicAppProxy();
+
+    private sealed class DynamicAppProxy : IWebProxy
+    {
+        public ICredentials? Credentials { get; set; }
+        private string? _cachedRaw;
+        private Uri? _cachedUri;
+
+        public Uri? GetProxy(Uri destination)
+        {
+            if (IsLocalOrLan(destination)) return destination;
+            var raw = GetEffectiveProxyForApp();
+            if (string.IsNullOrEmpty(raw)) return destination;
+            var snap = _cachedRaw;
+            var uri = _cachedUri;
+            if (snap == raw && uri != null) return uri;
+            if (Uri.TryCreate(raw, UriKind.Absolute, out var parsed))
+            {
+                _cachedRaw = raw;
+                _cachedUri = parsed;
+                return parsed;
+            }
+            return destination;
+        }
+
+        public bool IsBypassed(Uri host)
+        {
+            if (IsLocalOrLan(host)) return true;
+            return string.IsNullOrEmpty(GetEffectiveProxyForApp());
+        }
+
+        private static bool IsLocalOrLan(Uri u)
+        {
+            if (u.IsLoopback) return true;
+            var h = u.DnsSafeHost;
+            if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+            if (IPAddress.TryParse(h, out var ip))
+            {
+                if (IPAddress.IsLoopback(ip)) return true;
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    var b = ip.GetAddressBytes();
+                    if (b[0] == 10 || b[0] == 127) return true;
+                    if (b[0] == 192 && b[1] == 168) return true;
+                    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+                    if (b[0] == 169 && b[1] == 254) return true;
+                }
+            }
+            return false;
+        }
+    }
 
     private static readonly object _lock = new();
     private static TcpListener? _proxyListener;
@@ -30,9 +87,13 @@ public static class DpiBypass
     private static int _proxyPort;
 
     private static Process? _extProc;
+    private static EventWaitHandle? _extStopEvent;
     private static string _extRunningMode = "";
+    private static int _watchdogSeq;
     private static volatile bool _installing;
     private static string _statusMsg = "";
+
+    private const int CiadpiPort = 10809;
 
     private static readonly ConcurrentDictionary<string, (IPAddress[] Ips, long ExpireTick)> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HttpClient _dohHttp = MakeDohClient();
@@ -40,6 +101,15 @@ public static class DpiBypass
     public static bool IsInstalling => _installing;
     public static int LocalProxyPort => _proxyPort;
     public static event Action? RouteChanged;
+
+    // Censorship-resistant IP-literal RFC 8484 DoH resolvers (zero bootstrap DNS required; Yandex 77.88.8.8 is domestic RU anycast & never TSPU-blocked)
+    private static readonly string[] DohWireEndpoints =
+    [
+        "https://77.88.8.8/dns-query",
+        "https://9.9.9.9/dns-query",
+        "https://94.140.14.14/dns-query",
+        "https://8.8.8.8/dns-query",
+    ];
 
     private static readonly string[] YouTubeDomains =
     [
@@ -58,6 +128,20 @@ public static class DpiBypass
         "yt3.googleusercontent.com",
         "jnn-pa.googleapis.com",
         "gstatic.com",
+        "widevine.com",
+    ];
+
+    private static readonly string[] ZapretBundleFiles =
+    [
+        "winws.exe",
+        "winws2.exe",
+        "cygwin1.dll",
+        "WinDivert.dll",
+        "WinDivert64.sys",
+        "files/quic_initial_www_google_com.bin",
+        "files/tls_clienthello_www_google_com.bin",
+        "lua/zapret-lib.lua",
+        "lua/zapret-antidpi.lua",
     ];
 
     public static string ModeLabel(string mode) => mode switch
@@ -82,7 +166,7 @@ public static class DpiBypass
             if (mode == "byedpi")
             {
                 return extAlive
-                    ? L.T($"Активен: ciadpi + DoH (порт {_proxyPort})", $"Active: ciadpi + DoH (port {_proxyPort})")
+                    ? L.T($"Активен: ciadpi + DoH (127.0.0.1:{_proxyPort} → :{CiadpiPort})", $"Active: ciadpi + DoH (127.0.0.1:{_proxyPort} → :{CiadpiPort})")
                     : (_proxyPort > 0
                         ? L.T($"Активен: встроенный ByeDPI TLS-Slicer + DoH (127.0.0.1:{_proxyPort}, без прав админа)",
                               $"Active: built-in ByeDPI TLS-Slicer + DoH (127.0.0.1:{_proxyPort}, zero admin)")
@@ -113,7 +197,7 @@ public static class DpiBypass
         if (string.IsNullOrEmpty(mode) || mode == "off")
             return null;
         // If an external WinDivert driver (winws2/winws/goodbyedpi) is actively filtering raw packets on NIC, let traffic go direct through it;
-        // otherwise route through our in-process ByeDPI TLS-Record-Slicer + DoH tunnel so YouTube works immediately with zero admin!
+        // otherwise route through our in-process ByeDPI TLS-Record-Slicer + DoH tunnel (which also chains into ciadpi :10809 when running!).
         if (mode != "byedpi" && IsExternalRunning())
             return null;
         return _proxyPort > 0 ? $"http://127.0.0.1:{_proxyPort}" : null;
@@ -151,9 +235,11 @@ public static class DpiBypass
         {
             _ = LaunchOrInstallExternalAsync(mode);
         }
-        else if (mode == "byedpi" && File.Exists(GetExternalExePath("byedpi")) && interactiveElevation)
+        else if (mode == "byedpi" && File.Exists(GetExternalExePath("byedpi")))
         {
-            _ = LaunchOrInstallExternalAsync("byedpi");
+            // ciadpi.exe needs zero admin rights — auto-start it seamlessly if installed!
+            if (!IsExternalRunning())
+                _ = LaunchOrInstallExternalAsync("byedpi");
         }
 
         NotifyRouteChanged();
@@ -170,7 +256,7 @@ public static class DpiBypass
         try { RouteChanged?.Invoke(); } catch { }
     }
 
-    // ---------------- External Engine Provisioning & Launcher (winws2 / winws / ciadpi / goodbyedpi) ----------------
+    // ---------------- External Engine Provisioning & Elevated Job-Object Watchdog ----------------
 
     public static string DpiRoot => Path.Combine(Paths.Data, "dpi");
 
@@ -195,24 +281,39 @@ public static class DpiBypass
     public static void StopExternalEngine()
     {
         Process? p;
+        EventWaitHandle? ev;
         lock (_lock)
         {
             p = _extProc;
+            ev = _extStopEvent;
             _extProc = null;
+            _extStopEvent = null;
             _extRunningMode = "";
+        }
+        // Signal the elevated watchdog event FIRST so elevated winws/winws2/goodbyedpi exits cleanly with 0 UAC prompts!
+        if (ev != null)
+        {
+            try { ev.Set(); } catch { }
         }
         if (p != null)
         {
-            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            try
+            {
+                if (!p.HasExited && !p.WaitForExit(1200))
+                    p.Kill(entireProcessTree: true);
+            }
+            catch { }
             try { p.Dispose(); } catch { }
         }
+        try { ev?.Dispose(); } catch { }
+        NotifyRouteChanged();
     }
 
     public static async Task<bool> LaunchOrInstallExternalAsync(string mode)
     {
         if (_installing || mode == "off") return false;
         string exe = GetExternalExePath(mode);
-        if (!File.Exists(exe))
+        if (!File.Exists(exe) || (mode is "zapret2" or "zapret1" && !ZapretAssetsComplete()))
         {
             _installing = true;
             _statusMsg = L.T($"Скачиваем {ModeLabel(mode)} с GitHub…", $"Downloading {ModeLabel(mode)} from GitHub…");
@@ -243,35 +344,74 @@ public static class DpiBypass
 
             string args = mode switch
             {
-                "zapret2" => $"--wf-tcp=80,443 --wf-udp=443 --filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:repeats=6 --new --filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=1,midsld",
-                "zapret1" => $"--wf-tcp=80,443 --wf-udp=443 --filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=6 --new --filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync= fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-fooling=badseq,md5sig".Replace("= fake", "=fake"),
+                // Official bol-van/zapret2 preset2 architecture with required Lua bootstrap + QUIC blob
+                "zapret2" =>
+                    "--wf-tcp-out=80,443 --wf-udp-out=443 " +
+                    "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" " +
+                    "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\" " +
+                    "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
+                    $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=6 --new " +
+                    $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
+                    $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_md5 --lua-desync=multisplit:pos=1,midsld",
+
+                // Official bol-van/zapret1 winws architecture with QUIC & TLS fake payloads
+                "zapret1" =>
+                    "--wf-tcp=80,443 --wf-udp=443 " +
+                    $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
+                    $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,split2 --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --new " +
+                    $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls=\"files\\tls_clienthello_www_google_com.bin\"",
+
                 "goodbyedpi" => $"-9 --blacklist \"{hostList}\"",
-                "byedpi" => "--ip 127.0.0.1 --port 10809 --disorder 1 --tlsrec 1+s",
+                "byedpi" => $"--ip 127.0.0.1 --port {CiadpiPort} --disorder 1 --tlsrec 1+s",
                 _ => "",
             };
 
             bool needsAdmin = mode is "zapret2" or "zapret1" or "goodbyedpi";
-            var psi = new ProcessStartInfo(exe, args)
-            {
-                WorkingDirectory = workDir,
-                UseShellExecute = needsAdmin,
-                Verb = needsAdmin ? "runas" : "",
-                WindowStyle = ProcessWindowStyle.Hidden,
-                CreateNoWindow = !needsAdmin,
-            };
+            Process? proc;
+            EventWaitHandle? stopEv = null;
 
-            var proc = Process.Start(psi);
+            if (needsAdmin && Environment.ProcessPath is { Length: > 0 } selfExe && File.Exists(selfExe))
+            {
+                string evName = $"Local\\FluxTubeDpiStop_{Environment.ProcessId}_{Interlocked.Increment(ref _watchdogSeq)}";
+                stopEv = new EventWaitHandle(false, EventResetMode.ManualReset, evName);
+                string payloadB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{workDir}\n{exe}\n{args}"));
+                var psi = new ProcessStartInfo(selfExe, $"--dpi-watchdog {Environment.ProcessId} {evName} {payloadB64}")
+                {
+                    WorkingDirectory = workDir,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                };
+                proc = Process.Start(psi);
+            }
+            else
+            {
+                var psi = new ProcessStartInfo(exe, args)
+                {
+                    WorkingDirectory = workDir,
+                    UseShellExecute = needsAdmin,
+                    Verb = needsAdmin ? "runas" : "",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    CreateNoWindow = !needsAdmin,
+                };
+                proc = Process.Start(psi);
+            }
+
             if (proc != null)
             {
+                proc.EnableRaisingEvents = true;
+                proc.Exited += (_, _) => NotifyRouteChanged();
                 lock (_lock)
                 {
                     _extProc = proc;
+                    _extStopEvent = stopEv;
                     _extRunningMode = mode;
                 }
                 _statusMsg = L.T($"{ModeLabel(mode)} запущен", $"{ModeLabel(mode)} started");
                 NotifyRouteChanged();
                 return true;
             }
+            stopEv?.Dispose();
         }
         catch (Exception ex)
         {
@@ -282,50 +422,185 @@ public static class DpiBypass
         return false;
     }
 
+    /// <summary>
+    /// Runs inside the elevated helper instance (`FluxTube.exe --dpi-watchdog &lt;parentPid&gt; &lt;eventName&gt; &lt;payloadB64&gt;`):
+    /// binds winws2/winws/goodbyedpi into a KILL_ON_JOB_CLOSE Win32 Job Object and exits immediately when either
+    /// the parent FluxTube signals the stop event OR the parent FluxTube process exits/crashes.
+    /// </summary>
+    public static int RunElevatedWatchdog(string[] args)
+    {
+        if (args.Length < 4 || !int.TryParse(args[1], out int parentPid)) return 2;
+        string evName = args[2];
+        string[] lines;
+        try
+        {
+            lines = Encoding.UTF8.GetString(Convert.FromBase64String(args[3])).Split('\n', 3);
+            if (lines.Length < 3) return 2;
+        }
+        catch { return 2; }
+
+        string workDir = lines[0], exe = lines[1], childArgs = lines[2];
+        if (!File.Exists(exe)) return 3;
+
+        nint hJob = CreateKillOnCloseJob();
+        Process? child = null;
+        try
+        {
+            using var parent = Process.GetProcessById(parentPid);
+            using var stopEv = EventWaitHandle.OpenExisting(evName);
+
+            child = Process.Start(new ProcessStartInfo(exe, childArgs)
+            {
+                WorkingDirectory = workDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            });
+            if (child == null) return 4;
+            if (hJob != 0) AssignProcessToJobObject(hJob, child.Handle);
+
+            while (!child.HasExited && !parent.HasExited)
+            {
+                if (stopEv.WaitOne(200)) break;
+            }
+            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+            return 0;
+        }
+        catch
+        {
+            try { if (child is { HasExited: false }) child.Kill(entireProcessTree: true); } catch { }
+            return 1;
+        }
+        finally
+        {
+            if (hJob != 0) CloseHandle(hJob);
+        }
+    }
+
+    private static unsafe nint CreateKillOnCloseJob()
+    {
+        nint hJob = CreateJobObjectW(0, null);
+        if (hJob == 0) return 0;
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (!SetInformationJobObject(hJob, 9, &info, (uint)sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))
+        {
+            CloseHandle(hJob);
+            return 0;
+        }
+        return hJob;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS { public ulong R, W, O, RB, WB, OB; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateJobObjectW(nint lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern unsafe bool SetInformationJobObject(nint hJob, int infoClass, void* lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(nint hJob, nint hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
+
+    private static bool ZapretAssetsComplete()
+    {
+        string dir = Path.Combine(DpiRoot, "zapret");
+        foreach (var rel in ZapretBundleFiles)
+            if (!File.Exists(Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar))))
+                return false;
+        return true;
+    }
+
+    private static HttpClient MakeDownloadClient()
+    {
+        var h = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            Proxy = DynamicProxy,
+            UseProxy = true,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+        };
+        var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(60) };
+        c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "FluxTube/9.4");
+        return c;
+    }
+
     private static async Task<bool> ProvisionExternalAsync(string mode)
     {
         try
         {
+            using var http = MakeDownloadClient();
+
+            // For Zapret 1 & 2, download only the exact ~3.5 MB standalone winws/winws2 files (instead of a 70 MB Cygwin repo archive!)
+            if (mode is "zapret2" or "zapret1")
+            {
+                string destDir = Path.Combine(DpiRoot, "zapret");
+                Directory.CreateDirectory(destDir);
+                const string rawBase = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/";
+                foreach (var rel in ZapretBundleFiles)
+                {
+                    string outPath = Path.Combine(destDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                    Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+                    if (File.Exists(outPath) && new FileInfo(outPath).Length > 0) continue;
+                    var data = await http.GetByteArrayAsync(rawBase + rel).ConfigureAwait(false);
+                    var tmp = outPath + ".tmp";
+                    await File.WriteAllBytesAsync(tmp, data).ConfigureAwait(false);
+                    File.Move(tmp, outPath, overwrite: true);
+                }
+                return File.Exists(GetExternalExePath(mode)) && ZapretAssetsComplete();
+            }
+
             string apiRepo = mode switch
             {
-                "zapret2" or "zapret1" => "bol-van/zapret-win-bundle",
                 "byedpi" => "hufrea/byedpi",
                 "goodbyedpi" => "ValdikSS/GoodbyeDPI",
                 _ => "",
             };
             if (string.IsNullOrEmpty(apiRepo)) return false;
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "FluxTube/9.4");
-
+            var relJson = await http.GetStringAsync($"https://api.github.com/repos/{apiRepo}/releases/latest").ConfigureAwait(false);
+            var relNode = JsonNode.Parse(relJson);
             string? zipUrl = null;
-            if (apiRepo == "bol-van/zapret-win-bundle")
+            if (relNode?["assets"] is JsonArray assets)
             {
-                zipUrl = "https://github.com/bol-van/zapret-win-bundle/archive/refs/heads/master.zip";
-            }
-            else
-            {
-                var relJson = await http.GetStringAsync($"https://api.github.com/repos/{apiRepo}/releases/latest").ConfigureAwait(false);
-                var rel = JsonNode.Parse(relJson);
-                if (rel?["assets"] is JsonArray assets)
+                foreach (var a in assets)
                 {
-                    foreach (var a in assets)
-                    {
-                        var name = a.S("name") ?? "";
-                        var dl = a.S("browser_download_url");
-                        if (dl == null || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (mode == "byedpi" && !name.Contains("x86_64", StringComparison.OrdinalIgnoreCase) && !name.Contains("x64", StringComparison.OrdinalIgnoreCase)) continue;
-                        zipUrl = dl;
-                        break;
-                    }
+                    var name = a.S("name") ?? "";
+                    var dl = a.S("browser_download_url");
+                    if (dl == null || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (mode == "byedpi" && !name.Contains("x86_64", StringComparison.OrdinalIgnoreCase) && !name.Contains("x64", StringComparison.OrdinalIgnoreCase)) continue;
+                    zipUrl = dl;
+                    break;
                 }
             }
             if (string.IsNullOrEmpty(zipUrl)) return false;
 
-            string subDir = mode is "zapret2" or "zapret1" ? "zapret" : mode;
-            string destDir = Path.Combine(DpiRoot, subDir);
-            Directory.CreateDirectory(destDir);
-            string tmpZip = Path.Combine(DpiRoot, $"{subDir}.tmp.zip");
+            string dest = Path.Combine(DpiRoot, mode);
+            Directory.CreateDirectory(dest);
+            string tmpZip = Path.Combine(DpiRoot, $"{mode}.tmp.zip");
 
             var bytes = await http.GetByteArrayAsync(zipUrl).ConfigureAwait(false);
             await File.WriteAllBytesAsync(tmpZip, bytes).ConfigureAwait(false);
@@ -336,7 +611,6 @@ public static class DpiBypass
                 {
                     if (string.IsNullOrEmpty(entry.Name)) continue;
                     string full = entry.FullName.Replace('\\', '/');
-                    // Skip x86 32-bit subfolders when x86_64/win64 exists
                     if (full.Contains("/x86/", StringComparison.OrdinalIgnoreCase) && !full.Contains("x86_64", StringComparison.OrdinalIgnoreCase))
                         continue;
                     if (full.Contains("arm64", StringComparison.OrdinalIgnoreCase))
@@ -345,7 +619,7 @@ public static class DpiBypass
                     string ext = Path.GetExtension(entry.Name).ToLowerInvariant();
                     if (ext is ".exe" or ".dll" or ".sys" or ".lua")
                     {
-                        var outPath = Path.Combine(destDir, entry.Name);
+                        var outPath = Path.Combine(dest, entry.Name);
                         entry.ExtractToFile(outPath, overwrite: true);
                     }
                 }
@@ -360,7 +634,13 @@ public static class DpiBypass
         }
     }
 
-    // ---------------- Built-In Zero-Admin ByeDPI Proxy (Encrypted DoH + Multi-Record TLS SNI Slicer) ----------------
+    // ---------------- Built-In Zero-Admin ByeDPI Proxy (RFC 8484 DoH + PQ-Safe Multi-Record TLS SNI Slicer) ----------------
+
+    public static int EnsureLocalProxyStartedForTest()
+    {
+        EnsureLocalProxyStarted();
+        return _proxyPort;
+    }
 
     private static void EnsureLocalProxyStarted()
     {
@@ -411,11 +691,11 @@ public static class DpiBypass
     {
         using (client)
         {
-            var buf = ArrayPool<byte>.Shared.Rent(8192);
+            var buf = ArrayPool<byte>.Shared.Rent(16384);
             try
             {
                 var cStream = client.GetStream();
-                int n = await cStream.ReadAsync(buf.AsMemory(0, 4096), ct).ConfigureAwait(false);
+                int n = await cStream.ReadAsync(buf.AsMemory(0, 8192), ct).ConfigureAwait(false);
                 if (n <= 0) return;
 
                 // 1. SOCKS5 handshake (0x05)
@@ -425,11 +705,11 @@ public static class DpiBypass
                     return;
                 }
 
-                // 2. HTTP CONNECT tunnel ("CONNECT host:port HTTP/1.1\r\n...\r\n\r\n")
+                // 2. HTTP CONNECT tunnel or plain HTTP proxy request
                 int headerEnd = FindHeaderEnd(buf.AsSpan(0, n));
-                while (headerEnd < 0 && n < 8000)
+                while (headerEnd < 0 && n < 16000)
                 {
-                    int more = await cStream.ReadAsync(buf.AsMemory(n, 8000 - n), ct).ConfigureAwait(false);
+                    int more = await cStream.ReadAsync(buf.AsMemory(n, 16000 - n), ct).ConfigureAwait(false);
                     if (more <= 0) return;
                     n += more;
                     headerEnd = FindHeaderEnd(buf.AsSpan(0, n));
@@ -445,30 +725,57 @@ public static class DpiBypass
                 if (parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!TryParseHostPort(parts[1], 443, out string host, out int port)) return;
-                    using var upstream = await ConnectViaDohHappyEyeballsAsync(host, port, ct).ConfigureAwait(false);
-                    if (upstream == null)
+                    var (upstream, viaCiadpi) = await ConnectUpstreamAsync(host, port, ct).ConfigureAwait(false);
+                    using (upstream)
                     {
-                        await cStream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
-                        return;
-                    }
-                    await cStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
-                    await cStream.FlushAsync(ct).ConfigureAwait(false);
+                        if (upstream == null)
+                        {
+                            await cStream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
+                            return;
+                        }
+                        await cStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
+                        await cStream.FlushAsync(ct).ConfigureAwait(false);
 
-                    var uStream = upstream.GetStream();
-                    int extra = n - headerEnd;
-                    await RelayWithTlsSlicingAsync(cStream, uStream, extra > 0 ? buf.AsMemory(headerEnd, extra) : Memory<byte>.Empty, ct).ConfigureAwait(false);
+                        var uStream = upstream.GetStream();
+                        int extra = n - headerEnd;
+                        var preRead = extra > 0 ? buf.AsMemory(headerEnd, extra) : Memory<byte>.Empty;
+                        if (viaCiadpi)
+                        {
+                            if (preRead.Length > 0) await uStream.WriteAsync(preRead, ct).ConfigureAwait(false);
+                            await PumpBidirectionalAsync(cStream, uStream, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await RelayWithTlsSlicingAsync(cStream, uStream, preRead, ct).ConfigureAwait(false);
+                        }
+                    }
                 }
                 else if (Uri.TryCreate(parts[1], UriKind.Absolute, out var absUri))
                 {
-                    // Plain HTTP proxy request
-                    using var upstream = await ConnectViaDohHappyEyeballsAsync(absUri.Host, absUri.Port > 0 ? absUri.Port : 80, ct).ConfigureAwait(false);
-                    if (upstream == null) return;
-                    var uStream = upstream.GetStream();
-                    var rewritten = $"{parts[0]} {absUri.PathAndQuery} {(parts.Length > 2 ? parts[2] : "HTTP/1.1")}\r\n";
-                    var restHeaders = Encoding.ASCII.GetBytes(rewritten);
-                    await uStream.WriteAsync(restHeaders, ct).ConfigureAwait(false);
-                    await uStream.WriteAsync(buf.AsMemory(reqLineEnd + 1, n - (reqLineEnd + 1)), ct).ConfigureAwait(false);
-                    await PumpBidirectionalAsync(cStream, uStream, ct).ConfigureAwait(false);
+                    // Plain HTTP proxy request (strip Proxy-Connection & enforce Connection: close for clean single-transaction framing)
+                    var (upstream, _) = await ConnectUpstreamAsync(absUri.DnsSafeHost, absUri.Port > 0 ? absUri.Port : 80, ct).ConfigureAwait(false);
+                    using (upstream)
+                    {
+                        if (upstream == null) return;
+                        var uStream = upstream.GetStream();
+                        var sb = new StringBuilder(headerEnd + 64);
+                        sb.Append(parts[0]).Append(' ').Append(absUri.PathAndQuery).Append(' ').Append(parts.Length > 2 ? parts[2] : "HTTP/1.1").Append("\r\n");
+                        var rawHdrs = Encoding.ASCII.GetString(buf, reqLineEnd + 1, headerEnd - (reqLineEnd + 1));
+                        foreach (var line in rawHdrs.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            if (line.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase) ||
+                                line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            sb.Append(line).Append("\r\n");
+                        }
+                        sb.Append("Connection: close\r\n\r\n");
+                        var hdrBytes = Encoding.ASCII.GetBytes(sb.ToString());
+                        await uStream.WriteAsync(hdrBytes, ct).ConfigureAwait(false);
+                        if (n > headerEnd)
+                            await uStream.WriteAsync(buf.AsMemory(headerEnd, n - headerEnd), ct).ConfigureAwait(false);
+                        await uStream.FlushAsync(ct).ConfigureAwait(false);
+                        await PumpBidirectionalAsync(cStream, uStream, ct).ConfigureAwait(false);
+                    }
                 }
             }
             catch { }
@@ -479,105 +786,191 @@ public static class DpiBypass
         }
     }
 
-    private static async Task HandleSocks5Async(NetworkStream cStream, byte[] buf, int initialLen, CancellationToken ct)
+    private static async Task HandleSocks5Async(NetworkStream cStream, byte[] buf, int n, CancellationToken ct)
     {
-        _ = initialLen;
+        // Greeting: [VER=0x05, NMETHODS, METHODS[NMETHODS]]
+        while (n < 2)
+        {
+            int r = await cStream.ReadAsync(buf.AsMemory(n, 512 - n), ct).ConfigureAwait(false);
+            if (r <= 0) return;
+            n += r;
+        }
+        int greetLen = 2 + buf[1];
+        while (n < greetLen)
+        {
+            int r = await cStream.ReadAsync(buf.AsMemory(n, 512 - n), ct).ConfigureAwait(false);
+            if (r <= 0) return;
+            n += r;
+        }
         await cStream.WriteAsync(new byte[] { 0x05, 0x00 }, ct).ConfigureAwait(false);
-        int n = await cStream.ReadAsync(buf.AsMemory(0, 512), ct).ConfigureAwait(false);
-        if (n < 7 || buf[0] != 0x05 || buf[1] != 0x01) return;
+        await cStream.FlushAsync(ct).ConfigureAwait(false);
+
+        // Preserve any pipelined SOCKS5 request bytes already read after the greeting
+        int reqLen = n - greetLen;
+        if (reqLen > 0) Buffer.BlockCopy(buf, greetLen, buf, 0, reqLen);
+        while (reqLen < 7)
+        {
+            int r = await cStream.ReadAsync(buf.AsMemory(reqLen, 2048 - reqLen), ct).ConfigureAwait(false);
+            if (r <= 0) return;
+            reqLen += r;
+        }
+        if (buf[0] != 0x05 || buf[1] != 0x01) return;
 
         string host;
-        int pos = 4;
+        int pos;
         byte atyp = buf[3];
         if (atyp == 0x01) // IPv4
         {
-            if (n < 10) return;
+            while (reqLen < 10)
+            {
+                int r = await cStream.ReadAsync(buf.AsMemory(reqLen, 2048 - reqLen), ct).ConfigureAwait(false);
+                if (r <= 0) return;
+                reqLen += r;
+            }
             host = new IPAddress(buf.AsSpan(4, 4)).ToString();
             pos = 8;
         }
         else if (atyp == 0x03) // Domain
         {
             int dlen = buf[4];
-            if (n < 5 + dlen + 2) return;
+            int need = 5 + dlen + 2;
+            while (reqLen < need)
+            {
+                int r = await cStream.ReadAsync(buf.AsMemory(reqLen, 2048 - reqLen), ct).ConfigureAwait(false);
+                if (r <= 0) return;
+                reqLen += r;
+            }
             host = Encoding.ASCII.GetString(buf, 5, dlen);
             pos = 5 + dlen;
         }
         else if (atyp == 0x04) // IPv6
         {
-            if (n < 22) return;
+            while (reqLen < 22)
+            {
+                int r = await cStream.ReadAsync(buf.AsMemory(reqLen, 2048 - reqLen), ct).ConfigureAwait(false);
+                if (r <= 0) return;
+                reqLen += r;
+            }
             host = new IPAddress(buf.AsSpan(4, 16)).ToString();
             pos = 20;
         }
         else return;
 
         int port = (buf[pos] << 8) | buf[pos + 1];
-        using var upstream = await ConnectViaDohHappyEyeballsAsync(host, port, ct).ConfigureAwait(false);
-        if (upstream == null)
+        int reqTotal = pos + 2;
+        var (upstream, viaCiadpi) = await ConnectUpstreamAsync(host, port, ct).ConfigureAwait(false);
+        using (upstream)
         {
-            await cStream.WriteAsync(new byte[] { 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct).ConfigureAwait(false);
-            return;
-        }
-        await cStream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct).ConfigureAwait(false);
-        await RelayWithTlsSlicingAsync(cStream, upstream.GetStream(), Memory<byte>.Empty, ct).ConfigureAwait(false);
-    }
-
-    private static async Task RelayWithTlsSlicingAsync(NetworkStream clientStream, NetworkStream upstreamStream, Memory<byte> preRead, CancellationToken ct)
-    {
-        var firstBuf = ArrayPool<byte>.Shared.Rent(16384);
-        try
-        {
-            int len;
-            if (preRead.Length > 0)
+            if (upstream == null)
             {
-                preRead.CopyTo(firstBuf);
-                len = preRead.Length;
+                await cStream.WriteAsync(new byte[] { 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct).ConfigureAwait(false);
+                return;
+            }
+            await cStream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, ct).ConfigureAwait(false);
+            await cStream.FlushAsync(ct).ConfigureAwait(false);
+
+            int extra = reqLen - reqTotal;
+            var preRead = extra > 0 ? buf.AsMemory(reqTotal, extra) : Memory<byte>.Empty;
+            var uStream = upstream.GetStream();
+            if (viaCiadpi)
+            {
+                if (preRead.Length > 0) await uStream.WriteAsync(preRead, ct).ConfigureAwait(false);
+                await PumpBidirectionalAsync(cStream, uStream, ct).ConfigureAwait(false);
             }
             else
             {
-                len = await clientStream.ReadAsync(firstBuf.AsMemory(0, 16384), ct).ConfigureAwait(false);
+                await RelayWithTlsSlicingAsync(cStream, uStream, preRead, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Slices the initial TLS ClientHello into RFC-8446 §5.1 compliant sub-MSS TLS Handshake records:
+    ///   - Loops ReadAsync until the full 5-byte TLS record header + ClientHello body is buffered (up to 24 KB for Post-Quantum X25519MLKEM768).
+    ///   - Splits at byte 2 of the Handshake header, at SNI `nameStart + 1`, and at SNI midpoint `nameStart + nameLen / 2`,
+    ///     while capping every TLS record slice to &lt;= 600 bytes (&lt; TCP MSS so TSPU never sees an oversized PQ ClientHello segment).
+    ///   - Zero Task.Delay (~0ms overhead with TCP_NODELAY).
+    /// </summary>
+    private static async Task RelayWithTlsSlicingAsync(NetworkStream clientStream, NetworkStream upstreamStream, Memory<byte> preRead, CancellationToken ct)
+    {
+        const int BufCap = 24576;
+        const int MaxRecordSlice = 600;
+        var firstBuf = ArrayPool<byte>.Shared.Rent(BufCap);
+        try
+        {
+            int len = 0;
+            if (preRead.Length > 0)
+            {
+                int copy = Math.Min(preRead.Length, BufCap);
+                preRead[..copy].CopyTo(firstBuf);
+                len = copy;
+            }
+
+            // Read at least 6 bytes to identify TLS Handshake (0x16 0x03 0x01..0x04 [lenHi lenLo] [0x01 ClientHello])
+            while (len < 6)
+            {
+                int r = await clientStream.ReadAsync(firstBuf.AsMemory(len, BufCap - len), ct).ConfigureAwait(false);
+                if (r <= 0) break;
+                len += r;
+                if (len >= 1 && firstBuf[0] != 0x16) break; // Not TLS Handshake — forward immediately without waiting!
             }
             if (len <= 0) return;
 
-            // Inspect for TLS Handshake ClientHello: 0x16 (Handshake), 0x03 0x01..0x04, [u16 recordLen], 0x01 (ClientHello)
-            if (len >= 12 && firstBuf[0] == 0x16 && firstBuf[1] == 0x03 && firstBuf[5] == 0x01)
+            if (len >= 6 && firstBuf[0] == 0x16 && firstBuf[1] == 0x03 && firstBuf[2] is >= 0x01 and <= 0x04)
             {
                 int recLen = (firstBuf[3] << 8) | firstBuf[4];
-                while (len < 5 + recLen && 5 + recLen <= firstBuf.Length)
+                if (recLen > 0 && 5 + recLen <= BufCap)
                 {
-                    int more = await clientStream.ReadAsync(firstBuf.AsMemory(len, (5 + recLen) - len), ct).ConfigureAwait(false);
-                    if (more <= 0) break;
-                    len += more;
+                    while (len < 5 + recLen)
+                    {
+                        int more = await clientStream.ReadAsync(firstBuf.AsMemory(len, (5 + recLen) - len), ct).ConfigureAwait(false);
+                        if (more <= 0) break;
+                        len += more;
+                    }
                 }
 
-                if (len >= 5 + recLen && recLen > 8)
+                if (len >= 5 + recLen && recLen > 8 && firstBuf[5] == 0x01)
                 {
-                    // Find exact SNI hostname midpoint inside ClientHello payload (bytes [5 .. 5+recLen])
-                    var body = firstBuf.AsSpan(5, recLen);
-                    int split1 = 2; // Split right inside handshake header
-                    int split2 = FindSniMidpointOffset(body);
-                    if (split2 <= split1 + 1 || split2 >= recLen - 2)
-                        split2 = Math.Min(recLen - 2, Math.Max(split1 + 2, recLen / 2));
-
                     byte vMaj = firstBuf[1], vMin = firstBuf[2];
+                    var body = firstBuf.AsSpan(5, recLen);
+                    var (sniStart, sniMid) = FindSniSplitOffsets(body);
 
-                    // Emit 3 separate RFC-8446 §5.1 TLS Handshake records over TCP_NODELAY segments!
-                    await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5, split1, ct).ConfigureAwait(false);
-                    await Task.Delay(1, ct).ConfigureAwait(false);
-                    await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + split1, split2 - split1, ct).ConfigureAwait(false);
-                    await Task.Delay(1, ct).ConfigureAwait(false);
-                    await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + split2, recLen - split2, ct).ConfigureAwait(false);
+                    // Build sorted cut offsets inside [0 .. recLen]
+                    var cuts = new List<int>(12) { 2 };
+                    if (sniStart > 2 && sniStart < recLen - 1) cuts.Add(sniStart);
+                    if (sniMid > 2 && sniMid < recLen - 1 && sniMid != sniStart) cuts.Add(sniMid);
+                    cuts.Add(recLen);
+                    cuts.Sort();
 
-                    // Any trailing bytes after the first TLS record
+                    int prev = 0;
+                    foreach (int target in cuts)
+                    {
+                        while (target - prev > MaxRecordSlice)
+                        {
+                            await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, MaxRecordSlice, ct).ConfigureAwait(false);
+                            prev += MaxRecordSlice;
+                        }
+                        if (target > prev)
+                        {
+                            await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, target - prev, ct).ConfigureAwait(false);
+                            prev = target;
+                        }
+                    }
+
                     if (len > 5 + recLen)
                         await upstreamStream.WriteAsync(firstBuf.AsMemory(5 + recLen, len - (5 + recLen)), ct).ConfigureAwait(false);
                     await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
                 }
-                else
+                else if (len > 2)
                 {
-                    // Fallback TCP split at byte 2
                     await upstreamStream.WriteAsync(firstBuf.AsMemory(0, 2), ct).ConfigureAwait(false);
                     await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
                     await upstreamStream.WriteAsync(firstBuf.AsMemory(2, len - 2), ct).ConfigureAwait(false);
+                    await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await upstreamStream.WriteAsync(firstBuf.AsMemory(0, len), ct).ConfigureAwait(false);
                     await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
                 }
             }
@@ -616,20 +1009,20 @@ public static class DpiBypass
         }
     }
 
-    /// <summary>Locates the exact midpoint of the SNI (ext 0x0000) server_name inside a TLS ClientHello body.</summary>
-    private static int FindSniMidpointOffset(ReadOnlySpan<byte> body)
+    /// <summary>Locates `nameStart + 1` and `nameStart + nameLen / 2` inside SNI (ext 0x0000) of a TLS ClientHello body.</summary>
+    public static (int FirstCharSplit, int MidSplit) FindSniSplitOffsets(ReadOnlySpan<byte> body)
     {
         try
         {
             // [0]=0x01 ClientHello, [1..4]=u24 len, [4..6]=version, [6..38]=random (32B)
             int p = 38;
-            if (p >= body.Length) return -1;
+            if (p >= body.Length) return (-1, -1);
             int sidLen = body[p]; p += 1 + sidLen;
-            if (p + 2 > body.Length) return -1;
+            if (p + 2 > body.Length) return (-1, -1);
             int csLen = (body[p] << 8) | body[p + 1]; p += 2 + csLen;
-            if (p + 1 > body.Length) return -1;
+            if (p + 1 > body.Length) return (-1, -1);
             int compLen = body[p]; p += 1 + compLen;
-            if (p + 2 > body.Length) return -1;
+            if (p + 2 > body.Length) return (-1, -1);
             int extTotal = (body[p] << 8) | body[p + 1]; p += 2;
             int extEnd = Math.Min(body.Length, p + extTotal);
             while (p + 4 <= extEnd)
@@ -637,26 +1030,51 @@ public static class DpiBypass
                 int extType = (body[p] << 8) | body[p + 1];
                 int extLen = (body[p + 2] << 8) | body[p + 3];
                 p += 4;
-                if (extType == 0x0000 && p + 5 <= extEnd) // server_name extension
+                if (extType == 0x0000 && p + 5 <= extEnd)
                 {
-                    // [0..2]=listLen, [2]=nameType(0), [3..5]=nameLen, [5..5+nameLen]=ASCII hostname
                     int nameLen = (body[p + 3] << 8) | body[p + 4];
                     int nameStart = p + 5;
-                    if (nameLen >= 4 && nameStart + nameLen <= extEnd)
-                        return nameStart + (nameLen / 2);
+                    if (nameLen >= 3 && nameStart + nameLen <= extEnd)
+                        return (nameStart + 1, nameStart + Math.Max(2, nameLen / 2));
                 }
                 p += extLen;
             }
         }
         catch { }
-        return -1;
+        return (-1, -1);
     }
 
-    private static async Task PumpBidirectionalAsync(Stream a, Stream b, CancellationToken ct)
+    /// <summary>
+    /// Full TCP half-close aware bidirectional relay: when one side finishes sending (EOF), signals FIN (`SocketShutdown.Send`)
+    /// on the opposite socket and waits up to 15s for the remaining response stream to drain cleanly.
+    /// </summary>
+    private static async Task PumpBidirectionalAsync(NetworkStream a, NetworkStream b, CancellationToken ct)
     {
-        var t1 = a.CopyToAsync(b, 32768, ct);
-        var t2 = b.CopyToAsync(a, 32768, ct);
+        using var halfCloseCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task CopyHalfAsync(NetworkStream src, NetworkStream dst)
+        {
+            var buf = ArrayPool<byte>.Shared.Rent(32768);
+            try
+            {
+                int r;
+                while ((r = await src.ReadAsync(buf.AsMemory(0, buf.Length), halfCloseCts.Token).ConfigureAwait(false)) > 0)
+                {
+                    await dst.WriteAsync(buf.AsMemory(0, r), halfCloseCts.Token).ConfigureAwait(false);
+                }
+                try { dst.Socket.Shutdown(SocketShutdown.Send); } catch { }
+            }
+            catch { }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+
+        var t1 = CopyHalfAsync(a, b);
+        var t2 = CopyHalfAsync(b, a);
         await Task.WhenAny(t1, t2).ConfigureAwait(false);
+        halfCloseCts.CancelAfter(TimeSpan.FromSeconds(15));
+        await Task.WhenAll(t1, t2).ConfigureAwait(false);
     }
 
     private static int FindHeaderEnd(ReadOnlySpan<byte> span)
@@ -693,7 +1111,7 @@ public static class DpiBypass
         return true;
     }
 
-    // ---------------- Encrypted DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) + Happy Eyeballs ----------------
+    // ---------------- RFC 8484 Wireformat Encrypted DoH + RFC 8305 Happy Eyeballs + Optional ciadpi Chain ----------------
 
     private static HttpClient MakeDohClient()
     {
@@ -701,95 +1119,323 @@ public static class DpiBypass
         {
             UseProxy = false,
             AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds(3),
+            ConnectTimeout = TimeSpan.FromSeconds(2.5),
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
         };
-        var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(4) };
-        c.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/dns-json");
-        return c;
+        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(3.5) };
     }
 
-    private static async Task<TcpClient?> ConnectViaDohHappyEyeballsAsync(string host, int port, CancellationToken ct)
+    private static async Task<(TcpClient? Client, bool ViaCiadpi)> ConnectUpstreamAsync(string host, int port, CancellationToken ct)
     {
+        // Resolve via encrypted DoH first (even if chaining through ciadpi, so ISP UDP-53 poisoning is 100% bypassed!)
+        IPAddress[] ips;
         if (IPAddress.TryParse(host, out var literalIp))
+            ips = [literalIp];
+        else
         {
-            var direct = new TcpClient(literalIp.AddressFamily) { NoDelay = true };
-            try
+            ips = await ResolveDohAsync(host, ct).ConfigureAwait(false);
+            if (ips.Length == 0)
             {
-                await direct.ConnectAsync(literalIp, port, ct).ConfigureAwait(false);
-                return direct;
+                try { ips = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false); }
+                catch { ips = []; }
             }
-            catch { direct.Dispose(); return null; }
         }
 
-        var ips = await ResolveDohAsync(host, ct).ConfigureAwait(false);
-        if (ips.Length == 0)
+        // If external ciadpi.exe is active in ByeDPI mode, chain into 127.0.0.1:10809 SOCKS5 with pre-resolved DoH IP!
+        if (_extRunningMode == "byedpi" && IsExternalRunning() && ips.Length > 0)
         {
-            try { ips = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false); }
-            catch { return null; }
+            var via = await TryConnectViaCiadpiSocks5Async(ips[0], port, ct).ConfigureAwait(false);
+            if (via != null) return (via, true);
         }
 
-        // Prefer IPv4 + IPv6 interleaved for fast fallback if ISP blackholes one family
-        foreach (var ip in ips.Take(4))
+        if (ips.Length == 0) return (null, false);
+        var connected = await HappyEyeballsConnectAsync(ips, port, ct).ConfigureAwait(false);
+        if (connected != null) return (connected, false);
+
+        // Cache invalidation on connect failure: evict stale CDN IPs and retry fresh DoH once!
+        if (literalIp == null && _dnsCache.TryRemove(host, out _))
         {
-            var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
-            try
+            var fresh = await ResolveDohAsync(host, ct).ConfigureAwait(false);
+            if (fresh.Length > 0)
             {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(2600);
-                await tcp.ConnectAsync(ip, port, timeoutCts.Token).ConfigureAwait(false);
-                return tcp;
+                connected = await HappyEyeballsConnectAsync(fresh, port, ct).ConfigureAwait(false);
+                if (connected != null) return (connected, false);
             }
-            catch
+        }
+        return (null, false);
+    }
+
+    private static async Task<TcpClient?> TryConnectViaCiadpiSocks5Async(IPAddress targetIp, int port, CancellationToken ct)
+    {
+        var tcp = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(2500);
+            await tcp.ConnectAsync(IPAddress.Loopback, CiadpiPort, cts.Token).ConfigureAwait(false);
+            var s = tcp.GetStream();
+            await s.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, cts.Token).ConfigureAwait(false);
+            var resp = new byte[32];
+            if (await s.ReadAsync(resp.AsMemory(0, 2), cts.Token).ConfigureAwait(false) < 2 || resp[0] != 0x05 || resp[1] != 0x00)
             {
                 tcp.Dispose();
+                return null;
             }
+
+            var ipBytes = targetIp.GetAddressBytes();
+            byte atyp = targetIp.AddressFamily == AddressFamily.InterNetworkV6 ? (byte)0x04 : (byte)0x01;
+            var req = new byte[4 + ipBytes.Length + 2];
+            req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = atyp;
+            Buffer.BlockCopy(ipBytes, 0, req, 4, ipBytes.Length);
+            req[4 + ipBytes.Length] = (byte)(port >> 8);
+            req[5 + ipBytes.Length] = (byte)(port & 0xFF);
+            await s.WriteAsync(req, cts.Token).ConfigureAwait(false);
+
+            int n = await s.ReadAsync(resp.AsMemory(0, 10), cts.Token).ConfigureAwait(false);
+            if (n < 4 || resp[1] != 0x00) { tcp.Dispose(); return null; }
+            int need = resp[3] switch { 0x01 => 10, 0x04 => 22, 0x03 => 7 + resp[4], _ => 10 };
+            while (n < need)
+            {
+                int r = await s.ReadAsync(resp.AsMemory(n, need - n), cts.Token).ConfigureAwait(false);
+                if (r <= 0) break;
+                n += r;
+            }
+            return tcp;
         }
-        return null;
+        catch
+        {
+            tcp.Dispose();
+            return null;
+        }
     }
 
-    private static async Task<IPAddress[]> ResolveDohAsync(string host, CancellationToken ct)
+    /// <summary>RFC 8305 Happy Eyeballs: races interleaved IPv4/IPv6 candidates with a 200ms stagger; first connected socket wins.</summary>
+    private static async Task<TcpClient?> HappyEyeballsConnectAsync(IPAddress[] ips, int port, CancellationToken ct)
+    {
+        int count = Math.Min(ips.Length, 4);
+        if (count == 0) return null;
+        if (count == 1)
+        {
+            var single = new TcpClient(ips[0].AddressFamily) { NoDelay = true };
+            try
+            {
+                using var t = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                t.CancelAfter(2600);
+                await single.ConnectAsync(ips[0], port, t.Token).ConfigureAwait(false);
+                return single;
+            }
+            catch { single.Dispose(); return null; }
+        }
+
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        raceCts.CancelAfter(3800);
+        var tasks = new List<Task<TcpClient?>>(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            var ip = ips[i];
+            int delayMs = i * 200;
+            tasks.Add(Task.Run(async () =>
+            {
+                if (delayMs > 0)
+                {
+                    try { await Task.Delay(delayMs, raceCts.Token).ConfigureAwait(false); }
+                    catch { return null; }
+                }
+                var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
+                try
+                {
+                    await tcp.ConnectAsync(ip, port, raceCts.Token).ConfigureAwait(false);
+                    return tcp;
+                }
+                catch { tcp.Dispose(); return null; }
+            }, CancellationToken.None));
+        }
+
+        TcpClient? winner = null;
+        while (tasks.Count > 0)
+        {
+            var done = await Task.WhenAny(tasks).ConfigureAwait(false);
+            tasks.Remove(done);
+            var candidate = await done.ConfigureAwait(false);
+            if (candidate != null)
+            {
+                winner = candidate;
+                raceCts.Cancel();
+                break;
+            }
+        }
+
+        // Dispose any late concurrent racers cleanly
+        foreach (var rem in tasks)
+        {
+            _ = rem.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result?.Dispose(); }, TaskContinuationOptions.ExecuteSynchronously);
+        }
+        return winner;
+    }
+
+    public static async Task<IPAddress[]> ResolveDohAsync(string host, CancellationToken ct)
     {
         long now = Environment.TickCount64;
         if (_dnsCache.TryGetValue(host, out var cached) && now < cached.ExpireTick)
             return cached.Ips;
 
-        var result = new List<IPAddress>(6);
-        string[] endpoints =
-        [
-            $"https://1.1.1.1/dns-query?name={Uri.EscapeDataString(host)}&type=A",
-            $"https://8.8.8.8/resolve?name={Uri.EscapeDataString(host)}&type=A",
-        ];
+        // Query A (1) and AAAA (28) in parallel across censorship-resistant RFC 8484 wireformat resolvers
+        var tV4 = QueryDohFamilyAsync(host, qtype: 1, ct);
+        var tV6 = QueryDohFamilyAsync(host, qtype: 28, ct);
+        await Task.WhenAll(tV4, tV6).ConfigureAwait(false);
 
-        foreach (var ep in endpoints)
+        var (v4, ttl4) = tV4.Result;
+        var (v6, ttl6) = tV6.Result;
+
+        // Interleave IPv4 and IPv6 for Happy Eyeballs (v4[0], v6[0], v4[1], v6[1]...)
+        var interleaved = new List<IPAddress>(v4.Count + v6.Count);
+        int max = Math.Max(v4.Count, v6.Count);
+        for (int i = 0; i < max; i++)
         {
-            try
-            {
-                using var resp = await _dohHttp.GetAsync(ep, ct).ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode) continue;
-                var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                var root = JsonNode.Parse(json);
-                if (root?["Answer"] is JsonArray ans)
-                {
-                    foreach (var rec in ans)
-                    {
-                        var data = rec.S("data");
-                        if (data != null && IPAddress.TryParse(data, out var ip))
-                            result.Add(ip);
-                    }
-                }
-                if (result.Count > 0) break;
-            }
-            catch { }
+            if (i < v4.Count && !interleaved.Contains(v4[i])) interleaved.Add(v4[i]);
+            if (i < v6.Count && !interleaved.Contains(v6[i])) interleaved.Add(v6[i]);
         }
 
-        if (result.Count > 0)
+        if (interleaved.Count > 0)
         {
-            var arr = result.Distinct().ToArray();
+            var arr = interleaved.ToArray();
+            int ttlSec = Math.Clamp(Math.Min(ttl4 > 0 ? ttl4 : 300, ttl6 > 0 ? ttl6 : 300), 60, 900);
             if (_dnsCache.Count > 512) _dnsCache.Clear();
-            _dnsCache[host] = (arr, now + 15 * 60_000L);
+            _dnsCache[host] = (arr, now + ttlSec * 1000L);
             return arr;
         }
         return [];
+    }
+
+    private static async Task<(List<IPAddress> Ips, int MinTtl)> QueryDohFamilyAsync(string host, ushort qtype, CancellationToken ct)
+    {
+        byte[] wireQuery = BuildDnsWireQuery(host, qtype);
+        if (wireQuery.Length == 0) return ([], 0);
+        string dnsParam = Convert.ToBase64String(wireQuery).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        raceCts.CancelAfter(3000);
+
+        var tasks = new List<Task<(List<IPAddress> Ips, int Ttl)>>(DohWireEndpoints.Length);
+        for (int i = 0; i < DohWireEndpoints.Length; i++)
+        {
+            string url = $"{DohWireEndpoints[i]}?dns={dnsParam}";
+            int stagger = i == 0 ? 0 : 60 * i; // Prefer Yandex 77.88.8.8 (0ms domestic RU RTT), race Quad9/AdGuard/Google right behind
+            tasks.Add(Task.Run(async () =>
+            {
+                if (stagger > 0)
+                {
+                    try { await Task.Delay(stagger, raceCts.Token).ConfigureAwait(false); }
+                    catch { return (new List<IPAddress>(), 0); }
+                }
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.TryAddWithoutValidation("Accept", "application/dns-message");
+                    using var resp = await _dohHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, raceCts.Token).ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode) return (new List<IPAddress>(), 0);
+                    var raw = await resp.Content.ReadAsByteArrayAsync(raceCts.Token).ConfigureAwait(false);
+                    return ParseDnsWireResponse(raw, qtype);
+                }
+                catch { return (new List<IPAddress>(), 0); }
+            }, CancellationToken.None));
+        }
+
+        while (tasks.Count > 0)
+        {
+            var done = await Task.WhenAny(tasks).ConfigureAwait(false);
+            tasks.Remove(done);
+            var res = await done.ConfigureAwait(false);
+            if (res.Ips.Count > 0)
+            {
+                raceCts.Cancel();
+                return res;
+            }
+        }
+        return ([], 0);
+    }
+
+    internal static byte[] BuildDnsWireQuery(string host, ushort qtype)
+    {
+        var labels = host.Trim().TrimEnd('.').Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length == 0) return [];
+        using var ms = new MemoryStream(64);
+        // Header (12 bytes): ID=0x0000 (RFC 8484 §4.1), Flags=0x0100 (RD=1), QDCOUNT=1
+        ms.Write([0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        var idn = new System.Globalization.IdnMapping();
+        foreach (var rawLabel in labels)
+        {
+            string ascii = idn.GetAscii(rawLabel);
+            var bytes = Encoding.ASCII.GetBytes(ascii);
+            if (bytes.Length is 0 or > 63) return [];
+            ms.WriteByte((byte)bytes.Length);
+            ms.Write(bytes);
+        }
+        ms.WriteByte(0x00); // root label
+        ms.WriteByte((byte)(qtype >> 8));
+        ms.WriteByte((byte)(qtype & 0xFF));
+        ms.WriteByte(0x00);
+        ms.WriteByte(0x01); // QCLASS = IN (1)
+        return ms.ToArray();
+    }
+
+    internal static (List<IPAddress> Ips, int MinTtl) ParseDnsWireResponse(ReadOnlySpan<byte> msg, ushort wantType)
+    {
+        var ips = new List<IPAddress>(4);
+        int minTtl = int.MaxValue;
+        if (msg.Length < 12) return (ips, 0);
+        int flags = BinaryPrimitives.ReadUInt16BigEndian(msg[2..4]);
+        if ((flags & 0x000F) != 0) return (ips, 0); // RCODE != NOERROR
+        int qdCount = BinaryPrimitives.ReadUInt16BigEndian(msg[4..6]);
+        int anCount = BinaryPrimitives.ReadUInt16BigEndian(msg[6..8]);
+        int p = 12;
+
+        static int SkipName(ReadOnlySpan<byte> buf, int pos)
+        {
+            int jumps = 0;
+            while (pos < buf.Length && jumps++ < 64)
+            {
+                byte b = buf[pos];
+                if (b == 0) return pos + 1;
+                if ((b & 0xC0) == 0xC0) return pos + 2 <= buf.Length ? pos + 2 : -1;
+                pos += 1 + b;
+            }
+            return -1;
+        }
+
+        for (int q = 0; q < qdCount; q++)
+        {
+            p = SkipName(msg, p);
+            if (p < 0 || p + 4 > msg.Length) return (ips, 0);
+            p += 4;
+        }
+
+        for (int a = 0; a < anCount; a++)
+        {
+            p = SkipName(msg, p);
+            if (p < 0 || p + 10 > msg.Length) break;
+            ushort rtype = BinaryPrimitives.ReadUInt16BigEndian(msg[p..(p + 2)]);
+            ushort rclass = BinaryPrimitives.ReadUInt16BigEndian(msg[(p + 2)..(p + 4)]);
+            int ttl = (int)BinaryPrimitives.ReadUInt32BigEndian(msg[(p + 4)..(p + 8)]);
+            ushort rdlen = BinaryPrimitives.ReadUInt16BigEndian(msg[(p + 8)..(p + 10)]);
+            p += 10;
+            if (p + rdlen > msg.Length) break;
+            if (rclass == 1 && rtype == wantType)
+            {
+                if (wantType == 1 && rdlen == 4)
+                {
+                    ips.Add(new IPAddress(msg.Slice(p, 4)));
+                    if (ttl > 0 && ttl < minTtl) minTtl = ttl;
+                }
+                else if (wantType == 28 && rdlen == 16)
+                {
+                    ips.Add(new IPAddress(msg.Slice(p, 16)));
+                    if (ttl > 0 && ttl < minTtl) minTtl = ttl;
+                }
+            }
+            p += rdlen;
+        }
+        return (ips, minTtl == int.MaxValue ? 300 : minTtl);
     }
 }

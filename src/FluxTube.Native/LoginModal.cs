@@ -27,6 +27,9 @@ public static class LoginModal
         SharePanel.Close();
         ThemeCodeEditor.Close();
         AudioStudioPanel.Close();
+        AnalyticsPanel.Close();
+        ShazamPanel.Close();
+        WhatsNewModal.Close();
         PreviewPlayer.HideNow();
 
         _verification = verification;

@@ -100,8 +100,7 @@ public static class PreviewPlayer
                     mpv_set_option_string(ctx, "input-vo-keyboard", "no");
                     mpv_set_option_string(ctx, "gpu-shader-cache", "yes");
                     mpv_set_option_string(ctx, "gpu-shader-cache-dir", Path.Combine(Paths.Data, "mpv-shaders").Replace('\\', '/'));
-                    if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy))
-                        mpv_set_option_string(ctx, "http-proxy", AppSettings.Current.Proxy);
+                    mpv_set_option_string(ctx, "http-proxy", "");
 
                     if (mpv_initialize(ctx) < 0)
                     {
@@ -160,13 +159,17 @@ public static class PreviewPlayer
 
     private static void Cmd(params string[] args)
     {
-        var ctx = Volatile.Read(ref _ctx);
-        if (ctx == IntPtr.Zero || _disposed) return;
+        if (_disposed) return;
         var ptrs = new IntPtr[args.Length + 1];
         try
         {
             for (int i = 0; i < args.Length; i++) ptrs[i] = Marshal.StringToCoTaskMemUTF8(args[i]);
-            mpv_command_async(ctx, 0, ptrs);
+            lock (_initLock)
+            {
+                var ctx = Volatile.Read(ref _ctx);
+                if (ctx != IntPtr.Zero && !_disposed)
+                    mpv_command_async(ctx, 0, ptrs);
+            }
         }
         finally
         {
@@ -178,7 +181,7 @@ public static class PreviewPlayer
     public static void Want(string videoId, R rect, R clip, float radius)
     {
         if (_disposed || App.Test || Hwnd == 0) return;
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || Shell.TabPreviewRect.W > 0 || UI.AutoScrollActive) return;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || ShazamPanel.Open || LoginModal.Open || WhatsNewModal.Open || Shell.TabPreviewRect.W > 0 || UI.AutoScrollActive) return;
 
         _wantId = videoId;
         _wantRect = rect;
@@ -202,6 +205,8 @@ public static class PreviewPlayer
                     // Use fast lightweight 360p/480p preview stream first (never stalls hovering on a 4K stream!)
                     var stream = await QuickStream.GetPreviewAsync(videoId) ?? await QuickStream.GetAsync(videoId);
                     if (gen != Volatile.Read(ref _reqGen) || stream == null || string.IsNullOrEmpty(stream.Video)) return;
+                    bool isLoopback = stream.Video.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
+                    Cmd("set", "http-proxy", !isLoopback ? (DpiBypass.GetEffectiveProxyForApp() ?? "") : "");
                     Cmd("loadfile", stream.Video, "replace", "-1", "start=0");
                     Cmd("set", "pause", "no");
                 }
@@ -230,7 +235,7 @@ public static class PreviewPlayer
     public static void AfterFrame(R? miniVideoRect, R toastRect)
     {
         if (_disposed || Hwnd == 0) return;
-        bool blocked = Shell.IsFullscreen || Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open
+        bool blocked = Shell.IsFullscreen || Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || ShazamPanel.Open || LoginModal.Open || WhatsNewModal.Open
             || Shell.TabPreviewRect.W > 0 || UI.AutoScrollActive || W.IsIconic(App.Hwnd);
 
         bool activeThisFrame = !blocked && _wantFrame == Gfx.Frame && _wantId != null;

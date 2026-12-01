@@ -177,12 +177,9 @@ public static partial class LosslessResolver
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(5),
+            Proxy = DpiBypass.DynamicProxy,
+            UseProxy = true,
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy))
-        {
-            h.Proxy = new WebProxy(AppSettings.Current.Proxy);
-            h.UseProxy = true;
-        }
         var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(8) };
         c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "FluxTube/9.2 (+https://github.com/FluxTube)");
         return c;

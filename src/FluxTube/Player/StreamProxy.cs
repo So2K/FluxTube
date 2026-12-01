@@ -655,7 +655,12 @@ public sealed class StreamProxy
             var req = new HttpRequestMessage(HttpMethod.Get, e.Url);
             foreach (var (k, v) in e.Headers) req.Headers.TryAddWithoutValidation(k, v);
             req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
-            if (forceNewConnection || attempt > 0) req.Headers.ConnectionClose = true;
+            if (forceNewConnection || attempt > 0)
+            {
+                req.Headers.ConnectionClose = true;
+                req.Version = HttpVersion.Version11;
+                req.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+            }
             var resp = await SendAsync(req, ct);
             if (resp.IsSuccessStatusCode) { e.AuthFails = 0; return resp; }
             var code = (int)resp.StatusCode;
@@ -691,10 +696,14 @@ public sealed class StreamProxy
         var net = client.GetStream();
         using var cts = new CancellationTokenSource();
         CachedStream? user = null;
+        bool isProbe = false;
         var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
         {
-            var (method, path, range) = await ReadRequestAsync(net);
+            var (method, rawPath, range) = await ReadRequestAsync(net);
+            isProbe = rawPath.Contains("probe=1", StringComparison.Ordinal);
+            int qIdx = rawPath.IndexOf('?');
+            var path = qIdx >= 0 ? rawPath[..qIdx] : rawPath;
             if (path.StartsWith("/dvr/", StringComparison.Ordinal) && path.EndsWith(".m3u8", StringComparison.Ordinal))
             {
                 await ServeLiveDvrAsync(net, path[5..^5], cts.Token);
@@ -843,7 +852,7 @@ public sealed class StreamProxy
         {
             Paths.Log("proxy request: " + ex.Message);
             // Notify PlaybackTracker if a non-external YouTube stream died mid-playback (prevents frozen/black video while --audio-file continues!)
-            if (user != null)
+            if (user != null && !isProbe)
             {
                 var dot = user.VideoId.Length == 11 ? 11 : -1;
                 if (dot == 11 && user.Itag != LosslessResolver.LosslessItag)

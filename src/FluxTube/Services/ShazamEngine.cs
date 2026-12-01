@@ -59,18 +59,26 @@ public static class ShazamEngine
         "Dalvik/2.1.0 (Linux; U; Android 14; SM-S918B Build/UP1A.231005.007)",
     ];
 
+    private static readonly object _httpLock = new();
     private static HttpClient _http = MakeHttpClient();
-    private static string _httpProxySnap = EffectiveProxyKey();
+    private static string _httpProxySnap = ExplicitUserProxy();
 
-    private static string EffectiveProxyKey() => DpiBypass.GetEffectiveProxyForApp() ?? "";
+    // amp.shazam.com sits behind Akamai WAF and is not TSPU-blocked in RU — use explicit user Proxy if configured, never TLS-slice Akamai!
+    private static string ExplicitUserProxy() => (AppSettings.Current.Proxy ?? "").Trim();
 
     private static HttpClient GetHttp()
     {
-        var cur = EffectiveProxyKey();
+        var cur = ExplicitUserProxy();
         if (cur != _httpProxySnap)
         {
-            _httpProxySnap = cur;
-            _http = MakeHttpClient();
+            lock (_httpLock)
+            {
+                if (cur != _httpProxySnap)
+                {
+                    _httpProxySnap = cur;
+                    _http = MakeHttpClient();
+                }
+            }
         }
         return _http;
     }
@@ -85,7 +93,7 @@ public static class ShazamEngine
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
             ConnectTimeout = TimeSpan.FromSeconds(6),
         };
-        var prx = DpiBypass.GetEffectiveProxyForApp();
+        var prx = ExplicitUserProxy();
         if (!string.IsNullOrWhiteSpace(prx))
         {
             h.Proxy = new WebProxy(prx);
@@ -216,7 +224,10 @@ public static class ShazamEngine
                         }
                         // Polite pacing so Shazam endpoint never triggers 429 rate-limiting during multi-track scans
                         if (p < chunkEndIdx)
-                            await Task.Delay(320, ct).ConfigureAwait(false);
+                        {
+                            try { await Task.Delay(320, ct).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { break; }
+                        }
                     }
                 }
 
@@ -258,7 +269,9 @@ public static class ShazamEngine
             {
                 if (hit.FirstSeenSec - prev.LastSeenSec <= strideSec * 2.5)
                 {
-                    list[i] = prev with { LastSeenSec = Math.Max(prev.LastSeenSec, hit.LastSeenSec) };
+                    var updated = prev with { LastSeenSec = Math.Max(prev.LastSeenSec, hit.LastSeenSec) };
+                    list[i] = updated;
+                    onTrackFound?.Invoke(updated);
                     return;
                 }
             }
@@ -363,6 +376,10 @@ public static class ShazamEngine
     {
         if (string.IsNullOrWhiteSpace(mediaUrl) || durationSec <= 0.5) return [];
 
+        string probeUrl = mediaUrl.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
+            ? mediaUrl + (mediaUrl.Contains('?') ? "&probe=1" : "?probe=1")
+            : mediaUrl;
+
         // 1. Primary ultra-fast path: ffmpeg -> pipe:1 (reads straight from local StreamProxy cache!)
         if (Paths.Ffmpeg is { Length: > 0 } ff && File.Exists(ff))
         {
@@ -375,6 +392,7 @@ public static class ShazamEngine
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                 };
+                psi.ArgumentList.Add("-nostdin");
                 psi.ArgumentList.Add("-hide_banner");
                 psi.ArgumentList.Add("-loglevel");
                 psi.ArgumentList.Add("error");
@@ -385,7 +403,7 @@ public static class ShazamEngine
                 }
                 psi.ArgumentList.Add("-t");
                 psi.ArgumentList.Add(durationSec.ToString("0.00", CultureInfo.InvariantCulture));
-                if (mediaUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) && !mediaUrl.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
+                if (probeUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) && !probeUrl.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
                 {
                     if (DpiBypass.GetEffectiveProxyForApp() is { Length: > 0 } prx)
                     {
@@ -394,8 +412,9 @@ public static class ShazamEngine
                     }
                 }
                 psi.ArgumentList.Add("-i");
-                psi.ArgumentList.Add(mediaUrl);
+                psi.ArgumentList.Add(probeUrl);
                 psi.ArgumentList.Add("-vn");
+                psi.ArgumentList.Add("-sn");
                 psi.ArgumentList.Add("-ac");
                 psi.ArgumentList.Add("1");
                 psi.ArgumentList.Add("-ar");
@@ -404,13 +423,21 @@ public static class ShazamEngine
                 psi.ArgumentList.Add("s16le");
                 psi.ArgumentList.Add("pipe:1");
 
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(durationSec * 0.35 + 18.0, 20.0, 90.0)));
+                var linkCt = timeoutCts.Token;
+
                 using var proc = Process.Start(psi);
                 if (proc != null)
                 {
-                    using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { } });
-                    using var ms = new MemoryStream((int)(durationSec * SampleRate * 2) + 4096);
-                    await proc.StandardOutput.BaseStream.CopyToAsync(ms, 16384, ct).ConfigureAwait(false);
-                    await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                    using var reg = linkCt.Register(() => { try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { } });
+                    // Drain stderr concurrently so >4KB warnings never deadlock ffmpeg's stdout pipe!
+                    var errDrain = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+                    using var ms = new MemoryStream((int)Math.Min(durationSec * SampleRate * 2 + 4096, 16 * 1024 * 1024));
+                    await proc.StandardOutput.BaseStream.CopyToAsync(ms, 16384, linkCt).ConfigureAwait(false);
+                    await proc.WaitForExitAsync(linkCt).ConfigureAwait(false);
+                    _ = errDrain;
                     int sampleCount = (int)(ms.Length / 2);
                     if (sampleCount >= SampleRate)
                     {
@@ -425,7 +452,7 @@ public static class ShazamEngine
         }
 
         // 2. Universal fallback: bundled libmpv-2.dll headless PCM decode (works on PCs without ffmpeg.exe!)
-        return await Task.Run(() => ExtractViaLibMpv(mediaUrl, startSec, durationSec, ct), ct).ConfigureAwait(false);
+        return await Task.Run(() => ExtractViaLibMpv(probeUrl, startSec, durationSec, ct), ct).ConfigureAwait(false);
     }
 
     private static unsafe short[] ExtractViaLibMpv(string mediaUrl, double startSec, double durationSec, CancellationToken ct)

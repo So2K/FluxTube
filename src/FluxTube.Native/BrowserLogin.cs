@@ -446,6 +446,12 @@ public static class BrowserLogin
                 psi.ArgumentList.Add("--disable-sync");
                 psi.ArgumentList.Add("--disable-default-apps");
                 psi.ArgumentList.Add("--disable-features=Translate");
+                var effProxy = DpiBypass.GetEffectiveProxyForApp();
+                if (!string.IsNullOrEmpty(effProxy))
+                {
+                    psi.ArgumentList.Add($"--proxy-server={effProxy}");
+                    psi.ArgumentList.Add("--proxy-bypass-list=127.0.0.1;localhost;<local>");
+                }
                 if (darkMode) psi.ArgumentList.Add("--force-dark-mode");
 
                 proc = Process.Start(psi);

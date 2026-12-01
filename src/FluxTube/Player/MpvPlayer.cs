@@ -357,12 +357,20 @@ public sealed class MpvPlayer : IDisposable
         }
     }
 
+    private static (string MaxFwd, string MaxBack) DemuxerBudgetFor(AppSettings s) =>
+        s.PlayerQuality is "best" or "4320" or "2160" or "1440"
+            ? ("64MiB", "24MiB")
+            : ("28MiB", "10MiB");
+
     private void ApplySettingsTo(IntPtr ctx)
     {
         var s = AppSettings.Current;
         var vol = Math.Clamp(s.Volume, 0, 150);
         Volume = vol;
         mpv_set_option_string(ctx, "ytdl-format", s.PlayerFormat);
+        var (maxFwd, maxBack) = DemuxerBudgetFor(s);
+        mpv_set_option_string(ctx, "demuxer-max-bytes", maxFwd);
+        mpv_set_option_string(ctx, "demuxer-max-back-bytes", maxBack);
         mpv_set_option_string(ctx, "volume", vol.ToString(CultureInfo.InvariantCulture));
         mpv_set_option_string(ctx, "ytdl-raw-options", "");
         foreach (var kv in YtDlp.CommonRawOptions(forPlayer: true))
@@ -371,8 +379,9 @@ public sealed class MpvPlayer : IDisposable
         mpv_set_option_string(ctx, "http-proxy", "");
         _lastAppliedAf = AudioDsp.BuildEffectiveFilterGraph(s, vol);
         mpv_set_option_string(ctx, "af", _lastAppliedAf);
-        bool ex = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D;
+        bool ex = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && !s.StableVolume;
         WasapiExclusiveActive = ex;
+        mpv_set_option_string(ctx, "audio-format", ex ? "no" : "float");
         mpv_set_option_string(ctx, "audio-exclusive", ex ? "yes" : "no");
         mpv_set_option_string(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
         // Apple iOS ProMotion-style video smoothing (VSync ON when display-resample is active so A/V sync stays 100% locked!)
@@ -412,10 +421,17 @@ public sealed class MpvPlayer : IDisposable
         var vol = Math.Clamp(s.Volume, 0, 150);
         Volume = vol;
         Set("ytdl-format", s.PlayerFormat);
+        var (maxFwd, maxBack) = DemuxerBudgetFor(s);
+        Set("demuxer-max-bytes", maxFwd);
+        Set("demuxer-max-back-bytes", maxBack);
         Set("ytdl-raw-options", "");
         foreach (var kv in YtDlp.CommonRawOptions(forPlayer: true))
             Command("set", "ytdl-raw-options-append", kv);
-        Set("http-proxy", "");
+        bool curNeedsProxy = !string.IsNullOrEmpty(CurrentUrl) &&
+            ((CurrentUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !CurrentUrl.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
+             || CurrentUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+             || CurrentUrl.Contains("/dvr/", StringComparison.Ordinal));
+        Set("http-proxy", curNeedsProxy ? (DpiBypass.GetEffectiveProxyForApp() ?? "") : "");
         if (s.AppleSmoothMotion)
         {
             Set("d3d11-sync-interval", "1");
@@ -452,10 +468,11 @@ public sealed class MpvPlayer : IDisposable
             _lastAppliedAf = af;
             Set("af", af);
         }
-        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D;
+        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && !s.StableVolume;
         if (wantEx != WasapiExclusiveActive)
         {
             WasapiExclusiveActive = wantEx;
+            Set("audio-format", wantEx ? "no" : "float");
             Set("audio-exclusive", wantEx ? "yes" : "no");
             if (HasMedia) Command("ao-reload");
         }
@@ -597,9 +614,15 @@ public sealed class MpvPlayer : IDisposable
     {
         if (!IsReady) return;
         Interlocked.Increment(ref _loadGen);
+        if (_attachedSubVideoId != videoId)
+        {
+            _attachedSubVideoId = null;
+            _attachedSubFile = null;
+        }
         CurrentUrl = url;
         CurrentAudioUrl = url;
         CurrentVideoId = videoId;
+        IsLiveStream = false;
         _fileLoadedFlag = false;
         Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
         ResetWatchdogState();
@@ -609,6 +632,9 @@ public sealed class MpvPlayer : IDisposable
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
+        bool directRemote = (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
+            || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        Set("http-proxy", directRemote ? (DpiBypass.GetEffectiveProxyForApp() ?? "") : "");
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so there is zero start/sync race
         Paused = startPaused;
         Set("pause", startPaused ? "yes" : "no");
@@ -616,11 +642,19 @@ public sealed class MpvPlayer : IDisposable
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
+        if (_attachedSubVideoId == videoId && !string.IsNullOrEmpty(_attachedSubFile))
+        {
+            Set("sub-visibility", "yes");
+            opts.Add("sub-file=" + Escaped(_attachedSubFile));
+            opts.Add("sid=1");
+        }
         Command("loadfile", url, "replace", "-1", string.Join(',', opts));
     }
 
     private string? _attachedSubVideoId;
     private string? _attachedSubFile;
+    private string? _attachedSubTitle;
+    private string? _attachedSubLang;
 
     public void AttachSubtitle(string videoId, string? filePath, string? title = null, string? lang = null)
     {
@@ -628,6 +662,8 @@ public sealed class MpvPlayer : IDisposable
         {
             _attachedSubVideoId = null;
             _attachedSubFile = null;
+            _attachedSubTitle = null;
+            _attachedSubLang = null;
             if (IsReady)
             {
                 Set("sub-visibility", "no");
@@ -638,10 +674,16 @@ public sealed class MpvPlayer : IDisposable
         var norm = filePath.Replace('\\', '/');
         _attachedSubVideoId = videoId;
         _attachedSubFile = norm;
+        _attachedSubTitle = title;
+        _attachedSubLang = lang;
         if (IsReady && CurrentVideoId == videoId)
         {
             Set("sub-visibility", "yes");
-            Command("sub-add", norm, "select", title ?? "Subtitles", lang ?? "");
+            if (_fileLoadedFlag)
+            {
+                Command("sub-add", norm, "cached", title ?? "Subtitles", lang ?? "");
+                Set("sid", "auto");
+            }
         }
     }
 
@@ -654,6 +696,8 @@ public sealed class MpvPlayer : IDisposable
         {
             _attachedSubVideoId = null;
             _attachedSubFile = null;
+            _attachedSubTitle = null;
+            _attachedSubLang = null;
         }
         CurrentUrl = s.Video;
         CurrentAudioUrl = s.Audio ?? s.Video;
@@ -668,12 +712,16 @@ public sealed class MpvPlayer : IDisposable
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
-        // Direct HLS manifests (live streams) bypass StreamProxy, so pass the user's proxy & User-Agent directly when non-loopback
-        bool directRemote = s.Video.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.Video.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase)
+        // Direct HLS manifests & /dvr/ manifests fetch remote segments directly in mpv, so pass effective proxy & User-Agent when needed
+        bool directRemote = (s.Video.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.Video.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
             || s.Video.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-        Set("http-proxy", directRemote && !string.IsNullOrWhiteSpace(AppSettings.Current.Proxy) ? AppSettings.Current.Proxy! : "");
-        if (directRemote && s.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
+        bool isDvr = s.Video.Contains("/dvr/", StringComparison.Ordinal);
+        var effProxy = DpiBypass.GetEffectiveProxyForApp();
+        Set("http-proxy", (directRemote || isDvr) && !string.IsNullOrWhiteSpace(effProxy) ? effProxy : "");
+        if ((directRemote || isDvr) && s.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
             Set("user-agent", ua);
+        else
+            Set("user-agent", "libmpv");
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so mpv opens both tracks cleanly in sync
         Paused = keepPause;
         Set("pause", keepPause ? "yes" : "no");
@@ -689,6 +737,7 @@ public sealed class MpvPlayer : IDisposable
         {
             Set("sub-visibility", "yes");
             opts.Add("sub-file=" + Escaped(_attachedSubFile));
+            opts.Add("sid=1");
         }
         var t = string.IsNullOrEmpty(title) ? s.Title : title;
         if (!string.IsNullOrEmpty(t)) opts.Add("force-media-title=" + Escaped(t));
@@ -706,7 +755,7 @@ public sealed class MpvPlayer : IDisposable
         ResetWatchdogState();
         Set("aid", "auto");
         Command("stop");
-        CurrentUrl = null; CurrentVideoId = null; IsLiveStream = false;
+        CurrentUrl = null; CurrentAudioUrl = null; CurrentVideoId = null; IsLiveStream = false;
         Volatile.Write(ref _videoWidth, 0);
         ClearLiveFrameSample();
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
@@ -1392,6 +1441,14 @@ public sealed class MpvPlayer : IDisposable
                     Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
                     ResetWatchdogState();
                     MarkFrameDirty();
+                    var subFile = _attachedSubFile;
+                    var subVid = _attachedSubVideoId;
+                    if (!string.IsNullOrEmpty(subFile) && subVid != null && subVid == CurrentVideoId)
+                    {
+                        Set("sub-visibility", "yes");
+                        Command("sub-add", subFile, "cached", _attachedSubTitle ?? "Subtitles", _attachedSubLang ?? "");
+                        Set("sid", "auto");
+                    }
                     Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) FileLoaded?.Invoke(); });
                     break;
                 }

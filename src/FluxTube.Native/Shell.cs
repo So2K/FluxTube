@@ -226,6 +226,22 @@ public static class Shell
         return false;
     }
 
+    public static bool TryGetTabMeta(string videoId, out string title, out string channel)
+    {
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            var t = _tabs[i];
+            if (t.Kind == "video" && t.Arg == videoId)
+            {
+                title = t.Title;
+                channel = t.Sub;
+                return true;
+            }
+        }
+        title = ""; channel = "";
+        return false;
+    }
+
     /// <summary>
     /// Returns the currently open video's id (WatchPage / ShortsPage / active video tab / playing track / playing bg tab / first video tab)
     /// and remembers the last seen video for the Adaptive (Video) theme so Settings / non-video pages preserve its palette.
@@ -1139,6 +1155,8 @@ public static class Shell
         => _fullscreen
         && !AnyModalOpen
         && !Menus.Open
+        && _rgnHash == 0
+        && Environment.TickCount64 >= _toastUntil
         && _hostVisible
         && T.Current is { } cur
         && VideoShown(cur.VideoId)
@@ -1659,6 +1677,7 @@ public static class Shell
     {
         // Never silently hijack an active Picture-in-Picture window when user switches tabs or opens another video!
         if (Pip.Active && !forceReplacePip && T.Current?.VideoId != v.VideoId) return;
+        W.SetEcoQoS(false);
         CancelSpace2x();
         MaybeHandoffToBg(v.VideoId);
         double? exactStart = null;
@@ -1727,6 +1746,7 @@ public static class Shell
 
     public static void PlayFile(DownloadItem d)
     {
+        W.SetEcoQoS(false);
         CancelSpace2x();
         int reqGen = ++_playReqGen;
         VideoReady = false;
@@ -2127,7 +2147,7 @@ public static class Shell
     public static bool OverVideo(float x, float y)
     {
         if (Pip.Active || !_hostVisible || !_hostRect.Contains(x, y)) return false;
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
         if (_tabPreviewRect.W > 0 && _tabPreviewRect.Contains(x, y)) return false;
         if (_toastRect.W > 0 && _toastRect.Contains(x, y)) return false;
         return true;
@@ -2261,6 +2281,7 @@ public static class Shell
                 if (!VideoShown(cur.VideoId)) UI.Spinner(w / 2, h / 2, 18, Th.Text);
             }
             _search.Hide();
+            DrawToast(w, h);
             UI.Modal = null;
             Menus.Draw();
             return;
@@ -2443,7 +2464,7 @@ public static class Shell
             MusicBounce.Pop(tfFx);
 
             // Shazam button in the top bar whenever media is active (recognizes current track, ±2.5m window, or full video!)
-            if (P.HasMedia)
+            if (P.HasMedia || BgPlayers.ActiveCount > 0)
             {
                 const string shzLbl = "Shazam";
                 var shzW = UI.PillWidth(null, shzLbl);
@@ -3125,6 +3146,7 @@ public static class Shell
                 if (ThemeCodeEditor.Open) Hole(ThemeCodeEditor.Rect, 0);
                 if (AudioStudioPanel.Open) Hole(AudioStudioPanel.PanelRect, Gfx.Corner(16));
                 if (AnalyticsPanel.Open) Hole(AnalyticsPanel.PanelRect, Gfx.Corner(18));
+                if (ShazamPanel.Open) Hole(ShazamPanel.Rect, Gfx.Corner(16));
                 if (LoginModal.Open) Hole(LoginModal.Rect, 16);
                 if (WhatsNewModal.Open) Hole(WhatsNewModal.Rect, 16);
                 if (AccountMenu.Open) Hole(AccountMenu.Rect, 14);
@@ -3196,7 +3218,7 @@ public static class Shell
 
     public static bool SpaceDown(bool repeat)
     {
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
         if (T.Current == null || !P.HasMedia) return false;
         if (!repeat)
         {
@@ -3580,11 +3602,17 @@ public static class Shell
             App.TrimProcessMemory(aggressive: false);
         }
 
-        // Live Discord Rich Presence sync (0 overhead when disabled in Settings)
+        // Live Discord Rich Presence sync (0 overhead when disabled in Settings; supports main player, Shorts, Audio-Only & background tabs)
         if (!App.Test)
         {
             var curItem = T.Current;
-            if (curItem != null && P.HasMedia)
+            bool mainPlaying = curItem != null && P.HasMedia && !P.Paused;
+            if (!mainPlaying && BgPlayers.TryGetActive(out var bgVid, out var bgPos, out var bgDur))
+            {
+                TryGetTabMeta(bgVid, out var bgTitle, out var bgChannel);
+                DiscordRpc.Update(bgVid, bgTitle, bgChannel, bgPos, bgDur, paused: false, isLive: false, audioOnly: true, isShort: false);
+            }
+            else if (curItem != null && P.HasMedia)
             {
                 DiscordRpc.Update(
                     curItem.VideoId,
@@ -3594,7 +3622,8 @@ public static class Shell
                     P.Duration,
                     P.Paused,
                     P.IsLiveStream || curItem.IsLive,
-                    AppSettings.Current.AudioOnlyMode);
+                    IsAudioOnlyActive,
+                    curItem.IsShort);
             }
             else
             {

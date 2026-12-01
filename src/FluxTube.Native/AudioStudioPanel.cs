@@ -112,7 +112,10 @@ public static class AudioStudioPanel
         AccountMenu.Close();
         SharePanel.Close();
         ThemeCodeEditor.Close();
+        AnalyticsPanel.Close();
+        ShazamPanel.Close();
         LoginModal.Close();
+        WhatsNewModal.Close();
         AudioDsp.EnsureEqArray(AppSettings.Current);
         _tab = tab;
         if (!Open) _openedAt = UI.Now;

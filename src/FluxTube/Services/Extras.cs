@@ -7,7 +7,13 @@ namespace FluxTube.Services;
 /// <summary>SponsorBlock + Return YouTube Dislike, the same community APIs YTLitePlus uses.</summary>
 public static class Extras
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly HttpClient Http = new(new SocketsHttpHandler
+    {
+        AutomaticDecompression = System.Net.DecompressionMethods.All,
+        Proxy = DpiBypass.DynamicProxy,
+        UseProxy = true,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+    }) { Timeout = TimeSpan.FromSeconds(8) };
 
     public sealed record Segment(double Start, double End, string Category, string ActionType = "skip");
 

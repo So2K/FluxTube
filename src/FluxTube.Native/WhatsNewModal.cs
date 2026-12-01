@@ -51,6 +51,8 @@ public static class WhatsNewModal
         SharePanel.Close();
         ThemeCodeEditor.Close();
         AudioStudioPanel.Close();
+        AnalyticsPanel.Close();
+        ShazamPanel.Close();
         LoginModal.Close();
         PreviewPlayer.HideNow();
 

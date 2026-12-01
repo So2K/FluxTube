@@ -601,12 +601,17 @@ public sealed class PlaybackTracker
         _sessionId = d.VideoId != null ? Db.StartWatch(v, "downloads") : 0;
         if (_sessionId != 0 && start > 0) Db.UpdateWatch(_sessionId, null, null, start, 0, 0);
         _lastSaveTime = DateTime.UtcNow;
-        _p.Load(d.File!, d.VideoId, start);
+        _p.Load(d.File!, v.VideoId, start);
         CurrentChanged?.Invoke();
     }
 
     public void UpdateMeta(string? title, string? channel)
     {
+        if (Current != null)
+        {
+            if (!string.IsNullOrWhiteSpace(title)) Current.Title = title;
+            if (!string.IsNullOrWhiteSpace(channel)) Current.Channel = channel;
+        }
         if (_sessionId == 0) return;
         Db.UpdateWatch(_sessionId, title, channel, _timeValid ? _p.TimePos : _startPos, _timeValid ? _p.Duration : 0, 0);
     }

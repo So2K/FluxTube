@@ -1323,11 +1323,18 @@ public sealed class WatchPage : IPage
         if (!Shell.CurrentTabOwnsMainPlayer || PlaybackTracker.Instance.Current?.VideoId != Video.VideoId || !MpvPlayer.Instance.HasMedia)
         {
             Shell.Play(Video, _source, startPaused);
-            _subKey = ""; _audioId = "";
+            if (!string.IsNullOrEmpty(_subFile) && _subKey.Length > 0)
+                MpvPlayer.Instance.AttachSubtitle(Video.VideoId, _subFile, _subTitle, _subLang);
+            else
+                _subKey = "";
+            _audioId = "";
         }
-        else if (!startPaused && AppSettings.Current.AutoPlayOpenedTabs && MpvPlayer.Instance.Paused)
+        else
         {
-            MpvPlayer.Instance.SetPause(false);
+            if (!string.IsNullOrEmpty(_subFile) && _subKey.Length > 0)
+                MpvPlayer.Instance.AttachSubtitle(Video.VideoId, _subFile, _subTitle, _subLang);
+            if (!startPaused && AppSettings.Current.AutoPlayOpenedTabs && MpvPlayer.Instance.Paused)
+                MpvPlayer.Instance.SetPause(false);
         }
         var sp = MpvPlayer.Instance.Speed;
         if (sp > 0.1) _speed = sp.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "×";
@@ -3575,7 +3582,7 @@ public sealed class WatchPage : IPage
         // Bottom live chat composer OR clear restriction banner with exact YouTube reason
         float fy = r.Bottom - footH;
         Gfx.Fill(new R(r.X + 10, fy, r.W - 20, 1), Th.Line);
-        bool overlayOpen = SharePanel.Open || Menus.Open || AccountMenu.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || AnalyticsPanel.Open;
+        bool overlayOpen = SharePanel.Open || Menus.Open || AccountMenu.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open;
         if (!string.IsNullOrEmpty(_chatRestricted))
         {
             _chatEdit?.Hide();
@@ -3793,6 +3800,7 @@ public sealed class WatchPage : IPage
     // ---- subtitles and audio language ----
     private string _subKey = "";   // "" = off, otherwise language (+ ">ru" when translated)
     private string _audioId = "";  // "" = initial track
+    private string? _subFile, _subTitle, _subLang;
     private int _subGen;
     public bool SubsOn => _subKey.Length > 0 && PlaybackTracker.Instance.Current?.VideoId == Video.VideoId;
 
@@ -3802,7 +3810,13 @@ public sealed class WatchPage : IPage
     public void TracksMenu()
     {
         var id = Video.VideoId;
-        if (PlaybackTracker.Instance.IsLocal) { Shell.Toast(L.T("У скачанного файла дорожки те, что в нём сохранены", "Local file uses its embedded tracks")); return; }
+        if (PlaybackTracker.Instance.IsLocal)
+        {
+            MpvPlayer.Instance.Command("set", "sub-visibility", "yes");
+            MpvPlayer.Instance.Command("cycle", "sub");
+            Shell.Toast(L.T("Переключена встроенная дорожка субтитров", "Cycled embedded subtitle track"), Th.Sub, 1600);
+            return;
+        }
         var x = QuickStream.ExtrasOf(id);
         if (x == null || x.Captions.Count == 0)
         {
@@ -3859,6 +3873,7 @@ public sealed class WatchPage : IPage
         if (t == null)
         {
             _subKey = "";
+            _subFile = _subTitle = _subLang = null;
             p.AttachSubtitle("", null);
             Shell.PushPlayerState();
             return;
@@ -3885,7 +3900,10 @@ public sealed class WatchPage : IPage
                 _subKey = key;
                 var trName = translateTo != null ? TranslateTo.First(l => l.Code == translateTo) : default;
                 var subTitle = translateTo != null ? L.T("Перевод: " + trName.Ru, "Translated: " + trName.En) : t.Name;
-                p.AttachSubtitle(id, file, subTitle, translateTo ?? t.Lang);
+                _subFile = file;
+                _subTitle = subTitle;
+                _subLang = translateTo ?? t.Lang;
+                p.AttachSubtitle(id, file, subTitle, _subLang);
                 Shell.Toast(L.T("Субтитры: ", "Subtitles: ") + subTitle, 0xFF39E68B, 1600);
                 Shell.PushPlayerState();
             });

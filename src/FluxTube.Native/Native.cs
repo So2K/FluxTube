@@ -169,7 +169,7 @@ public sealed unsafe class Edit
         }
 
         // Multiline Win32 EDIT placement (ThemeCodeEditor)
-        bool blocked = (!allowInModal && (ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open))
+        bool blocked = (!allowInModal && (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || ShazamPanel.Open || LoginModal.Open || WhatsNewModal.Open))
             || (AccountMenu.Open && AccountMenu.Rect is { W: > 0 } m && box.Right > m.X && box.X < m.Right && box.Bottom > m.Y && box.Y < m.Bottom)
             || (Menus.Open && Menus.Bounds is { W: > 0 } mb && box.Right > mb.X && box.X < mb.Right && box.Bottom > mb.Y && box.Y < mb.Bottom)
             || (SharePanel.Open && SharePanel.Rect is { W: > 0 } sp && box.Right > sp.X && box.X < sp.Right && box.Bottom > sp.Y && box.Y < sp.Bottom)
@@ -228,7 +228,7 @@ public sealed unsafe class Edit
         bool focused = Focused;
         _wantShow = focused; // keep off-screen HWND alive only while focused
 
-        bool canInteract = !Menus.Open && !AccountMenu.Open && (allowInModal || (!ThemeCodeEditor.Open && !AudioStudioPanel.Open && !LoginModal.Open));
+        bool canInteract = !Menus.Open && !AccountMenu.Open && (allowInModal || (!ThemeCodeEditor.Open && !AudioStudioPanel.Open && !AnalyticsPanel.Open && !ShazamPanel.Open && !LoginModal.Open && !WhatsNewModal.Open));
         bool over = canInteract && UI.Hover(hitBox);
         if (over) Sel.RequestIBeam();
 

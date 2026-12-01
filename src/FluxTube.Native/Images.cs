@@ -278,24 +278,14 @@ public static partial class Images
     private static int _syncThisFrame;
     private static long _syncFrame;
     private static bool _bc1Works = true;
-    private static HttpClient _http = MakeClient();
-    private static string _httpProxy = DpiBypass.GetEffectiveProxyForApp() ?? "";
+    private static readonly HttpClient _http = MakeClient();
 
     static Images()
     {
         Gfx.DeviceLost += OnDeviceLost;
     }
 
-    private static HttpClient Client()
-    {
-        var cur = DpiBypass.GetEffectiveProxyForApp() ?? "";
-        if (cur != _httpProxy)
-        {
-            _httpProxy = cur;
-            _http = MakeClient();
-        }
-        return _http;
-    }
+    private static HttpClient Client() => _http;
 
     public static unsafe void OnDeviceLost()
     {
@@ -305,27 +295,6 @@ public static partial class Images
             if (Volatile.Read(ref img.State) == 2) Volatile.Write(ref img.State, img.PackGen == ThumbPack.PackGeneration && img.Data != null ? 1 : 4);
         }
         _gpuBytes = 0;
-    }
-
-    public static unsafe void TrimForSleep(bool releaseAll)
-    {
-        long target = releaseAll ? 0 : (10L * 1024 * 1024);
-        if (_gpuBytes <= target) return;
-        long cutoffFrame = Gfx.Frame - 12;
-        foreach (var (k, img) in _map)
-        {
-            if (!releaseAll && Volatile.Read(ref img.WantedFrame) >= cutoffFrame) continue;
-            if (img.Bmp != null)
-            {
-                img.Bmp.Dispose();
-                img.Bmp = null;
-                _gpuBytes = Math.Max(0, _gpuBytes - img.GpuBytes);
-                img.GpuBytes = 0;
-                if (Volatile.Read(ref img.State) == 2)
-                    Volatile.Write(ref img.State, img.PackGen == ThumbPack.PackGeneration && img.Data != null ? 1 : 4);
-            }
-            if (_gpuBytes <= target) break;
-        }
     }
 
     public static long GpuBytes => _gpuBytes;
@@ -342,9 +311,9 @@ public static partial class Images
             ConnectTimeout = TimeSpan.FromSeconds(5),
             PooledConnectionLifetime = TimeSpan.FromMinutes(4),
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+            Proxy = DpiBypass.DynamicProxy,
+            UseProxy = true,
         };
-        var prx = DpiBypass.GetEffectiveProxyForApp();
-        if (!string.IsNullOrWhiteSpace(prx)) { h.Proxy = new WebProxy(prx); h.UseProxy = true; }
         var c = new HttpClient(h)
         {
             Timeout = TimeSpan.FromSeconds(12),
@@ -733,10 +702,10 @@ public static partial class Images
         }
         _evictBuf.Clear();
 
-        if (_map.Count > 900 || keepRecentFrames == 0)
+        if (_map.Count > 900 || keepRecentFrames <= 0)
         {
             _staleKeyBuf.Clear();
-            long age = keepRecentFrames == 0 ? 10 : 240;
+            long age = keepRecentFrames <= 0 ? 10 : 240;
             foreach (var img in _map.Values)
             {
                 if (Volatile.Read(ref img.State) is 1 or 3 or 4 && frame - Volatile.Read(ref img.WantedFrame) > age)

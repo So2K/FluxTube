@@ -1022,6 +1022,16 @@ public static unsafe class Gfx
     {
         _activeTarget = null;
         _glassReady = false;
+        try
+        {
+            _glassBlurFx?.SetInput(0, null, true);
+            _glassSatFx?.SetInput(0, null, true);
+            _glassPostFx?.SetInput(0, null, true);
+            _glassEdgeFx?.SetInput(0, null, true);
+            _glassDispFx?.SetInput(0, null, true);
+            _glassDispFx?.SetInput(1, null, true);
+        }
+        catch { }
         _glassBrush?.Dispose(); _glassBrush = null;
         _glassBlurBmp?.Dispose(); _glassBlurBmp = null;
         _glassDownBmp?.Dispose(); _glassDownBmp = null;
@@ -2266,9 +2276,11 @@ public static unsafe class Gfx
     /// <summary>Reclaims idle offscreen GPU targets (~16-33 MB VRAM for motion blur &amp; glass when minimized/idle).</summary>
     public static void TrimMemory(bool minimized)
     {
+        if (_drawing || DC == null) return;
         long now = Environment.TickCount64;
-        if (_mbBmp != null && (minimized || now - _mbLastUsedAt > 3500))
+        if (_mbBmp != null && _mbDepth == 0 && (minimized || now - _mbLastUsedAt > 3500))
         {
+            try { _mbEffect?.SetInput(0, null, true); } catch { }
             _mbBmp.Dispose();
             _mbBmp = null;
             _mbBmpW = _mbBmpH = 0;

@@ -35,8 +35,11 @@ public static class ShazamPanel
     public static void Show(int initialMode = 0)
     {
         var mpv = MpvPlayer.Instance;
-        var curVid = PlaybackTracker.Instance.Current?.VideoId ?? mpv.CurrentVideoId ?? "";
-        if (string.IsNullOrEmpty(curVid) || !mpv.HasMedia)
+        bool hasBg = !mpv.HasMedia && BgPlayers.TryGetActive(out var bgVid0, out _, out _);
+        var curVid = mpv.HasMedia
+            ? (PlaybackTracker.Instance.Current?.VideoId ?? mpv.CurrentVideoId ?? "")
+            : (hasBg ? BgPlayers.TryGetActive(out var bId, out _, out _) ? bId : "" : "");
+        if (string.IsNullOrEmpty(curVid) || (!mpv.HasMedia && !hasBg))
         {
             Shell.Toast(L.T("Сначала откройте видео или трек для распознавания музыки", "Open a video or track first to recognize music"), Th.Warn, 2400);
             return;
@@ -49,6 +52,7 @@ public static class ShazamPanel
         AudioStudioPanel.Close();
         AnalyticsPanel.Close();
         LoginModal.Close();
+        WhatsNewModal.Close();
         PreviewPlayer.HideNow();
 
         if (_activeVideoId != curVid)
@@ -72,6 +76,7 @@ public static class ShazamPanel
     public static void Close()
     {
         if (!Open) return;
+        CancelScan();
         Open = false;
         Rect = default;
         Sfx.Back();
@@ -89,9 +94,30 @@ public static class ShazamPanel
     public static void StartScan(int mode)
     {
         var mpv = MpvPlayer.Instance;
-        string mediaUrl = (!string.IsNullOrWhiteSpace(mpv.CurrentAudioUrl) ? mpv.CurrentAudioUrl : mpv.CurrentUrl) ?? "";
-        string vid = PlaybackTracker.Instance.Current?.VideoId ?? mpv.CurrentVideoId ?? "";
-        if (string.IsNullOrWhiteSpace(mediaUrl) || string.IsNullOrEmpty(vid))
+        bool useMain = mpv.HasMedia;
+        string mediaUrl = "";
+        string vid = "";
+        double centerSec = 0, totalDur = 0;
+
+        if (useMain)
+        {
+            mediaUrl = (!string.IsNullOrWhiteSpace(mpv.CurrentAudioUrl) ? mpv.CurrentAudioUrl : mpv.CurrentUrl) ?? "";
+            vid = PlaybackTracker.Instance.Current?.VideoId ?? mpv.CurrentVideoId ?? "";
+            centerSec = Math.Max(0, mpv.TimePos);
+            totalDur = Math.Max(0, mpv.Duration);
+        }
+        else if (BgPlayers.TryGetActive(out var bgVid, out var bgPos, out var bgDur))
+        {
+            vid = bgVid;
+            centerSec = Math.Max(0, bgPos);
+            totalDur = Math.Max(0, bgDur);
+            if (Downloader.Instance.IsDownloaded(bgVid, out var dl) && !string.IsNullOrEmpty(dl?.File))
+                mediaUrl = dl.File;
+            else if ((QuickStream.TryGet(bgVid) ?? Resolver.Instance.TryGet(bgVid)) is { } ready)
+                mediaUrl = ready.Audio ?? ready.Video;
+        }
+
+        if (string.IsNullOrEmpty(vid) || (useMain && string.IsNullOrWhiteSpace(mediaUrl)))
         {
             _statusText = L.T("Аудиопоток ещё загружается, попробуйте через секунду…", "Audio stream is still loading, try again in a moment…");
             return;
@@ -108,8 +134,6 @@ public static class ShazamPanel
         _scanning = true;
         _doneProbes = 0;
         _totalProbes = mode == 0 ? 1 : 0;
-        double centerSec = Math.Max(0, mpv.TimePos);
-        double totalDur = Math.Max(0, mpv.Duration);
         _currentProbeSec = centerSec;
 
         _statusText = mode switch
@@ -125,6 +149,24 @@ public static class ShazamPanel
         {
             try
             {
+                var resolvedUrl = mediaUrl;
+                if (string.IsNullOrWhiteSpace(resolvedUrl))
+                {
+                    var st = await QuickStream.GetAsync(vid).ConfigureAwait(false) ?? await Resolver.Instance.GetAsync(vid).ConfigureAwait(false);
+                    resolvedUrl = st?.Audio ?? st?.Video ?? "";
+                }
+                if (string.IsNullOrWhiteSpace(resolvedUrl))
+                {
+                    App.Post(() =>
+                    {
+                        if (_cts != cts) return;
+                        _scanning = false;
+                        _statusText = L.T("Не удалось получить аудиопоток для анализа", "Could not resolve audio stream for recognition");
+                        App.Invalidate();
+                    });
+                    return;
+                }
+                mediaUrl = resolvedUrl;
                 if (mode == 0)
                 {
                     var hit = await ShazamEngine.RecognizeMomentAsync(mediaUrl, centerSec, totalDur, ct).ConfigureAwait(false);
@@ -171,7 +213,14 @@ public static class ShazamPanel
                         App.Post(() =>
                         {
                             if (_cts != cts) return;
-                            if (!_tracks.Any(x => x.Key == tr.Key && Math.Abs(x.FirstSeenSec - tr.FirstSeenSec) < 45))
+                            int existingIdx = _tracks.FindIndex(x =>
+                                (x.Key == tr.Key || (string.Equals(x.Title, tr.Title, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Artist, tr.Artist, StringComparison.OrdinalIgnoreCase)))
+                                && Math.Abs(x.FirstSeenSec - tr.FirstSeenSec) < 1.0);
+                            if (existingIdx >= 0)
+                            {
+                                _tracks[existingIdx] = tr;
+                            }
+                            else
                             {
                                 _tracks.Add(tr);
                                 Sfx.Like();
@@ -237,9 +286,10 @@ public static class ShazamPanel
         var card = new R(Gfx.Snap((w - cardW) * 0.5f), Gfx.Snap((h - cardH) * 0.5f + dy), cardW, cardH);
         Rect = card;
 
-        // Close when clicking backdrop outside card
-        if (UI.Pressed && !card.Contains(UI.MX, UI.MY))
+        // Close when clicking backdrop outside card (consume click so underlying controls are not triggered)
+        if (UI.Pressed && !Menus.Open && !card.Contains(UI.MX, UI.MY))
         {
+            UI.Pressed = false;
             Close();
             return;
         }
@@ -247,8 +297,8 @@ public static class ShazamPanel
         var savedModal = UI.Modal;
         UI.Modal = card;
 
-        Gfx.Fill(card.Inset(-4), Gfx.Fade(0xFF000000, 0.36f * ease), 20);
-        Gfx.FillFrosted(card, Th.Panel, 16, opacity: 0.96f, border: true);
+        Gfx.Fill(card.Inset(-4), Gfx.Fade(0xFF000000, 0.36f * ease), Gfx.Corner(20));
+        Gfx.FillFrosted(card, Th.Panel, Gfx.Corner(16), opacity: 0.96f, border: true);
 
         float pad = 20f, x = card.X + pad, innerW = card.W - pad * 2f, y = card.Y + 16f;
 

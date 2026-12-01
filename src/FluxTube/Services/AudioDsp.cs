@@ -329,8 +329,11 @@ public static class AudioDsp
     /// IMPORTANT: in FFmpeg `afir`, `dry` is INPUT gain BEFORE convolution (must be `1`, NEVER `0`!),
     /// `wet` is OUTPUT gain (`1`), and `irnorm=-1` preserves our exact unity L2 normalization from ImpulseBank!
     /// </summary>
-    // Smooth YouTube-style Stable Volume chain: 175ms RMS window + 11-frame (~1.9s) Gaussian smoothing + up to +14.8 dB quiet-voice lift + brickwall true-peak limiter
-    private const string StableVolChain = "dynaudnorm=f=175:g=11:p=0.93:m=5.5:r=0.45:s=12.0:c=1,alimiter=level_in=1:level_out=0.96:limit=0.95:attack=5:release=55";
+    // Empirically calibrated FFmpeg 62.x YouTube-style Stable Volume:
+    // f=75:g=5 -> 0.45s lookahead (was 2.10s), m=15.0 -> +23.5 dB whisper lift, r=0.22 -> -13.9 dBFS YouTube loudness target,
+    // t=0.0005 (-66 dBFS true silence gate prevents room-hiss pumping), b=1 (instant level after seek), alimiter level=0 (no auto-makeup overshoot)
+    private const string StableVolDyn = "dynaudnorm=f=75:g=5:p=0.92:m=15.0:r=0.22:t=0.0005:b=1:c=1";
+    private const string StableVolChain = StableVolDyn + ",alimiter=level_in=1:level_out=1:limit=0.95:attack=5:release=55:level=0";
 
     public static string BuildFilterGraph(AppSettings s)
     {
@@ -350,8 +353,6 @@ public static class AudioDsp
         }
 
         var pre = new List<string>(30);
-        if (s.StableVolume)
-            pre.Add("dynaudnorm=f=175:g=11:p=0.93:m=5.5:r=0.45:s=12.0:c=1");
         float bass = Math.Clamp(s.FxBass, 0f, 100f) / 100f;
         float exc = Math.Clamp(s.FxExciter, 0f, 100f) / 100f;
         float rev = Math.Clamp(s.FxReverb, 0f, 100f) / 100f;
@@ -365,21 +366,23 @@ public static class AudioDsp
         for (int i = 0; i < Freqs.Length; i++)
             if (s.EqBands[i] > maxBoost) maxBoost = s.EqBands[i];
 
-        // 0. Guarantee clean stereo 48kHz floating-point processing bus for convolution & stereo VST filters
-        bool needsStereo48 = rev > 0.01f || s.PlayerAudio8D || bass >= 0.22f || exc > 0.02f || mod > 0.02f;
+        // 0. Guarantee clean stereo >=44.1kHz floating-point processing bus so 16kHz EQ / 17.5kHz DJ LPF never exceed Nyquist on 24kHz streams
+        bool needsStereo48 = rev > 0.01f || s.PlayerAudio8D || bass >= 0.22f || exc > 0.02f || mod > 0.02f || s.FxHeadphone3D;
         if (needsStereo48)
             pre.Add("aformat=channel_layouts=stereo:sample_rates=48000");
+        else
+            pre.Add("aformat=sample_rates=48000|44100|88200|96000|176400|192000");
 
         // 1. Gain-staging headroom before boosts (zero internal clipping!)
         float preCutDb = Math.Clamp(maxBoost * 0.40f + bass * 4.4f + exc * 2.6f + drive * 2.2f, 0f, 11.0f);
         if (preCutDb > 0.25f)
             pre.Add($"volume=-{F(preCutDb)}dB");
 
-        // 2. Formant-preserving independent pitch shift when tape pitch isn't active
+        // 2. Formant-preserving stereo-phase-locked independent pitch shift when tape pitch isn't active
         if (!s.FxTapePitch && MathF.Abs(s.FxPitchSemitones) >= 0.25f)
         {
             double ratio = Math.Pow(2.0, Math.Clamp(s.FxPitchSemitones, -6f, 6f) / 12.0);
-            pre.Add($"rubberband=pitch={ratio.ToString("0.0000", CultureInfo.InvariantCulture)}:formant=preserved");
+            pre.Add($"rubberband=pitch={ratio.ToString("0.0000", CultureInfo.InvariantCulture)}:formant=preserved:channels=together");
         }
 
         // 3. Pioneer DJM-900 Steep 24 dB/oct 4-Pole DJ Isolator Kill Switches!
@@ -510,22 +513,24 @@ public static class AudioDsp
             pre.Add($"flanger=delay=2.4:depth={F(depth)}:regen={F(regen)}:width=78:speed={F(speed)}:shape=s:phase=45");
         }
 
-        // 11. Mid/Side 3D stereo widening & optional Bauer BS2B binaural headphone crossfeed + 8D
+        // 11. Mid/Side 3D stereo widening & optional Bauer BS2B binaural headphone crossfeed + 8D + YouTube Stable Volume
         if (stereo > 0.01f)
             pre.Add($"extrastereo=m={F(1.0f + stereo * 1.10f)}:c=1");
         if (s.FxHeadphone3D)
             pre.Add("bs2b=profile=jmeier");
         if (s.PlayerAudio8D)
             pre.Add("apulsator=hz=0.14:width=1:amount=0.84");
+        if (s.StableVolume)
+            pre.Add(StableVolDyn);
 
         // 12. Post-reverb makeup + Psychoacoustic Mastering Clipper (`apsyclip`) + Lookahead Safety Limiter!
         var post = new List<string>(4);
-        if (s.FxLimiter && (pre.Count > 0 || rev > 0.01f))
+        if ((s.FxLimiter || s.StableVolume) && (pre.Count > 0 || rev > 0.01f))
         {
-            float makeup = Math.Clamp(preCutDb * 0.68f, 0f, 5.6f);
+            float makeup = s.StableVolume ? 0f : Math.Clamp(preCutDb * 0.68f, 0f, 5.6f);
             if (makeup > 0.25f) post.Add($"volume=+{F(makeup)}dB");
             post.Add("apsyclip=level_in=1:level_out=0.96:clip=0.94:adaptive=0.52:iterations=8");
-            post.Add("alimiter=level_in=1:level_out=0.96:limit=0.95:attack=4:release=45");
+            post.Add("alimiter=level_in=1:level_out=0.96:limit=0.95:attack=4:release=45:level=0");
         }
 
         // 13. TRUE UNITY-CALIBRATED PARALLEL STEREO CONVOLUTION REVERB!
