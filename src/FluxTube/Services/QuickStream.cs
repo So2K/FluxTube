@@ -158,11 +158,59 @@ public static class QuickStream
     }
 
     private static readonly ConcurrentDictionary<string, Extras> _extras = new();
+    private static readonly ConcurrentDictionary<string, double> _loudness = new();
     private static readonly ConcurrentDictionary<string, List<VideoQualityOption>> _qualities = new();
     private static readonly ConcurrentDictionary<string, Task<IReadOnlyList<VideoQualityOption>?>> _qualityTasks = new();
     public static event Action<string>? QualitiesUpdated;
 
     public static Extras? ExtrasOf(string videoId) => _extras.TryGetValue(videoId, out var e) ? e : null;
+    public static double? LoudnessOf(string videoId) => _loudness.TryGetValue(videoId, out var ldb) ? ldb : null;
+
+    internal static double? ExtractLoudnessDb(JsonNode? fmt, JsonNode? playerRoot)
+    {
+        static double? ReadDouble(JsonNode? node)
+        {
+            if (node is not JsonValue jv) return null;
+            if (jv.TryGetValue<double>(out var d) && !double.IsNaN(d) && !double.IsInfinity(d)) return d;
+            if (jv.TryGetValue<string>(out var s) && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pd) && !double.IsNaN(pd) && !double.IsInfinity(pd)) return pd;
+            return null;
+        }
+        if (ReadDouble(fmt?["loudnessDb"]) is { } fdb) return fdb;
+        if (ReadDouble(playerRoot.P("playerConfig", "audioConfig", "loudnessDb")) is { } adb) return adb;
+        // VISIONOS playerConfig.audioConfig carries perceptualLoudnessDb (LKFS) + loudnessTargetLkfs (-14): loudnessDb = target - perceptual (-14 - (-7.34) = +6.66 dB)
+        if (ReadDouble(playerRoot.P("playerConfig", "audioConfig", "perceptualLoudnessDb")) is { } pldb)
+        {
+            double target = ReadDouble(playerRoot.P("playerConfig", "audioConfig", "loudnessTargetLkfs")) ?? -14.0;
+            return -(target - pldb);
+        }
+        return null;
+    }
+
+    private static void RememberLoudness(string id, JsonNode n, JsonNode? chosenAudio = null)
+    {
+        var ldb = ExtractLoudnessDb(chosenAudio, n);
+        if (ldb == null && n.P("streamingData", "adaptiveFormats") is JsonArray af)
+        {
+            var firstClean = af.FirstOrDefault(f => IsAudio(f) && !IsDrcFormat(f) && !IsAutoDubbedFormat(f))
+                ?? af.FirstOrDefault(IsAudio);
+            ldb = ExtractLoudnessDb(firstClean, n);
+        }
+        if (ldb is { } val)
+        {
+            TrimCache(_loudness, 512);
+            _loudness[id] = val;
+            Db.CacheSetLoudness(id, val);
+        }
+    }
+
+    /// <summary>Ensures YouTube content loudness (loudnessDb) is known for legacy disk-cached videos (~150 ms once, then persisted in SQLite forever).</summary>
+    public static async Task<double?> EnsureLoudnessAsync(string videoId)
+    {
+        if (LoudnessOf(videoId) is { } mem) return mem;
+        if (videoId.Length != 11 || IsBlocked) return null;
+        await EnsureSpecAsync(videoId).ConfigureAwait(false);
+        return LoudnessOf(videoId);
+    }
 
     public static IReadOnlyList<VideoQualityOption>? QualitiesOf(string videoId)
         => _qualities.TryGetValue(videoId, out var list) && list.Count > 0 ? list : null;
@@ -704,7 +752,7 @@ public static class QuickStream
                         var n = await PlayerAsync(Vision, id, visitor);
                         if (n != null)
                         {
-                            if (n.S("playabilityStatus", "status") == "OK") { Remember(Vision, id, n); RememberQualities(id, n); }
+                            if (n.S("playabilityStatus", "status") == "OK") { Remember(Vision, id, n); RememberQualities(id, n); RememberLoudness(id, n); }
                             spec = n.S("storyboards", "playerStoryboardSpecRenderer", "spec")
                                 ?? n.S("storyboards", "playerLiveStoryboardSpecRenderer", "spec");
                         }
@@ -993,7 +1041,7 @@ public static class QuickStream
 
         var proxy = StreamProxy.Instance;
         // the first candidate whose beginning YouTube actually lets through
-        async Task<(string Local, int Itag)?> Start(List<JsonNode?> candidates, int head)
+        async Task<(string Local, int Itag, double? LoudnessDb)?> Start(List<JsonNode?> candidates, int head)
         {
             foreach (var f in candidates)
             {
@@ -1008,26 +1056,33 @@ public static class QuickStream
                 }
                 var local = c.WholeStream ? proxy.Register(url, 0, headers, head, id, unproven: true) : proxy.RegisterStarter(url, headers, head, id);
                 await proxy.PrefillAsync(local);
-                if (proxy.HeadReady(local)) { proxy.Confirm(local); return (local, itag); }
+                if (proxy.HeadReady(local)) { proxy.Confirm(local); return (local, itag, ExtractLoudnessDb(f, n)); }
             }
             return null;
         }
         // enough for the headers and the first second or two; the rest streams at 25 MB/s once it plays
         var audioTask = Start(audios, 128 * 1024);
-        var videoTask = audioOnly ? Task.FromResult<(string Local, int Itag)?>(null) : Start(videos, 512 * 1024);
+        var videoTask = audioOnly ? Task.FromResult<(string Local, int Itag, double? LoudnessDb)?>(null) : Start(videos, 512 * 1024);
         await Task.WhenAll(audioTask, videoTask);
         var a = audioTask.Result;
         var v = videoTask.Result;
         if (a == null || (v == null && !audioOnly))
         {
             if (wantV == 0 && !string.IsNullOrEmpty(hlsUrl))
-                return new StreamInfo(id, hlsUrl, null, headers, title, dur, DateTime.UtcNow);
+                return new StreamInfo(id, hlsUrl, null, headers, title, dur, DateTime.UtcNow) { LoudnessDb = ExtractLoudnessDb(null, n) };
             return null;
         }
 
+        var chosenLoudness = a.Value.LoudnessDb ?? ExtractLoudnessDb(null, n);
+        if (chosenLoudness is { } cldb)
+        {
+            TrimCache(_loudness, 512);
+            _loudness[id] = cldb;
+        }
         int vitag = v?.Itag ?? a.Value.Itag, aitag = v != null ? a.Value.Itag : 0;
-        if (Db.CacheVideo(id) is not { } known || known.Vitag != vitag || known.Aitag != aitag) MediaCache.NoteSeen(id, quality, vitag, aitag);
+        if (Db.CacheVideo(id) is not { } known || known.Vitag != vitag || known.Aitag != aitag) MediaCache.NoteSeen(id, quality, vitag, aitag, chosenLoudness);
+        else if (chosenLoudness is { } kldb && known.LoudnessDb == null) Db.CacheSetLoudness(id, kldb);
         return new StreamInfo(id, v?.Local ?? a.Value.Local, v != null ? a.Value.Local : null, headers, title, dur, DateTime.UtcNow)
-            { Vitag = vitag, Aitag = aitag, Preview = !c.WholeStream };
+            { Vitag = vitag, Aitag = aitag, Preview = !c.WholeStream, LoudnessDb = chosenLoudness };
     }
 }

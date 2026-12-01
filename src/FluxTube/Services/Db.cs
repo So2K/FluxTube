@@ -51,6 +51,7 @@ public static class Db
                 video_id TEXT NOT NULL, itag INTEGER NOT NULL, length INTEGER, mime TEXT, ranges TEXT, bytes INTEGER DEFAULT 0,
                 PRIMARY KEY (video_id, itag));
             """);
+        try { Exec("ALTER TABLE cache_video ADD COLUMN loudness_db REAL;"); } catch { }
         _nextWatchSeed = Math.Max(Convert.ToInt64(Scalar("SELECT COALESCE(MAX(id), 0) FROM watch") ?? 0L), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 100);
         _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "flux-db-writer", Priority = ThreadPriority.BelowNormal };
         _writerThread.Start();
@@ -412,21 +413,27 @@ public static class Db
             ON CONFLICT(video_id,itag) DO UPDATE SET length=$l, mime=$m, ranges=$r, bytes=$b
             """, ("$v", videoId), ("$i", itag), ("$l", length), ("$m", mime), ("$r", ranges), ("$b", bytes)));
 
-    public static (string Quality, int Vitag, int Aitag, int Plays)? CacheVideo(string videoId)
+    public static (string Quality, int Vitag, int Aitag, int Plays, double? LoudnessDb)? CacheVideo(string videoId)
     {
-        var r = Query("SELECT quality, vitag, aitag, plays FROM cache_video WHERE video_id=$v",
-            x => (Str(x, 0), x.GetInt32(1), x.GetInt32(2), x.GetInt32(3)), ("$v", videoId));
+        var r = Query("SELECT quality, vitag, aitag, plays, loudness_db FROM cache_video WHERE video_id=$v",
+            x => (Str(x, 0), x.GetInt32(1), x.GetInt32(2), x.GetInt32(3), x.IsDBNull(4) ? (double?)null : x.GetDouble(4)), ("$v", videoId));
         return r.Count > 0 ? r[0] : null;
     }
 
     /// <summary>Creates or refreshes the entry. A different quality or format replaces the old one (its files are stale).</summary>
-    public static void CacheTouch(string videoId, string quality, int vitag, int aitag, bool addPlay)
+    public static void CacheTouch(string videoId, string quality, int vitag, int aitag, bool addPlay, double? loudnessDb = null)
     {
         var now = Now;
         EnqueueWrite(() => Exec("""
-            INSERT INTO cache_video(video_id,quality,vitag,aitag,plays,last_play,created) VALUES($v,$q,$vi,$ai,$p,$n,$n)
-            ON CONFLICT(video_id) DO UPDATE SET quality=$q, vitag=$vi, aitag=$ai, plays=plays+$p, last_play=$n
-            """, ("$v", videoId), ("$q", quality), ("$vi", vitag), ("$ai", aitag), ("$p", addPlay ? 1 : 0), ("$n", now)));
+            INSERT INTO cache_video(video_id,quality,vitag,aitag,plays,last_play,created,loudness_db) VALUES($v,$q,$vi,$ai,$p,$n,$n,$ldb)
+            ON CONFLICT(video_id) DO UPDATE SET quality=$q, vitag=$vi, aitag=$ai, plays=plays+$p, last_play=$n, loudness_db=COALESCE($ldb, cache_video.loudness_db)
+            """, ("$v", videoId), ("$q", quality), ("$vi", vitag), ("$ai", aitag), ("$p", addPlay ? 1 : 0), ("$n", now), ("$ldb", loudnessDb)));
+    }
+
+    public static void CacheSetLoudness(string videoId, double loudnessDb)
+    {
+        if (double.IsNaN(loudnessDb) || double.IsInfinity(loudnessDb)) return;
+        EnqueueWrite(() => Exec("UPDATE cache_video SET loudness_db=$ldb WHERE video_id=$v", ("$ldb", loudnessDb), ("$v", videoId)));
     }
 
     public static List<(string Id, int Plays, long Last, long Bytes)> CacheVideos()

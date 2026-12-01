@@ -333,14 +333,21 @@ public static unsafe class App
             }
             Check("StableVolumeAndNyquistDsp", dspOk, dspDetail);
 
-            // 5b. Audio Purity: VISIONOS xtags=drc=1 rejection + AI auto-dub rejection + Music Mode pure bypass
+            // 5b. Audio Purity + Real MpvPlayer WASAPI & 1:1 YouTube Reference Loudness Null-Test
             var fakeDrc = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251&xtags=drc%3D1"}""");
             var fakeClean = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251"}""");
             var fakeAiDub = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"audioTrack":{"id":"ru.10","isAutoDubbed":true},"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251&xtags=acont%3Ddubbed-auto%3Alang%3Dru"}""");
+            var fakeVisionRoot = System.Text.Json.Nodes.JsonNode.Parse("""{"playerConfig":{"audioConfig":{"perceptualLoudnessDb":-7.34,"loudnessTargetLkfs":-14}}}""");
+            double? extractedLdb = QuickStream.ExtractLoudnessDb(null, fakeVisionRoot);
+            double ytGainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(100, extractedLdb, isLossless: false, wasapiExclusive: false);
             var musicBypassGraph = AudioDsp.BuildEffectiveFilterGraph(new AppSettings { StableVolume = true, AudioFxEnabled = false }, 100, bypassStableVol: true);
             bool purityOk = QuickStream.IsDrcFormat(fakeDrc) && !QuickStream.IsDrcFormat(fakeClean)
-                && QuickStream.IsAutoDubbedFormat(fakeAiDub) && musicBypassGraph == "";
-            Check("AudioPurityGuard", purityOk, $"drcXtags={QuickStream.IsDrcFormat(fakeDrc)}, aiDub={QuickStream.IsAutoDubbedFormat(fakeAiDub)}, musicAf='{musicBypassGraph}'");
+                && QuickStream.IsAutoDubbedFormat(fakeAiDub) && musicBypassGraph == ""
+                && extractedLdb.HasValue && Math.Abs(extractedLdb.Value - 6.66) < 0.01 && Math.Abs(ytGainDb - (-6.66)) < 0.01;
+            Check("AudioPurityGuard", purityOk, $"drcXtags={QuickStream.IsDrcFormat(fakeDrc)}, aiDub={QuickStream.IsAutoDubbedFormat(fakeAiDub)}, musicAf='{musicBypassGraph}', ytGain={ytGainDb:0.00}dB");
+
+            var (wasapiOk, wasapiDetail) = MpvPlayer.SelfTestAudioPipeline();
+            Check("MpvWasapiAndYouTube1To1", wasapiOk, wasapiDetail);
 
             // 6. Shazam acoustic fingerprint + live recognition
             ShazamEngine.VerifySelfTest();

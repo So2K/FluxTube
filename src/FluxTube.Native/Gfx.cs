@@ -2515,9 +2515,11 @@ public static unsafe class Gfx
 
             var (mpvOk, mpvMsg) = Player.MpvPlayer.SelfTestLiveFrameSampler();
             Assert(mpvOk, $"Live mpv frame color sampler self-test failed: {mpvMsg}");
+            var (aoOk, aoMsg) = Player.MpvPlayer.SelfTestAudioPipeline();
+            Assert(aoOk, $"MpvPlayer WASAPI + 1:1 YouTube audio pipeline self-test failed: {aoMsg}");
             var (thOk, thMsg) = Themes.SelfTestLiveAdaptation();
             Assert(thOk, $"Live theme adaptation self-test failed: {thMsg}");
-            var msg8 = $"PASS [8/8] Live Video Theme ({mpvMsg}; {thMsg})";
+            var msg8 = $"PASS [8/8] Live Video & WASAPI Audio ({mpvMsg}; {aoMsg}; {thMsg})";
             Services.Paths.Log("self-test: " + msg8); Console.WriteLine(msg8);
 
             MusicBounce.Update(false, 0.016f);

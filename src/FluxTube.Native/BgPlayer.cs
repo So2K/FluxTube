@@ -77,7 +77,7 @@ public static class BgPlayers
                 Opt(ctx, "network-timeout", "15");
                 Opt(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
                 Opt(ctx, "ad-lavc-threads", "1");
-                Opt(ctx, "volume-max", "150");
+                MpvPlayer.ApplyCoreAudioOptions(ctx);
 
                 int vol;
                 bool muted, paused;
@@ -89,10 +89,13 @@ public static class BgPlayers
                     muted = _wantMuted;
                     paused = _wantPaused;
                 }
+                double? ldb = stream?.LoudnessDb ?? QuickStream.LoudnessOf(VideoId) ?? Db.CacheVideo(VideoId)?.LoudnessDb;
+                double gainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(vol, ldb, isLossless: false, wasapiExclusive: false);
                 Opt(ctx, "volume", vol.ToString(CultureInfo.InvariantCulture));
+                Opt(ctx, "volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
                 if (muted) Opt(ctx, "mute", "yes");
                 var s = AppSettings.Current;
-                var af = AudioDsp.BuildFilterGraph(s);
+                var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode);
                 if (!string.IsNullOrEmpty(af)) Opt(ctx, "af", af);
                 Opt(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
                 if (s.AudioFxEnabled && MathF.Abs(s.FxSpeed - 1f) > 0.01f)
@@ -476,7 +479,7 @@ public static class BgPlayers
     public static void ApplyAudioDsp(bool syncSpeed = false)
     {
         var s = AppSettings.Current;
-        var af = AudioDsp.BuildFilterGraph(s);
+        var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode);
         var pitchCorr = (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes";
         var spd = (s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0f).ToString("0.###", CultureInfo.InvariantCulture);
         foreach (var inst in _all.Values)

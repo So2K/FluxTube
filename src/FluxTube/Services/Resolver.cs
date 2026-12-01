@@ -14,6 +14,8 @@ public sealed record StreamInfo(string VideoId, string Video, string? Audio, Dic
     public bool Preview { get; init; }
     /// <summary>True for active YouTube LIVE broadcasts (HLS manifest, live edge playback, LIVE HUD badge).</summary>
     public bool IsLive { get; init; }
+    /// <summary>YouTube ITU-R BS.1770-4 content loudness relative to -14 LKFS (>0 means hotter than -14 LUFS -> attenuate by -LoudnessDb for 1:1 YouTube Web parity).</summary>
+    public double? LoudnessDb { get; init; }
     // googlevideo links live ~6 h; refresh well before that
     public bool Fresh => DateTime.UtcNow - ResolvedAt < TimeSpan.FromHours(4);
 }
@@ -401,11 +403,13 @@ public sealed class Resolver
                 n["audio"] = rf.Count > 1 ? rf[1].S("url") : null;
                 n["video_avail"] = rf[0]?["available_at"]?.DeepClone();
                 n["audio_avail"] = rf.Count > 1 ? rf[1]?["available_at"]?.DeepClone() : null;
+                n["loudness_db"] = (rf.Count > 1 ? rf[1]?["loudness_db"] : rf[0]?["loudness_db"])?.DeepClone();
                 n["headers"] = rf[0]?["http_headers"]?.DeepClone();
             }
             else
             {
                 n["video"] = info.S("url");
+                n["loudness_db"] = info["loudness_db"]?.DeepClone();
                 n["headers"] = info["http_headers"]?.DeepClone();
             }
             return ToStream(id, n);
@@ -464,14 +468,19 @@ public sealed class Resolver
             Paths.Log($"resolve {id}: itag {vitag} length changed ({have} -> {got}), invalidating stale cache");
             proxy.InvalidateItag(id, vitag);
         }
+        double? ldb = null;
+        try { if (n["loudness_db"] is JsonValue lvDb && lvDb.TryGetValue<double>(out var ldVal) && !double.IsNaN(ldVal)) ldb = ldVal; } catch { }
+        ldb ??= QuickStream.LoudnessOf(id);
         // the cache index knows the video before any of its bytes land on disk (zero plays: cleaned up first)
         if (Db.CacheVideo(id) is not { } known || known.Vitag != vitag || known.Aitag != aitag)
-            MediaCache.NoteSeen(id, AppSettings.Current.PlayerQuality, vitag, aitag);
+            MediaCache.NoteSeen(id, AppSettings.Current.PlayerQuality, vitag, aitag, ldb);
+        else if (ldb.HasValue && known.LoudnessDb == null)
+            Db.CacheSetLoudness(id, ldb.Value);
         var localVideo = proxy.Register(video, Long(n, "video_avail"), headers, 256 * 1024, id);
         var localAudio = audio != null ? proxy.Register(audio, Long(n, "audio_avail"), headers, 96 * 1024, id) : null;
         _ = proxy.PrefillAsync(localVideo);
         if (localAudio != null) _ = proxy.PrefillAsync(localAudio);
-        return new StreamInfo(id, localVideo, localAudio, headers, n.S("title"), dur, DateTime.UtcNow) { Vitag = vitag, Aitag = aitag };
+        return new StreamInfo(id, localVideo, localAudio, headers, n.S("title"), dur, DateTime.UtcNow) { Vitag = vitag, Aitag = aitag, LoudnessDb = ldb };
     }
 
     private static long Long(JsonNode n, string key)

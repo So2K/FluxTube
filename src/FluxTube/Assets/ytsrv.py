@@ -143,6 +143,7 @@ def work():
                 "height": v.get("height"),
                 "qualities": qualities,
                 "video_avail": v.get("available_at") or 0, "audio_avail": (a.get("available_at") or 0) if a else 0,
+                "loudness_db": (a.get("loudness_db") if a else None) if (a and a.get("loudness_db") is not None) else v.get("loudness_db"),
                 "ms": int((time.time() - t0) * 1000),
             })
         except Exception as e:  # report and keep serving

@@ -216,17 +216,33 @@ public sealed class PlaybackTracker
                 // 2. played before: start from disk right now; a fresh link is only needed for parts not on disk
                 _lastPlayVia = "cache";
                 var proxy = StreamProxy.Instance;
+                var cachedLoudness = cached.LoudnessDb ?? QuickStream.LoudnessOf(id);
                 var s = new StreamInfo(id, proxy.RegisterCached(cached.Video), cached.Audio != null ? proxy.RegisterCached(cached.Audio) : null,
-                    new Dictionary<string, string>(), v.Title, 0, DateTime.UtcNow) { Vitag = cached.Video.Itag, Aitag = cached.Audio?.Itag ?? 0 };
+                    new Dictionary<string, string>(), v.Title, 0, DateTime.UtcNow) { Vitag = cached.Video.Itag, Aitag = cached.Audio?.Itag ?? 0, LoudnessDb = cachedLoudness };
                 LoadFull(s, v.Title, start, startPaused);
                 Paths.Log($"play {id}: from disk cache{(cached.Complete ? " (complete, offline)" : "")}");
+                if (cachedLoudness == null)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        var ldb = await QuickStream.EnsureLoudnessAsync(id).ConfigureAwait(false);
+                        if (ldb is { } val)
+                            UiThread.Post(() => { if (gen == _gen) _p.UpdateContentLoudness(id, val); });
+                    });
+                }
                 if (!cached.Complete)
                     _ = Task.Run(async () =>
                     {
                         // a link for the same formats fills the gaps: one direct request, well under a second
                         StreamInfo? link = null;
                         try { link = await QuickStream.GetExactAsync(id, s.Vitag, s.Aitag); } catch { }
-                        if (link != null) { Paths.Log($"play {id}: link for the uncached parts ready after {Elapsed():0} ms"); return; }
+                        if (link != null)
+                        {
+                            if (link.LoudnessDb is { } ldbLink)
+                                UiThread.Post(() => { if (gen == _gen) _p.UpdateContentLoudness(id, ldbLink); });
+                            Paths.Log($"play {id}: link for the uncached parts ready after {Elapsed():0} ms");
+                            return;
+                        }
                         // those exact formats are not offered any more: take what is (direct request first, yt-dlp last)
                         // and carry on from the same position
                         StreamInfo? fresh = null;
@@ -352,7 +368,8 @@ public sealed class PlaybackTracker
         {
             _countedPlay = s.VideoId;
             var q = AppSettings.Current.PlayerQuality;
-            ThreadPool.QueueUserWorkItem(_ => MediaCache.NotePlay(s.VideoId, q, s.Vitag, s.Aitag));
+            var ldb = s.LoudnessDb;
+            ThreadPool.QueueUserWorkItem(_ => MediaCache.NotePlay(s.VideoId, q, s.Vitag, s.Aitag, ldb));
         }
         bool wantLossless = (AppSettings.Current.LosslessAutoUpgrade || AppSettings.Current.AudioOnlyMode)
             && !IsLocal && Current != null && !Current.IsShort && !Current.IsLive && _losslessAttemptedId != s.VideoId;

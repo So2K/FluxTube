@@ -141,7 +141,7 @@ public sealed class CachedStream
     private static extern bool DeviceIoControl(SafeFileHandle h, uint code, nint inBuf, uint inSize, nint outBuf, uint outSize, out uint returned, nint overlapped);
 }
 
-public sealed record CachedVideo(string VideoId, string Quality, CachedStream Video, CachedStream? Audio)
+public sealed record CachedVideo(string VideoId, string Quality, CachedStream Video, CachedStream? Audio, double? LoudnessDb = null)
 {
     public bool Complete => Video.Complete && (Audio?.Complete ?? true);
 }
@@ -236,7 +236,7 @@ public static class MediaCache
             audio = Load(v.Value.Aitag);
             if (audio == null || audio.Covered(0) < Math.Min(audio.Length, 64 * 1024)) return null;
         }
-        return new CachedVideo(videoId, quality, video, audio);
+        return new CachedVideo(videoId, quality, video, audio, v.Value.LoudnessDb);
     }
 
     /// <summary>A previously cached Lossless FLAC track for this video (ready on disk, zero network delay).</summary>
@@ -251,17 +251,17 @@ public static class MediaCache
     }
 
     /// <summary>Counts a play: frequency and recency decide what survives.</summary>
-    public static void NotePlay(string videoId, string quality, int vitag, int aitag)
+    public static void NotePlay(string videoId, string quality, int vitag, int aitag, double? loudnessDb = null)
     {
         if (!Enabled || vitag <= 0) return;
-        Db.CacheTouch(videoId, quality, vitag, aitag, addPlay: true);
+        Db.CacheTouch(videoId, quality, vitag, aitag, addPlay: true, loudnessDb: loudnessDb);
     }
 
     /// <summary>A prefetched beginning (card hovered, not yet played): remembered with zero plays so it is cleaned up first.</summary>
-    public static void NoteSeen(string videoId, string quality, int vitag, int aitag)
+    public static void NoteSeen(string videoId, string quality, int vitag, int aitag, double? loudnessDb = null)
     {
         if (!Enabled || vitag <= 0) return;
-        Db.CacheTouch(videoId, quality, vitag, aitag, addPlay: false);
+        Db.CacheTouch(videoId, quality, vitag, aitag, addPlay: false, loudnessDb: loudnessDb);
     }
 
     private static void Flush()
