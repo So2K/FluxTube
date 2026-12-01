@@ -37,5 +37,6 @@
     <None Include="..\..\third_party\dl\yt-dlp.exe" Link="tools\yt-dlp.exe" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\ytsrv.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\mpv\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Assets\shazam\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

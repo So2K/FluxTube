@@ -54,5 +54,6 @@
     <None Include="..\FluxTube\Assets\browsercookies.py" Link="Assets\browsercookies.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\fonts\lucide.ttf;Assets\fonts\LICENSE-lucide.txt" LinkBase="Assets\fonts" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\FluxTube\Assets\mpv\**" LinkBase="Assets\mpv" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\FluxTube\Assets\shazam\**" LinkBase="Assets\shazam" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

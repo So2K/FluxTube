@@ -3728,6 +3728,7 @@ public static class Shell
             Sfx.Shutdown();
             DiscordRpc.Shutdown();
             DpiBypass.Shutdown();
+            ShazamEngine.Shutdown();
             BgPlayers.DisposeAll();
             AppSettings.Current.Save();
             P.Dispose();

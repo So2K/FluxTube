@@ -37,6 +37,8 @@ public static class Paths
     public static string? FfmpegDir => Ffmpeg is { } f ? Path.GetDirectoryName(f) ?? f : null;
     private static string? _deno;
     public static string? Deno => _deno ??= FindOnPath("deno.exe");
+    private static string? _node;
+    public static string? Node => _node ??= FindOnPath("node.exe");
 
     private static IEnumerable<string> ToolSearchDirs()
     {
@@ -49,14 +51,17 @@ public static class Paths
         {
             yield return Path.Combine(installDirectory, "tools");
         }
+        // Fallback for dev/local builds when the installed app ships bundled tools.
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        yield return Path.Combine(localApp, "Programs", "FluxTube", "tools");
         foreach (var raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
         {
             var dir = raw.Trim().Trim('"');
             if (dir.Length > 0) yield return dir;
         }
-        // Fallback for dev/local builds when the installed app ships bundled tools.
-        var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FluxTube", "tools");
-        yield return installed;
+        // Explicit WinGet & Node.js locations in case Explorer launched a shortcut with a stale PATH.
+        yield return Path.Combine(localApp, "Microsoft", "WinGet", "Links");
+        yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs");
     }
 
     private static string? FindFfmpeg()

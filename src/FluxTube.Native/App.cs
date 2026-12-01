@@ -138,6 +138,7 @@ public static unsafe class App
         }
         finally
         {
+            try { ShazamEngine.Shutdown(); } catch { }
             if (highResTimer) try { timeEndPeriod(1); } catch { }
         }
     }
@@ -376,8 +377,28 @@ public static unsafe class App
         {
             int si = Array.IndexOf(args, "--test-shazam");
             string path = si + 1 < args.Length ? args[si + 1] : "";
-            var hit = ShazamEngine.RecognizeMomentAsync(path, 35.0, 180.0).GetAwaiter().GetResult();
-            Paths.Log(hit != null ? $"shazam-test OK: {hit.Artist} - {hit.Title} ({hit.Album ?? "-"})" : "shazam-test NONE");
+            double sec = si + 2 < args.Length && double.TryParse(args[si + 2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedSec) ? parsedSec : 35.0;
+            bool windowMode = args.Contains("--window");
+            string mediaUrl = path;
+            double dur = 1800.0;
+            if (path.Length == 11 && !File.Exists(path))
+            {
+                var st = QuickStream.GetAsync(path).GetAwaiter().GetResult() ?? Resolver.Instance.GetAsync(path).GetAwaiter().GetResult();
+                mediaUrl = st?.Audio ?? st?.Video ?? "";
+                if (st is { Duration: > 1 }) dur = st.Duration;
+                Paths.Log($"shazam-test resolved {path} -> {mediaUrl} (dur={dur:F1}s)");
+            }
+            if (windowMode)
+            {
+                var tracks = ShazamEngine.ScanWindowAroundAsync(mediaUrl, sec, dur, null, tr =>
+                {
+                    Paths.Log($"shazam-window HIT [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title} ({tr.Album ?? "-"} · {tr.Year ?? "-"} · {tr.Genre ?? "-"})");
+                }).GetAwaiter().GetResult();
+                Paths.Log($"shazam-window DONE: count={tracks.Count}");
+                return tracks.Count > 0 ? 0 : 2;
+            }
+            var hit = ShazamEngine.RecognizeMomentAsync(mediaUrl, sec, dur).GetAwaiter().GetResult();
+            Paths.Log(hit != null ? $"shazam-test OK @{sec:F1}s: {hit.Artist} — {hit.Title} ({hit.Album ?? "-"} · {hit.Year ?? "-"} · {hit.Genre ?? "-"})" : $"shazam-test NONE @{sec:F1}s");
             return hit != null ? 0 : 2;
         }
         if (args.Contains("--test-drag-source"))

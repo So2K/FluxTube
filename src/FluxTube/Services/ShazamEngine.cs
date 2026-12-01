@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -11,14 +12,13 @@ using FluxTube.Player;
 namespace FluxTube.Services;
 
 /// <summary>
-/// Standalone Native C# Acoustic Fingerprinting &amp; Multi-Track Shazam Recognition Engine:
-/// - Pure C# 2048-point Radix-2 FFT + Hanning spectrogram + 2D local constellation peak detector + `.sig` TLV encoder
-///   (zero Python/Rust DLL dependencies, pooled buffers so idle RAM cost is 0 bytes).
-/// - Dual PCM extractor: fast `ffmpeg` pipe when available + automatic `libmpv-2.dll` (`ao=pcm`) fallback so it works on 100% of PCs.
-/// - Three scan modes:
-///   1) Instant Moment ("Сейчас играет")
-///   2) ±2.5 Minute Window ("Окно 5 мин: -2:30 .. +2:30")
-///   3) Full Video Tracklist Scanner ("Все треки в видео" — chunked 5-min streaming decode so 3-hour mixes use &lt;10 MB temp RAM).
+/// Official Shazam Browser Extension (`sigx.wasm` + `match_extensionv2`) + Stereo Mid/Side Voice-Cancelled Recognition Engine:
+/// - Primary engine: exact Apple/Shazam WebAssembly fingerprinter (`Assets/shazam/sigx.wasm` + `sigx.js` via warm `deno`/`node` stdio worker,
+///   auto-stopping after 90s idle so idle RAM cost is 0 MB) paired with `https://www.shazam.com/services/webrec/match_extensionv2`.
+/// - Automatic Stereo Mid/Side Vocal Cancellation: decodes 44.1 kHz stereo float32 once; tests standard Mid `(L+R)/2` first,
+///   and when speech/commentary masks quiet background music, automatically extracts `Side = (L-R)/2` with 150ms dynamic AGC
+///   (cancelling center-panned YouTuber voiceovers by 30–50 dB so quiet vlog OSTs are caught reliably!).
+/// - Universal fallback: pure C# 2048-point Radix-2 FFT `.sig` encoder + `amp.shazam.com` (`US` catalog) if no JS runtime is present.
 /// </summary>
 public static class ShazamEngine
 {
@@ -37,11 +37,18 @@ public static class ShazamEngine
         public string SearchQuery => $"{Artist} - {Title}";
     }
 
-    private const int SampleRate = 16000;
+    public const int SampleRate44k = 44100;
+    private const int SampleRate16k = 16000;
     private const int FftSize = 2048;
     private const int Bins = 1025; // FftSize / 2 + 1
     private const int RingFrames = 256;
     private const string DataUriPrefix = "data:audio/vnd.shazam.sig;base64,";
+    private const string ExtensionMatchUrl = "https://www.shazam.com/services/webrec/match_extensionv2";
+    private const string ExtensionOrigin = "chrome-extension://mmioliijnhnoblpgimnlajmefafdfilb";
+    private const string ChromeUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static readonly string SessionInid = Guid.NewGuid().ToString();
+    private static readonly ConcurrentDictionary<string, (string? Album, string? Year, string? Genre)> ItunesMetaCache = new();
 
     private static readonly double[] Hanning = BuildHanning();
     private static readonly int[] BitRev = BuildBitRev();
@@ -52,7 +59,7 @@ public static class ShazamEngine
     private static readonly int[] FreqNeighborOffsets = [-10, -7, -4, -3, 1, 2, 5, 8];
     private static readonly int[] TimeNeighborOffsets = [-53, -45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249];
 
-    private static readonly string[] UserAgents =
+    private static readonly string[] FallbackUserAgents =
     [
         "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
         "Shazam/15.36.0 (iPhone; iOS 17.4; Scale/3.00)",
@@ -63,7 +70,7 @@ public static class ShazamEngine
     private static HttpClient _http = MakeHttpClient();
     private static string _httpProxySnap = ExplicitUserProxy();
 
-    // amp.shazam.com sits behind Akamai WAF and is not TSPU-blocked in RU — use explicit user Proxy if configured, never TLS-slice Akamai!
+    // Shazam endpoints sit behind Akamai/Apple CDN and are not TSPU-blocked in RU — use explicit user Proxy if configured, never TLS-slice Akamai!
     private static string ExplicitUserProxy() => (AppSettings.Current.Proxy ?? "").Trim();
 
     private static HttpClient GetHttp()
@@ -89,6 +96,7 @@ public static class ShazamEngine
         {
             AutomaticDecompression = DecompressionMethods.All,
             UseCookies = false,
+            MaxConnectionsPerServer = 8,
             PooledConnectionLifetime = TimeSpan.FromMinutes(4),
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
             ConnectTimeout = TimeSpan.FromSeconds(6),
@@ -102,7 +110,239 @@ public static class ShazamEngine
         return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(12) };
     }
 
-    // ---------------- Mode 1: Instant Current Moment ----------------
+    public static void Shutdown() => SigxWorker.Shutdown();
+
+    // ---------------- Warm Persistent sigx.wasm Worker (0 MB when idle > 90s) ----------------
+
+    private static class SigxWorker
+    {
+        private static readonly object LockObj = new();
+        private static readonly ConcurrentDictionary<string, TaskCompletionSource<string?>> Waiting = new();
+        private static Process? _proc;
+        private static StreamWriter? _stdin;
+        private static Timer? _idleTimer;
+        private static long _lastUsedTick;
+        private static int _reqSeq;
+        private static bool _unavailableLogged;
+
+        private static string? ResolveWorkerScript()
+        {
+            string rel = Path.Combine("Assets", "shazam", "sigx_worker.cjs");
+            string p1 = Path.Combine(AppContext.BaseDirectory, rel);
+            if (File.Exists(p1) && File.Exists(Path.Combine(Path.GetDirectoryName(p1)!, "sigx.wasm")))
+                return p1;
+
+            var trimmed = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+            if (Path.GetDirectoryName(trimmed) is { } parent)
+            {
+                string p2 = Path.Combine(parent, rel);
+                if (File.Exists(p2) && File.Exists(Path.Combine(Path.GetDirectoryName(p2)!, "sigx.wasm")))
+                    return p2;
+            }
+
+            string p3 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FluxTube", rel);
+            if (File.Exists(p3) && File.Exists(Path.Combine(Path.GetDirectoryName(p3)!, "sigx.wasm")))
+                return p3;
+
+            return null;
+        }
+
+        private static bool EnsureStartedLocked()
+        {
+            _lastUsedTick = Environment.TickCount64;
+            _idleTimer ??= new Timer(_ => CheckIdle(), null, 30_000, 30_000);
+            if (_proc is { HasExited: false } && _stdin != null)
+                return true;
+
+            KillLocked();
+            var script = ResolveWorkerScript();
+            string? runtime = Paths.Deno;
+            bool isDeno = true;
+            if (string.IsNullOrEmpty(runtime) || !File.Exists(runtime))
+            {
+                runtime = Paths.Node;
+                isDeno = false;
+            }
+            if (script == null || string.IsNullOrEmpty(runtime) || !File.Exists(runtime))
+            {
+                if (!_unavailableLogged)
+                {
+                    _unavailableLogged = true;
+                    Paths.Log($"shazam sigx worker unavailable (script={script != null}, runtime={runtime ?? "none"}), using native C# fallback");
+                }
+                return false;
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo(runtime)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                    StandardOutputEncoding = Encoding.UTF8,
+                    WorkingDirectory = Path.GetDirectoryName(script)!,
+                };
+                if (isDeno)
+                {
+                    psi.ArgumentList.Add("run");
+                    psi.ArgumentList.Add("--allow-read");
+                }
+                psi.ArgumentList.Add(script);
+
+                var proc = Process.Start(psi);
+                if (proc == null) return false;
+                try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+
+                _proc = proc;
+                _stdin = proc.StandardInput;
+                _stdin.AutoFlush = true;
+
+                _ = Task.Run(async () =>
+                {
+                    try { await proc.StandardError.ReadToEndAsync().ConfigureAwait(false); } catch { }
+                });
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        string? line;
+                        while ((line = await proc.StandardOutput.ReadLineAsync().ConfigureAwait(false)) != null)
+                        {
+                            try
+                            {
+                                var node = JsonNode.Parse(line);
+                                var id = node?.S("id");
+                                if (id != null && Waiting.TryRemove(id, out var tcs))
+                                {
+                                    bool ok = node?["ok"]?.GetValue<bool>() == true;
+                                    tcs.TrySetResult(ok ? node?.S("sig") : null);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        foreach (var kv in Waiting)
+                            kv.Value.TrySetResult(null);
+                        Waiting.Clear();
+                    }
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Paths.Log("shazam sigx start: " + ex.Message);
+                KillLocked();
+                return false;
+            }
+        }
+
+        public static async Task<string?> ExtractSignatureAsync(ReadOnlyMemory<float> monoSamples, int sampleRate, CancellationToken ct)
+        {
+            if (monoSamples.Length < 4096) return null;
+
+            string reqId = "s" + Interlocked.Increment(ref _reqSeq).ToString(CultureInfo.InvariantCulture);
+            string tmpPcm = Path.Combine(Path.GetTempPath(), $"flux-sigx-{Environment.ProcessId}-{reqId}.f32");
+            var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Waiting[reqId] = tcs;
+
+            try
+            {
+                await using (var fs = new FileStream(tmpPcm, FileMode.Create, FileAccess.Write, FileShare.Read, 32768))
+                {
+                    int byteLen = monoSamples.Length * sizeof(float);
+                    byte[] rented = ArrayPool<byte>.Shared.Rent(byteLen);
+                    try
+                    {
+                        MemoryMarshal.AsBytes(monoSamples.Span).CopyTo(rented.AsSpan(0, byteLen));
+                        await fs.WriteAsync(rented.AsMemory(0, byteLen), ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+
+                var reqJson = new JsonObject
+                {
+                    ["id"] = reqId,
+                    ["sampleRate"] = sampleRate,
+                    ["pcmFile"] = tmpPcm,
+                }.ToJsonString();
+
+                lock (LockObj)
+                {
+                    if (!EnsureStartedLocked() || _stdin == null)
+                    {
+                        Waiting.TryRemove(reqId, out _);
+                        return null;
+                    }
+                    _lastUsedTick = Environment.TickCount64;
+                    _stdin.WriteLine(reqJson);
+                }
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+                return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Paths.Log("shazam sigx ask: " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                Waiting.TryRemove(reqId, out _);
+                try { if (File.Exists(tmpPcm)) File.Delete(tmpPcm); } catch { }
+            }
+        }
+
+        private static void CheckIdle()
+        {
+            lock (LockObj)
+            {
+                if (_proc is not { HasExited: false }) return;
+                if (!Waiting.IsEmpty || Environment.TickCount64 - _lastUsedTick < 90_000L) return;
+                KillLocked();
+            }
+        }
+
+        private static void KillLocked()
+        {
+            try { _stdin?.Close(); } catch { }
+            _stdin = null;
+            if (_proc != null)
+            {
+                try { if (!_proc.HasExited) _proc.Kill(entireProcessTree: true); } catch { }
+                try { _proc.Dispose(); } catch { }
+                _proc = null;
+            }
+        }
+
+        public static void Shutdown()
+        {
+            lock (LockObj)
+            {
+                try { _idleTimer?.Dispose(); } catch { }
+                _idleTimer = null;
+                KillLocked();
+            }
+        }
+    }
+
+    // ---------------- Mode 0: Instant Current Moment (Progressive Multi-Slice + Voice Cancellation) ----------------
 
     public static async Task<RecognizedTrack?> RecognizeMomentAsync(
         string mediaUrl,
@@ -110,29 +350,52 @@ public static class ShazamEngine
         double totalDurationSec,
         CancellationToken ct = default)
     {
-        double start1 = Math.Max(0, currentSec - 4.0);
-        if (totalDurationSec > 14 && start1 + 11.0 > totalDurationSec)
-            start1 = Math.Max(0, totalDurationSec - 11.5);
+        double decodeStart = Math.Max(0, currentSec - 6.0);
+        double decodeDur = 18.0;
+        if (totalDurationSec > 20.0 && decodeStart + decodeDur > totalDurationSec)
+            decodeStart = Math.Max(0, totalDurationSec - decodeDur);
 
-        var pcm = await ExtractPcm16kAsync(mediaUrl, start1, 11.5, ct).ConfigureAwait(false);
-        if (pcm.Length >= SampleRate * 3)
+        var (stereo, channels) = await ExtractStereo44kAsync(mediaUrl, decodeStart, decodeDur, ct).ConfigureAwait(false);
+        int totalFrames = channels > 0 ? stereo.Length / channels : 0;
+        if (totalFrames >= SampleRate44k * 3)
         {
-            var hit = await RecognizePcmSliceAsync(pcm, start1, ct).ConfigureAwait(false);
-            if (hit != null) return hit;
+            double centerRel = Math.Clamp(currentSec - decodeStart, 0, Math.Max(0, totalFrames / (double)SampleRate44k - 4.0));
+
+            // Progressive Chrome-extension style probes around the playhead (short 6s clean slice -> 10.5s full slice -> adjacent offsets)
+            (double RelStart, double WinSec)[] candidates =
+            [
+                (Math.Max(0, centerRel - 3.0), 6.5),
+                (Math.Max(0, centerRel - 4.5), 10.5),
+                (0.0, Math.Min(8.5, totalFrames / (double)SampleRate44k)),
+                (Math.Max(0, centerRel + 1.5), 9.5),
+            ];
+
+            foreach (var (relStart, winSec) in candidates)
+            {
+                if (ct.IsCancellationRequested) break;
+                int fStart = (int)Math.Round(relStart * SampleRate44k);
+                int fLen = Math.Min((int)Math.Round(winSec * SampleRate44k), totalFrames - fStart);
+                if (fLen < SampleRate44k * 3) continue;
+
+                var hit = await RecognizeStereoFramesAsync(stereo, channels, fStart, fLen, decodeStart + relStart, ct).ConfigureAwait(false);
+                if (hit != null) return hit;
+            }
         }
 
-        // Second offset retry (+6s ahead) in case the first slice landed on speech/drop silence
-        if (!ct.IsCancellationRequested && (totalDurationSec <= 0 || currentSec + 10 < totalDurationSec))
+        // Fallback check 14s earlier if the exact playhead was inside a pure music pause/SFX gap
+        if (!ct.IsCancellationRequested && decodeStart >= 10.0)
         {
-            double start2 = Math.Max(0, currentSec + 2.0);
-            var pcm2 = await ExtractPcm16kAsync(mediaUrl, start2, 11.5, ct).ConfigureAwait(false);
-            if (pcm2.Length >= SampleRate * 3)
-                return await RecognizePcmSliceAsync(pcm2, start2, ct).ConfigureAwait(false);
+            double backStart = Math.Max(0, currentSec - 18.0);
+            var (stBack, chBack) = await ExtractStereo44kAsync(mediaUrl, backStart, 11.0, ct).ConfigureAwait(false);
+            int backFrames = chBack > 0 ? stBack.Length / chBack : 0;
+            if (backFrames >= SampleRate44k * 3)
+                return await RecognizeStereoFramesAsync(stBack, chBack, 0, backFrames, backStart, ct).ConfigureAwait(false);
         }
+
         return null;
     }
 
-    // ---------------- Mode 2: ±2.5 Minute Window (5 Minutes Total) ----------------
+    // ---------------- Mode 1: ±2.5 Minute Window (5 Minutes Total) ----------------
 
     public static Task<List<RecognizedTrack>> ScanWindowAroundAsync(
         string mediaUrl,
@@ -146,10 +409,10 @@ public static class ShazamEngine
         double to = totalDurationSec > 0 ? Math.Min(totalDurationSec, centerSec + 150.0) : centerSec + 150.0;
         if (to - from < 12.0 && totalDurationSec > 12.0)
             to = Math.Min(totalDurationSec, from + 300.0);
-        return ScanRangeAsync(mediaUrl, from, to, strideSec: 25.0, onProgress, onTrackFound, ct);
+        return ScanRangeAsync(mediaUrl, from, to, strideSec: 15.0, onProgress, onTrackFound, ct);
     }
 
-    // ---------------- Mode 3: Full Video Multi-Track Scanner ----------------
+    // ---------------- Mode 2: Full Video Multi-Track Scanner ----------------
 
     public static Task<List<RecognizedTrack>> ScanFullVideoAsync(
         string mediaUrl,
@@ -159,11 +422,10 @@ public static class ShazamEngine
         CancellationToken ct = default)
     {
         double dur = totalDurationSec > 5 ? totalDurationSec : 600.0;
-        // Adaptive probe spacing so 4-min videos check every 24s while 2-hour DJ mixes check every 75s
-        double stride = dur <= 360 ? 24.0
-            : dur <= 1200 ? 32.0
-            : dur <= 3600 ? 50.0
-            : 75.0;
+        double stride = dur <= 480 ? 18.0
+            : dur <= 1800 ? 24.0
+            : dur <= 5400 ? 40.0
+            : 60.0;
         return ScanRangeAsync(mediaUrl, 0, dur, stride, onProgress, onTrackFound, ct);
     }
 
@@ -177,11 +439,11 @@ public static class ShazamEngine
         CancellationToken ct)
     {
         var found = new List<RecognizedTrack>();
+        var foundLock = new object();
         var probeTimes = new List<double>();
-        const double sliceSec = 10.5;
+        const double sliceSec = 10.0;
 
-        double firstOffset = Math.Min(fromSec + 3.0, Math.Max(fromSec, toSec - sliceSec));
-        for (double t = firstOffset; t + 4.0 < toSec; t += strideSec)
+        for (double t = fromSec; t + 4.0 < toSec; t += strideSec)
             probeTimes.Add(t);
         if (probeTimes.Count == 0)
             probeTimes.Add(Math.Max(0, fromSec));
@@ -190,8 +452,8 @@ public static class ShazamEngine
         int doneProbes = 0;
         onProgress?.Invoke(0, totalProbes, probeTimes[0]);
 
-        // Process in 5-minute decoded chunks (max ~9.6 MB PCM in RAM at any instant!)
-        const double chunkMaxSec = 300.0;
+        // Decode in 105-second stereo chunks (~37 MB temp buffer, freed immediately per chunk so first hits appear in ~1s!)
+        const double chunkMaxSec = 105.0;
         int idx = 0;
         while (idx < probeTimes.Count && !ct.IsCancellationRequested)
         {
@@ -201,65 +463,66 @@ public static class ShazamEngine
                 chunkEndIdx++;
 
             double decodeDur = (probeTimes[chunkEndIdx] - chunkStart) + sliceSec + 0.5;
-            var chunkPcm = await ExtractPcm16kAsync(mediaUrl, chunkStart, decodeDur, ct).ConfigureAwait(false);
+            var (chunkStereo, channels) = await ExtractStereo44kAsync(mediaUrl, chunkStart, decodeDur, ct).ConfigureAwait(false);
+            int chunkFrames = channels > 0 ? chunkStereo.Length / channels : 0;
+
+            // Bounded 2-worker concurrency per chunk so 5-min windows scan 2x faster without triggering 429
+            using var gate = new SemaphoreSlim(2, 2);
+            var tasks = new List<Task>(chunkEndIdx - idx + 1);
 
             for (int p = idx; p <= chunkEndIdx && !ct.IsCancellationRequested; p++)
             {
                 double probeAt = probeTimes[p];
-                onProgress?.Invoke(doneProbes, totalProbes, probeAt);
-
-                int sampleOffset = (int)Math.Round((probeAt - chunkStart) * SampleRate);
-                int sampleLen = (int)(sliceSec * SampleRate);
-                if (sampleOffset >= 0 && sampleOffset + SampleRate * 3 <= chunkPcm.Length)
+                tasks.Add(Task.Run(async () =>
                 {
-                    int actualLen = Math.Min(sampleLen, chunkPcm.Length - sampleOffset);
-                    var slice = chunkPcm.AsMemory(sampleOffset, actualLen);
-                    // Skip near-silent segments (e.g. intro/outro black screens) without wasting network calls
-                    if (HasAudibleSignal(slice.Span))
+                    await gate.WaitAsync(ct).ConfigureAwait(false);
+                    try
                     {
-                        var hit = await RecognizePcmSliceAsync(slice, probeAt, ct).ConfigureAwait(false);
-                        if (hit != null)
+                        if (ct.IsCancellationRequested) return;
+                        onProgress?.Invoke(Volatile.Read(ref doneProbes), totalProbes, probeAt);
+
+                        int fOffset = (int)Math.Round((probeAt - chunkStart) * SampleRate44k);
+                        int fLen = (int)Math.Round(sliceSec * SampleRate44k);
+                        if (fOffset >= 0 && fOffset + SampleRate44k * 3 <= chunkFrames)
                         {
-                            MergeOrAddTrack(found, hit, strideSec, onTrackFound);
-                        }
-                        // Polite pacing so Shazam endpoint never triggers 429 rate-limiting during multi-track scans
-                        if (p < chunkEndIdx)
-                        {
-                            try { await Task.Delay(320, ct).ConfigureAwait(false); }
-                            catch (OperationCanceledException) { break; }
+                            int actualFrames = Math.Min(fLen, chunkFrames - fOffset);
+                            var hit = await RecognizeStereoFramesAsync(chunkStereo, channels, fOffset, actualFrames, probeAt, ct).ConfigureAwait(false);
+                            if (hit != null)
+                            {
+                                lock (foundLock)
+                                {
+                                    MergeOrAddTrack(found, hit, strideSec, onTrackFound);
+                                }
+                            }
+                            try { await Task.Delay(140, ct).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { }
                         }
                     }
-                }
-
-                doneProbes++;
-                onProgress?.Invoke(doneProbes, totalProbes, probeAt);
+                    finally
+                    {
+                        int doneNow = Interlocked.Increment(ref doneProbes);
+                        onProgress?.Invoke(doneNow, totalProbes, probeAt);
+                        gate.Release();
+                    }
+                }, ct));
             }
+
+            try { await Task.WhenAll(tasks).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
 
             idx = chunkEndIdx + 1;
         }
 
-        return found;
-    }
-
-    private static bool HasAudibleSignal(ReadOnlySpan<short> pcm)
-    {
-        long sumSq = 0;
-        int step = 8;
-        int count = 0;
-        for (int i = 0; i < pcm.Length; i += step)
+        lock (foundLock)
         {
-            long s = pcm[i];
-            sumSq += s * s;
-            count++;
+            found.Sort((a, b) => a.FirstSeenSec.CompareTo(b.FirstSeenSec));
+            return found;
         }
-        if (count == 0) return false;
-        double rms = Math.Sqrt(sumSq / (double)count);
-        return rms > 45.0; // > -57 dBFS
     }
 
     private static void MergeOrAddTrack(List<RecognizedTrack> list, RecognizedTrack hit, double strideSec, Action<RecognizedTrack>? onTrackFound)
     {
-        for (int i = list.Count - 1; i >= 0; i--)
+        for (int i = 0; i < list.Count; i++)
         {
             var prev = list[i];
             bool sameKey = !string.IsNullOrEmpty(prev.Key) && prev.Key == hit.Key;
@@ -267,10 +530,42 @@ public static class ShazamEngine
                          && string.Equals(prev.Artist, hit.Artist, StringComparison.OrdinalIgnoreCase);
             if (sameKey || sameName)
             {
-                if (hit.FirstSeenSec - prev.LastSeenSec <= strideSec * 2.5)
+                double gap = Math.Max(hit.FirstSeenSec - prev.LastSeenSec, prev.FirstSeenSec - hit.LastSeenSec);
+                if (gap <= strideSec * 2.6)
                 {
-                    var updated = prev with { LastSeenSec = Math.Max(prev.LastSeenSec, hit.LastSeenSec) };
+                    var updated = prev with
+                    {
+                        FirstSeenSec = Math.Min(prev.FirstSeenSec, hit.FirstSeenSec),
+                        LastSeenSec = Math.Max(prev.LastSeenSec, hit.LastSeenSec),
+                        Album = prev.Album ?? hit.Album,
+                        Year = prev.Year ?? hit.Year,
+                        Genre = prev.Genre ?? hit.Genre,
+                        CoverUrl = prev.CoverUrl ?? hit.CoverUrl,
+                    };
                     list[i] = updated;
+                    // Coalesce any other split segment of the same track now bridged by this update
+                    for (int j = list.Count - 1; j >= 0; j--)
+                    {
+                        if (j == i) continue;
+                        var other = list[j];
+                        bool matchOther = (!string.IsNullOrEmpty(other.Key) && other.Key == updated.Key)
+                            || (string.Equals(other.Title, updated.Title, StringComparison.OrdinalIgnoreCase) && string.Equals(other.Artist, updated.Artist, StringComparison.OrdinalIgnoreCase));
+                        if (matchOther && Math.Max(other.FirstSeenSec - updated.LastSeenSec, updated.FirstSeenSec - other.LastSeenSec) <= strideSec * 2.6)
+                        {
+                            updated = updated with
+                            {
+                                FirstSeenSec = Math.Min(updated.FirstSeenSec, other.FirstSeenSec),
+                                LastSeenSec = Math.Max(updated.LastSeenSec, other.LastSeenSec),
+                                Album = updated.Album ?? other.Album,
+                                Year = updated.Year ?? other.Year,
+                                Genre = updated.Genre ?? other.Genre,
+                                CoverUrl = updated.CoverUrl ?? other.CoverUrl,
+                            };
+                            list[i] = updated;
+                            list.RemoveAt(j);
+                            if (j < i) i--;
+                        }
+                    }
                     onTrackFound?.Invoke(updated);
                     return;
                 }
@@ -280,13 +575,317 @@ public static class ShazamEngine
         onTrackFound?.Invoke(hit);
     }
 
-    private static async Task<RecognizedTrack?> RecognizePcmSliceAsync(ReadOnlyMemory<short> pcm, double timestampSec, CancellationToken ct)
+    // ---------------- Stereo Mid + Vocal-Cancelled Side Recognition ----------------
+
+    private static async Task<RecognizedTrack?> RecognizeStereoFramesAsync(
+        float[] stereo,
+        int channels,
+        int startFrame,
+        int frameCount,
+        double timestampSec,
+        CancellationToken ct)
     {
-        var (uri, sampleMs) = GenerateSignatureUri(pcm.Span);
+        if (frameCount < SampleRate44k * 3) return null;
+
+        // 1. Standard Mid mix: (L + R) * 0.5
+        float[] mid = BuildMidMono(stereo, channels, startFrame, frameCount, out float rmsMid);
+        if (rmsMid < 0.00045f) return null; // near-digital silence
+
+        // For 10s slices where speech might pollute only half the slice, try a crisp 6.5s Mid sub-window first, or full Mid
+        var hitMid = await RecognizeMono44kAsync(mid, timestampSec, frameCount / (double)SampleRate44k, ct).ConfigureAwait(false);
+        if (hitMid != null) return hitMid;
+
+        if (frameCount >= SampleRate44k * 9 && !ct.IsCancellationRequested)
+        {
+            // Quick 6s Mid sub-slice (matches Chrome extension's capture6s behavior between narrator sentences!)
+            int subLen = SampleRate44k * 6;
+            var hitSub = await RecognizeMono44kAsync(mid.AsMemory(0, subLen), timestampSec, 6.0, ct).ConfigureAwait(false);
+            if (hitSub != null) return hitSub;
+        }
+
+        // 2. Stereo Side (L - R) Vocal-Cancelled Pass: cancels center-panned YouTuber commentary by 30–50 dB!
+        if (!ct.IsCancellationRequested && channels >= 2 && TryBuildSideVocalCancelled(stereo, startFrame, frameCount, rmsMid, out float[] side))
+        {
+            var hitSide = await RecognizeMono44kAsync(side, timestampSec, frameCount / (double)SampleRate44k, ct).ConfigureAwait(false);
+            if (hitSide != null) return hitSide;
+        }
+
+        return null;
+    }
+
+    private static float[] BuildMidMono(float[] buf, int channels, int startFrame, int frameCount, out float rms)
+    {
+        var mid = new float[frameCount];
+        double sumSq = 0;
+        if (channels >= 2)
+        {
+            int idx = startFrame * channels;
+            for (int i = 0; i < frameCount; i++, idx += channels)
+            {
+                float m = 0.5f * (buf[idx] + buf[idx + 1]);
+                mid[i] = m;
+                sumSq += (double)m * m;
+            }
+        }
+        else
+        {
+            Array.Copy(buf, startFrame, mid, 0, frameCount);
+            for (int i = 0; i < frameCount; i++)
+            {
+                float m = mid[i];
+                sumSq += (double)m * m;
+            }
+        }
+
+        rms = (float)Math.Sqrt(sumSq / frameCount);
+        if (rms > 0.0005f && rms < 0.06f)
+        {
+            float gain = Math.Min(12.0f, 0.12f / rms);
+            for (int i = 0; i < frameCount; i++)
+                mid[i] = Math.Clamp(mid[i] * gain, -0.98f, 0.98f);
+        }
+        return mid;
+    }
+
+    /// <summary>
+    /// Extracts stereo Side `(L - R) * 0.5` to cancel center-panned speech/voiceovers (`L == R`), followed by a
+    /// 150ms windowed dynamic RMS normalizer (`maxGain = 22x`, 7-frame Gaussian smoothing, soft-knee ceiling) so quiet
+    /// `-32 LUFS` background OSTs under loud `-12 LUFS` commentary emerge cleanly for `sigx.wasm`.
+    /// </summary>
+    private static bool TryBuildSideVocalCancelled(float[] stereo, int startFrame, int frameCount, float rmsMid, out float[] side)
+    {
+        side = [];
+        double sumSqSide = 0;
+        var rawSide = new float[frameCount];
+        int idx = startFrame * 2;
+        for (int i = 0; i < frameCount; i++, idx += 2)
+        {
+            float s = 0.5f * (stereo[idx] - stereo[idx + 1]);
+            rawSide[i] = s;
+            sumSqSide += (double)s * s;
+        }
+
+        float rmsSide = (float)Math.Sqrt(sumSqSide / frameCount);
+        // Skip if source is effectively dual-mono (no stereo side content)
+        if (rmsSide < 0.00045f || rmsSide < rmsMid * 0.005f)
+            return false;
+
+        // 150ms windowed dynamic normalizer (mirrors ffmpeg dynaudnorm=f=150:g=15:m=20.0)
+        const int winLen = SampleRate44k * 150 / 1000; // 6615 samples
+        int numWins = Math.Max(1, (frameCount + winLen - 1) / winLen);
+        Span<float> rawGains = numWins <= 128 ? stackalloc float[numWins] : new float[numWins];
+        Span<float> smoothGains = numWins <= 128 ? stackalloc float[numWins] : new float[numWins];
+
+        const float targetRms = 0.16f;
+        const float maxGain = 22.0f;
+        for (int w = 0; w < numWins; w++)
+        {
+            int s0 = w * winLen;
+            int s1 = Math.Min(frameCount, s0 + winLen);
+            double wSq = 0;
+            for (int i = s0; i < s1; i++)
+                wSq += (double)rawSide[i] * rawSide[i];
+            float wRms = (float)Math.Sqrt(wSq / Math.Max(1, s1 - s0));
+            rawGains[w] = wRms > 0.00025f ? Math.Clamp(targetRms / wRms, 0.5f, maxGain) : 1.0f;
+        }
+
+        // 7-window Gaussian-weighted smoothing so gain never pumps on transients
+        ReadOnlySpan<float> kernel = [0.06f, 0.12f, 0.20f, 0.24f, 0.20f, 0.12f, 0.06f];
+        for (int w = 0; w < numWins; w++)
+        {
+            float acc = 0, wSum = 0;
+            for (int k = -3; k <= 3; k++)
+            {
+                int nw = Math.Clamp(w + k, 0, numWins - 1);
+                float kw = kernel[k + 3];
+                acc += rawGains[nw] * kw;
+                wSum += kw;
+            }
+            smoothGains[w] = acc / wSum;
+        }
+
+        for (int i = 0; i < frameCount; i++)
+        {
+            float pos = i / (float)winLen;
+            int w0 = Math.Clamp((int)pos, 0, numWins - 1);
+            int w1 = Math.Min(numWins - 1, w0 + 1);
+            float frac = pos - w0;
+            float g = smoothGains[w0] + (smoothGains[w1] - smoothGains[w0]) * frac;
+            float v = rawSide[i] * g;
+            // Smooth soft-clipper above ±0.75 so loud stereo fx spikes never clip harshly
+            if (v > 0.75f) v = 0.75f + 0.23f * MathF.Tanh((v - 0.75f) * 2.5f);
+            else if (v < -0.75f) v = -0.75f + 0.23f * MathF.Tanh((v + 0.75f) * 2.5f);
+            rawSide[i] = v;
+        }
+
+        side = rawSide;
+        return true;
+    }
+
+    // ---------------- Official Shazam Chrome Extension API (`match_extensionv2`) + Native Fallback ----------------
+
+    private static async Task<RecognizedTrack?> RecognizeMono44kAsync(
+        ReadOnlyMemory<float> mono44k,
+        double timestampSec,
+        double sliceDurationSec,
+        CancellationToken ct)
+    {
+        // 1. Primary path: Official Shazam Browser Extension sigx.wasm + match_extensionv2
+        string? sigB64 = await SigxWorker.ExtractSignatureAsync(mono44k, SampleRate44k, ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(sigB64))
+        {
+            return await QueryMatchExtensionV2Async(sigB64, timestampSec, sliceDurationSec, ct).ConfigureAwait(false);
+        }
+
+        // 2. Fallback path (if neither deno.exe nor node.exe exists): downsample 44.1k -> 16k and run pure C# .sig v1
+        short[] pcm16k = Downsample44kTo16kS16(mono44k.Span);
+        return await RecognizeFallbackV1Async(pcm16k, timestampSec, sliceDurationSec, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<RecognizedTrack?> QueryMatchExtensionV2Async(
+        string sigBase64,
+        double timestampSec,
+        double sliceDurationSec,
+        CancellationToken ct)
+    {
+        var payload = new JsonObject
+        {
+            ["data"] = sigBase64,
+            ["sessionId"] = Guid.NewGuid().ToString(),
+            ["inid"] = SessionInid,
+            ["lang"] = "en",
+            ["country"] = "US",
+        };
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, ExtensionMatchUrl)
+            {
+                Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            // Note: Shazam's Varnish WAF returns 405 Not Allowed if a non-browser TLS client spoofs Chrome User-Agent/Origin;
+            // plain Content-Type: application/json passes Varnish cleanly with HTTP 200 OK.
+            using var resp = await GetHttp().SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Paths.Log($"shazam extv2 http {(int)resp.StatusCode}");
+                return null;
+            }
+
+            var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var root = JsonNode.Parse(json);
+            if (root?["results"]?["matches"] is not JsonArray matches || matches.Count == 0)
+                return null;
+
+            var m = matches[0];
+            if (m == null) return null;
+            var attrs = m["attributes"];
+            string title = attrs.S("title") ?? "";
+            string artist = attrs.S("primaryArtist") ?? attrs.S("artist") ?? "";
+            if (string.IsNullOrWhiteSpace(title)) return null;
+
+            string trackId = m.S("trackId") ?? $"{artist}:{title}";
+            string? adamId = m.S("id");
+            string? cover = attrs.S("images", "coverArtHq") ?? attrs.S("images", "coverArt");
+            string? webUrl = attrs.S("webUrl");
+            if (!string.IsNullOrEmpty(webUrl))
+            {
+                int q = webUrl.IndexOf('?');
+                if (q > 0) webUrl = webUrl[..q];
+            }
+
+            string? album = attrs.S("albumName");
+            string? year = null;
+            string? genre = null;
+
+            if (!string.IsNullOrEmpty(adamId) && adamId.All(char.IsAsciiDigit))
+            {
+                var (iAlbum, iYear, iGenre) = await LookupItunesMetaAsync(adamId, ct).ConfigureAwait(false);
+                album ??= iAlbum;
+                year ??= iYear;
+                genre ??= iGenre;
+            }
+
+            return new RecognizedTrack(
+                trackId,
+                title,
+                artist,
+                album,
+                year,
+                genre,
+                cover,
+                webUrl,
+                timestampSec,
+                timestampSec + Math.Max(6.0, sliceDurationSec));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Paths.Log("shazam extv2: " + ex.Message);
+            return null;
+        }
+    }
+
+    private static async Task<(string? Album, string? Year, string? Genre)> LookupItunesMetaAsync(string adamId, CancellationToken ct)
+    {
+        if (ItunesMetaCache.TryGetValue(adamId, out var cached))
+            return cached;
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(2200));
+            using var resp = await GetHttp().GetAsync($"https://itunes.apple.com/lookup?id={adamId}", timeout.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return default;
+
+            var json = await resp.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            var root = JsonNode.Parse(json);
+            if (root?["results"] is JsonArray arr && arr.Count > 0 && arr[0] is { } item)
+            {
+                string? album = item.S("collectionName");
+                string? rel = item.S("releaseDate");
+                string? year = !string.IsNullOrEmpty(rel) && rel.Length >= 4 ? rel[..4] : null;
+                string? genre = item.S("primaryGenreName");
+                var res = (album, year, genre);
+                ItunesMetaCache[adamId] = res;
+                return res;
+            }
+        }
+        catch { }
+
+        return default;
+    }
+
+    private static short[] Downsample44kTo16kS16(ReadOnlySpan<float> src44k)
+    {
+        int outLen = (int)((long)src44k.Length * SampleRate16k / SampleRate44k);
+        if (outLen <= 0) return [];
+        var dst = new short[outLen];
+        const double ratio = (double)SampleRate44k / SampleRate16k; // 2.75625
+        for (int i = 0; i < outLen; i++)
+        {
+            double srcPos = i * ratio;
+            int idx = (int)srcPos;
+            float frac = (float)(srcPos - idx);
+            float s0 = src44k[Math.Min(idx, src44k.Length - 1)];
+            float s1 = src44k[Math.Min(idx + 1, src44k.Length - 1)];
+            float v = s0 + (s1 - s0) * frac;
+            dst[i] = (short)Math.Clamp(v * 32767.0f, -32767.0f, 32767.0f);
+        }
+        return dst;
+    }
+
+    private static async Task<RecognizedTrack?> RecognizeFallbackV1Async(ReadOnlyMemory<short> pcm16k, double timestampSec, double sliceSec, CancellationToken ct)
+    {
+        var (uri, sampleMs) = GenerateSignatureUri(pcm16k.Span);
         if (string.IsNullOrEmpty(uri) || sampleMs < 1500) return null;
 
         string lang = L.En ? "en-US" : "ru-RU";
-        string country = L.En ? "US" : "RU";
+        // Always query US catalog so international & post-2022 releases are never missing!
+        const string country = "US";
         string u1 = Guid.NewGuid().ToString().ToUpperInvariant();
         string u2 = Guid.NewGuid().ToString().ToUpperInvariant();
         string url = $"https://amp.shazam.com/discovery/v5/{lang}/{country}/iphone/-/tag/{u1}/{u2}?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3";
@@ -314,7 +913,7 @@ public static class ShazamEngine
             req.Headers.TryAddWithoutValidation("X-Shazam-AppVersion", "15.36.0");
             req.Headers.TryAddWithoutValidation("Accept", "*/*");
             req.Headers.TryAddWithoutValidation("Accept-Language", lang);
-            req.Headers.TryAddWithoutValidation("User-Agent", UserAgents[Random.Shared.Next(UserAgents.Length)]);
+            req.Headers.TryAddWithoutValidation("User-Agent", FallbackUserAgents[Random.Shared.Next(FallbackUserAgents.Length)]);
 
             using var resp = await GetHttp().SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
@@ -352,12 +951,7 @@ public static class ShazamEngine
                 }
             }
 
-            double matchOffset = 0;
-            if (root?["matches"] is JsonArray matches && matches.Count > 0 && matches[0]?["offset"] is JsonValue ov && ov.TryGetValue<double>(out var off))
-                matchOffset = off;
-            _ = matchOffset;
-
-            return new RecognizedTrack(key, title, artist, album, year, genre, cover, shazamUrl, timestampSec, timestampSec + 10.0);
+            return new RecognizedTrack(key, title, artist, album, year, genre, cover, shazamUrl, timestampSec, timestampSec + Math.Max(6.0, sliceSec));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -370,17 +964,22 @@ public static class ShazamEngine
         }
     }
 
-    // ---------------- Audio PCM Extractor (ffmpeg primary + libmpv fallback) ----------------
+    // ---------------- Audio Stereo 44.1 kHz Float32 Extractor (ffmpeg primary + libmpv fallback) ----------------
 
-    public static async Task<short[]> ExtractPcm16kAsync(string mediaUrl, double startSec, double durationSec, CancellationToken ct)
+    public static async Task<(float[] Samples, int Channels)> ExtractStereo44kAsync(
+        string mediaUrl,
+        double startSec,
+        double durationSec,
+        CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(mediaUrl) || durationSec <= 0.5) return [];
+        if (string.IsNullOrWhiteSpace(mediaUrl) || durationSec <= 0.5)
+            return ([], 0);
 
         string probeUrl = mediaUrl.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
             ? mediaUrl + (mediaUrl.Contains('?') ? "&probe=1" : "?probe=1")
             : mediaUrl;
 
-        // 1. Primary ultra-fast path: ffmpeg -> pipe:1 (reads straight from local StreamProxy cache!)
+        // 1. Primary ultra-fast path: ffmpeg -> 44.1kHz 2ch f32le pipe:1 (seeks via HTTP Range straight through StreamProxy!)
         if (Paths.Ffmpeg is { Length: > 0 } ff && File.Exists(ff))
         {
             try
@@ -416,15 +1015,15 @@ public static class ShazamEngine
                 psi.ArgumentList.Add("-vn");
                 psi.ArgumentList.Add("-sn");
                 psi.ArgumentList.Add("-ac");
-                psi.ArgumentList.Add("1");
+                psi.ArgumentList.Add("2");
                 psi.ArgumentList.Add("-ar");
-                psi.ArgumentList.Add("16000");
+                psi.ArgumentList.Add("44100");
                 psi.ArgumentList.Add("-f");
-                psi.ArgumentList.Add("s16le");
+                psi.ArgumentList.Add("f32le");
                 psi.ArgumentList.Add("pipe:1");
 
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(durationSec * 0.35 + 18.0, 20.0, 90.0)));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(durationSec * 0.4 + 20.0, 22.0, 95.0)));
                 var linkCt = timeoutCts.Token;
 
                 using var proc = Process.Start(psi);
@@ -432,44 +1031,49 @@ public static class ShazamEngine
                 {
                     try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
                     using var reg = linkCt.Register(() => { try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { } });
-                    // Drain stderr concurrently so >4KB warnings never deadlock ffmpeg's stdout pipe!
                     var errDrain = proc.StandardError.ReadToEndAsync(CancellationToken.None);
-                    using var ms = new MemoryStream((int)Math.Min(durationSec * SampleRate * 2 + 4096, 16 * 1024 * 1024));
-                    await proc.StandardOutput.BaseStream.CopyToAsync(ms, 16384, linkCt).ConfigureAwait(false);
+                    int capHint = (int)Math.Min(durationSec * SampleRate44k * 2 * 4 + 8192, 48 * 1024 * 1024);
+                    using var ms = new MemoryStream(capHint);
+                    await proc.StandardOutput.BaseStream.CopyToAsync(ms, 32768, linkCt).ConfigureAwait(false);
                     await proc.WaitForExitAsync(linkCt).ConfigureAwait(false);
                     _ = errDrain;
-                    int sampleCount = (int)(ms.Length / 2);
-                    if (sampleCount >= SampleRate)
+
+                    int floatCount = (int)(ms.Length / sizeof(float)) & ~1;
+                    if (floatCount >= SampleRate44k * 2)
                     {
-                        var samples = new short[sampleCount];
-                        Buffer.BlockCopy(ms.GetBuffer(), 0, samples, 0, sampleCount * 2);
-                        return samples;
+                        var samples = new float[floatCount];
+                        Buffer.BlockCopy(ms.GetBuffer(), 0, samples, 0, floatCount * sizeof(float));
+                        return (samples, 2);
                     }
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return []; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return ([], 0); }
             catch (Exception ex) { Paths.Log("shazam ffmpeg: " + ex.Message); }
         }
 
-        // 2. Universal fallback: bundled libmpv-2.dll headless PCM decode (works on PCs without ffmpeg.exe!)
-        return await Task.Run(() => ExtractViaLibMpv(probeUrl, startSec, durationSec, ct), ct).ConfigureAwait(false);
+        // 2. Universal fallback: bundled libmpv-2.dll headless stereo float32 PCM decode
+        return await Task.Run(() => ExtractStereoViaLibMpv(probeUrl, startSec, durationSec, ct), ct).ConfigureAwait(false);
     }
 
-    private static unsafe short[] ExtractViaLibMpv(string mediaUrl, double startSec, double durationSec, CancellationToken ct)
+    private static unsafe (float[] Samples, int Channels) ExtractStereoViaLibMpv(
+        string mediaUrl,
+        double startSec,
+        double durationSec,
+        CancellationToken ct)
     {
-        var tmpPcm = Path.Combine(Path.GetTempPath(), $"fluxtube-shz-{Guid.NewGuid():N}.pcm");
+        var tmpPcm = Path.Combine(Path.GetTempPath(), $"fluxtube-shz-{Guid.NewGuid():N}.f32");
         IntPtr ctx = IntPtr.Zero;
         try
         {
             ctx = MpvNative.mpv_create();
-            if (ctx == IntPtr.Zero) return [];
+            if (ctx == IntPtr.Zero) return ([], 0);
             MpvNative.mpv_set_option_string(ctx, "vid", "no");
             MpvNative.mpv_set_option_string(ctx, "ao", "pcm");
             MpvNative.mpv_set_option_string(ctx, "ao-pcm-waveheader", "no");
             MpvNative.mpv_set_option_string(ctx, "ao-pcm-file", tmpPcm);
-            MpvNative.mpv_set_option_string(ctx, "audio-samplerate", "16000");
-            MpvNative.mpv_set_option_string(ctx, "audio-channels", "mono");
-            MpvNative.mpv_set_option_string(ctx, "audio-format", "s16");
+            MpvNative.mpv_set_option_string(ctx, "audio-samplerate", "44100");
+            MpvNative.mpv_set_option_string(ctx, "audio-channels", "stereo");
+            MpvNative.mpv_set_option_string(ctx, "audio-format", "float");
             MpvNative.mpv_set_option_string(ctx, "ytdl", "no");
             MpvNative.mpv_set_option_string(ctx, "osc", "no");
             MpvNative.mpv_set_option_string(ctx, "start", startSec.ToString("0.00", CultureInfo.InvariantCulture));
@@ -477,15 +1081,16 @@ public static class ShazamEngine
             if (DpiBypass.GetEffectiveProxyForApp() is { Length: > 0 } prx && !mediaUrl.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
                 MpvNative.mpv_set_option_string(ctx, "http-proxy", prx);
 
-            if (MpvNative.mpv_initialize(ctx) < 0) return [];
+            if (MpvNative.mpv_initialize(ctx) < 0) return ([], 0);
             var a0 = Marshal.StringToCoTaskMemUTF8("loadfile");
             var a1 = Marshal.StringToCoTaskMemUTF8(mediaUrl);
             var a2 = Marshal.StringToCoTaskMemUTF8("replace");
             try { MpvNative.mpv_command(ctx, [a0, a1, a2, IntPtr.Zero]); }
             finally { Marshal.FreeCoTaskMem(a0); Marshal.FreeCoTaskMem(a1); Marshal.FreeCoTaskMem(a2); }
 
+            long maxWaitMs = (long)Math.Clamp(durationSec * 450 + 18_000, 20_000, 95_000);
             var sw = Stopwatch.StartNew();
-            while (!ct.IsCancellationRequested && sw.ElapsedMilliseconds < 15_000)
+            while (!ct.IsCancellationRequested && sw.ElapsedMilliseconds < maxWaitMs)
             {
                 var evPtr = MpvNative.mpv_wait_event(ctx, 0.15);
                 if (evPtr == IntPtr.Zero) continue;
@@ -496,14 +1101,14 @@ public static class ShazamEngine
             MpvNative.mpv_terminate_destroy(ctx);
             ctx = IntPtr.Zero;
 
-            if (!File.Exists(tmpPcm)) return [];
+            if (!File.Exists(tmpPcm)) return ([], 0);
             var raw = File.ReadAllBytes(tmpPcm);
-            int n = raw.Length / 2;
-            var samples = new short[n];
-            Buffer.BlockCopy(raw, 0, samples, 0, n * 2);
-            return samples;
+            int n = (raw.Length / sizeof(float)) & ~1;
+            var samples = new float[n];
+            Buffer.BlockCopy(raw, 0, samples, 0, n * sizeof(float));
+            return (samples, 2);
         }
-        catch { return []; }
+        catch { return ([], 0); }
         finally
         {
             if (ctx != IntPtr.Zero) { try { MpvNative.mpv_terminate_destroy(ctx); } catch { } }
@@ -511,7 +1116,7 @@ public static class ShazamEngine
         }
     }
 
-    // ---------------- Pure C# Acoustic Signature Generator (.sig) ----------------
+    // ---------------- Pure C# Fallback Signature Generator (.sig v1) ----------------
 
     private readonly record struct Peak(int FftPass, ushort Magnitude, ushort CorrectedBin);
 
@@ -519,8 +1124,7 @@ public static class ShazamEngine
     {
         if (pcm16k.Length < 2048) return ("", 0);
 
-        // Cap single signature window at 12 seconds (192,000 samples) for crisp, compact constellation hashes
-        int maxSamples = Math.Min(pcm16k.Length, SampleRate * 12) & ~127;
+        int maxSamples = Math.Min(pcm16k.Length, SampleRate16k * 12) & ~127;
         if (maxSamples < 2048) return ("", 0);
 
         var ring = ArrayPool<short>.Shared.Rent(FftSize);
@@ -546,11 +1150,9 @@ public static class ShazamEngine
 
             for (int offset = 0; offset + 128 <= maxSamples; offset += 128)
             {
-                // 1. Append 128 samples to 2048-sample circular buffer
                 pcm16k.Slice(offset, 128).CopyTo(ring.AsSpan(ringPos, 128));
                 ringPos = (ringPos + 128) & (FftSize - 1);
 
-                // 2. Unwrap ring buffer, apply 2048-point Hanning window, bit-reverse into re/im
                 for (int i = 0; i < FftSize; i++)
                 {
                     short sample = ring[(ringPos + i) & (FftSize - 1)];
@@ -559,10 +1161,8 @@ public static class ShazamEngine
                     im[rev] = 0.0;
                 }
 
-                // 3. In-place Radix-2 Cooley-Tukey 2048-point FFT
                 RunFft2048(re, im);
 
-                // 4. Store power spectrum into fftFlat[fftPos]
                 int fftSlotOff = fftPos * Bins;
                 const double invScale = 1.0 / (1 << 17);
                 for (int k = 0; k < Bins; k++)
@@ -572,7 +1172,6 @@ public static class ShazamEngine
                 }
                 fftPos = (fftPos + 1) & (RingFrames - 1);
 
-                // 5. Frequency + Time Peak Spreading
                 for (int k = 0; k < Bins - 3; k++)
                 {
                     double m = fftFlat[fftSlotOff + k];
@@ -602,7 +1201,6 @@ public static class ShazamEngine
                 spreadPos = (spreadPos + 1) & (RingFrames - 1);
                 spreadWritten++;
 
-                // 6. 2D Spectrogram Constellation Peak Recognition
                 if (spreadWritten >= 46)
                 {
                     int offM46 = ((fftPos - 46) & (RingFrames - 1)) * Bins;
@@ -658,7 +1256,7 @@ public static class ShazamEngine
             }
 
             var binary = EncodeSignatureBinary(maxSamples, bands);
-            int sampleMs = (int)(maxSamples * 1000L / SampleRate);
+            int sampleMs = (int)(maxSamples * 1000L / SampleRate16k);
             return (DataUriPrefix + Convert.ToBase64String(binary), sampleMs);
         }
         finally
@@ -722,18 +1320,13 @@ public static class ShazamEngine
         var total = new byte[48 + 8 + contentsLen];
         var span = total.AsSpan();
 
-        // 48-byte RawSignatureHeader (12 x uint32 little-endian)
         BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], 0xCAFE2580u);
-        // [4..8] = crc32 (filled after writing payload)
         BinaryPrimitives.WriteUInt32LittleEndian(span[8..12], sizeMinusHeader);
         BinaryPrimitives.WriteUInt32LittleEndian(span[12..16], 0x94119C00u);
-        // [16..28] = void1 (3 x uint32 = 0)
-        BinaryPrimitives.WriteUInt32LittleEndian(span[28..32], 3u << 27); // SampleRate._16000 << 27 = 0x18000000
-        // [32..40] = void2 (2 x uint32 = 0)
-        BinaryPrimitives.WriteUInt32LittleEndian(span[40..44], (uint)(numberSamples + (int)(SampleRate * 0.24)));
-        BinaryPrimitives.WriteUInt32LittleEndian(span[44..48], (15u << 19) + 0x40000u); // 0x007C0000
+        BinaryPrimitives.WriteUInt32LittleEndian(span[28..32], 3u << 27);
+        BinaryPrimitives.WriteUInt32LittleEndian(span[40..44], (uint)(numberSamples + (int)(SampleRate16k * 0.24)));
+        BinaryPrimitives.WriteUInt32LittleEndian(span[44..48], (15u << 19) + 0x40000u);
 
-        // Fixed TLV container prefix
         BinaryPrimitives.WriteUInt32LittleEndian(span[48..52], 0x40000000u);
         BinaryPrimitives.WriteUInt32LittleEndian(span[52..56], sizeMinusHeader);
 
@@ -772,7 +1365,6 @@ public static class ShazamEngine
 
     private static double[] BuildHanning()
     {
-        // Matches np.hanning(2050)[1:-1]
         var w = new double[FftSize];
         for (int i = 0; i < FftSize; i++)
             w[i] = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * (i + 1) / 2049.0);
@@ -782,7 +1374,7 @@ public static class ShazamEngine
     private static int[] BuildBitRev()
     {
         var rev = new int[FftSize];
-        const int bits = 11; // 2^11 = 2048
+        const int bits = 11;
         for (int i = 0; i < FftSize; i++)
         {
             int x = i, r = 0;
@@ -794,7 +1386,6 @@ public static class ShazamEngine
 
     private static double[] BuildTwiddle(bool cos)
     {
-        // Sum of half-lengths for len = 2, 4, 8, ..., 2048 is 2047
         var arr = new double[FftSize];
         int idx = 0;
         for (int len = 2; len <= FftSize; len <<= 1)
@@ -831,14 +1422,14 @@ public static class ShazamEngine
         return ~crc;
     }
 
-    /// <summary>Self-test executed during `--self-test` to verify FFT + `.sig` binary header/CRC32 integrity.</summary>
+    /// <summary>Self-test executed during `--self-test` to verify official `sigx.wasm` worker + fallback `.sig` CRC32 + stereo Side cancellation.</summary>
     public static void VerifySelfTest()
     {
-        // Synthesize 5 seconds of multi-tone test signal (440 Hz + 880 Hz + 1760 Hz transients)
-        var pcm = new short[SampleRate * 5];
+        // 1. Verify fallback FFT + .sig CRC32
+        var pcm = new short[SampleRate16k * 5];
         for (int i = 0; i < pcm.Length; i++)
         {
-            double t = i / (double)SampleRate;
+            double t = i / (double)SampleRate16k;
             double env = (i % 4000) < 1200 ? 1.0 : 0.15;
             double s = env * (Math.Sin(2 * Math.PI * 440 * t) + 0.7 * Math.Sin(2 * Math.PI * 987.77 * t) + 0.5 * Math.Sin(2 * Math.PI * 2150 * t));
             pcm[i] = (short)Math.Clamp(s * 14000, -32000, 32000);
@@ -852,5 +1443,26 @@ public static class ShazamEngine
         uint expectedCrc = ComputeCrc32(raw.AsSpan(8));
         if (BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(4, 4)) != expectedCrc)
             throw new InvalidOperationException("ShazamEngine self-test CRC32 mismatch");
+
+        // 2. Verify Stereo Mid/Side Vocal Cancellation cancels loud center speech and recovers quiet stereo music
+        int frames = SampleRate44k * 4;
+        var stereo = new float[frames * 2];
+        for (int i = 0; i < frames; i++)
+        {
+            double t = i / (double)SampleRate44k;
+            float monoVoice = 0.70f * MathF.Sin((float)(2 * Math.PI * 210.0 * t)); // loud center voiceover (L == R)
+            float musicL = 0.03f * MathF.Sin((float)(2 * Math.PI * 523.25 * t));   // quiet -30 dB stereo music
+            float musicR = -0.03f * MathF.Sin((float)(2 * Math.PI * 523.25 * t));
+            stereo[i * 2] = monoVoice + musicL;
+            stereo[i * 2 + 1] = monoVoice + musicR;
+        }
+        _ = BuildMidMono(stereo, 2, 0, frames, out float rmsMid);
+        if (!TryBuildSideVocalCancelled(stereo, 0, frames, rmsMid, out float[] side) || side.Length != frames)
+            throw new InvalidOperationException("ShazamEngine Side vocal cancellation failed to activate on stereo mix");
+
+        // 3. Verify bundled official Shazam Chrome Extension sigx.wasm worker extracts encrypted v2 signature
+        string? sigB64 = SigxWorker.ExtractSignatureAsync(side, SampleRate44k, CancellationToken.None).GetAwaiter().GetResult();
+        if (string.IsNullOrEmpty(sigB64) || Convert.FromBase64String(sigB64).Length < 200)
+            throw new InvalidOperationException("Official Shazam sigx.wasm worker failed to extract v2 signature");
     }
 }

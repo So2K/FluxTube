@@ -215,7 +215,7 @@ public static class ShazamPanel
                             if (_cts != cts) return;
                             int existingIdx = _tracks.FindIndex(x =>
                                 (x.Key == tr.Key || (string.Equals(x.Title, tr.Title, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Artist, tr.Artist, StringComparison.OrdinalIgnoreCase)))
-                                && Math.Abs(x.FirstSeenSec - tr.FirstSeenSec) < 1.0);
+                                && Math.Max(x.FirstSeenSec - tr.LastSeenSec, tr.FirstSeenSec - x.LastSeenSec) <= 65.0);
                             if (existingIdx >= 0)
                             {
                                 _tracks[existingIdx] = tr;
@@ -316,7 +316,7 @@ public static class ShazamPanel
         Gfx.Icon(Th.Headphones, badgeR, 17, shazamCyan);
 
         Gfx.Draw("FluxShazam", x + 46, y - 1, 18, Th.Text, 700);
-        Gfx.Draw(L.T("Акустическое распознавание треков прямо из видео", "Acoustic track recognition straight from video"), x + 46, y + 20, 12, Th.Sub);
+        Gfx.Draw(L.T("Движок Shazam Web (sigx WASM + подавление голоса диктора)", "Shazam Web Engine (sigx WASM + voiceover suppression)"), x + 46, y + 20, 12, Th.Sub);
 
         if (UI.IconButton(UI.Id("shz:close"), new R(card.Right - 46, y + 2, 32, 32), Th.Close, 12, Th.Sub))
         {
