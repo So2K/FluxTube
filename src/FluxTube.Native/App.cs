@@ -318,8 +318,8 @@ public static unsafe class App
                             double rmsQuiet = qEnd > qStart ? Math.Sqrt(sqQuiet / (double)(qEnd - qStart)) : 0;
                             double rmsLoud = lEnd > lStart ? Math.Sqrt(sqLoud / (double)(lEnd - lStart)) : 0;
                             double ratio = rmsLoud / Math.Max(1.0, rmsQuiet);
-                            // Raw 24kHz input had a 23.75x (27.5 dB) jump; with StableVolume + BassBoost + limiter, quiet is lifted >1900, loud is leveled ~6300, peak <=32600, ratio <3.6x!
-                            dspOk = endReason == 0 && totalSamples > 100000 && rmsQuiet > 1900 && rmsLoud > 3500 && peakAbs <= 32600 && ratio < 3.6;
+                            // Raw 24kHz input had a 23.75x (27.5 dB) jump; non-pumping StableVolume (r=0.32, no c=1) lifts whispers >1400 while keeping healthy loud output (>8000), peak <=32600, ratio <6.5x!
+                            dspOk = endReason == 0 && totalSamples > 100000 && rmsQuiet > 1400 && rmsLoud > 8000 && peakAbs <= 32600 && ratio < 6.5;
                             dspDetail = $"endReason={endReason}, samples={totalSamples}, rmsQuiet={rmsQuiet:F0}, rmsLoud={rmsLoud:F0}, ratio={ratio:F2}x (raw 23.75x), peak={peakAbs}/32767";
                         }
                     }
@@ -332,6 +332,15 @@ public static unsafe class App
                 try { if (File.Exists(tmpPcm)) File.Delete(tmpPcm); } catch { }
             }
             Check("StableVolumeAndNyquistDsp", dspOk, dspDetail);
+
+            // 5b. Audio Purity: VISIONOS xtags=drc=1 rejection + AI auto-dub rejection + Music Mode pure bypass
+            var fakeDrc = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251&xtags=drc%3D1"}""");
+            var fakeClean = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251"}""");
+            var fakeAiDub = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":251,"audioTrack":{"id":"ru.10","isAutoDubbed":true},"url":"https://rr1---sn.googlevideo.com/videoplayback?itag=251&xtags=acont%3Ddubbed-auto%3Alang%3Dru"}""");
+            var musicBypassGraph = AudioDsp.BuildEffectiveFilterGraph(new AppSettings { StableVolume = true, AudioFxEnabled = false }, 100, bypassStableVol: true);
+            bool purityOk = QuickStream.IsDrcFormat(fakeDrc) && !QuickStream.IsDrcFormat(fakeClean)
+                && QuickStream.IsAutoDubbedFormat(fakeAiDub) && musicBypassGraph == "";
+            Check("AudioPurityGuard", purityOk, $"drcXtags={QuickStream.IsDrcFormat(fakeDrc)}, aiDub={QuickStream.IsAutoDubbedFormat(fakeAiDub)}, musicAf='{musicBypassGraph}'");
 
             // 6. Shazam acoustic fingerprint + live recognition
             ShazamEngine.VerifySelfTest();

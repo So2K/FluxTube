@@ -287,6 +287,42 @@ public static class QuickStream
         _ => 0,
     };
 
+    /// <summary>
+    /// Detects YouTube server-side Dynamic Range Compressed ("Stable Volume" DRC) streams across ALL InnerTube clients:
+    /// WEB sets `isDrc: true`, whereas VISIONOS / ANDROID_VR omit `isDrc` and hide `drc=1` inside `url`'s `xtags` query parameter!
+    /// Without this check, DRC streams often report a slightly higher VBR bitrate than the clean master and win `OrderByDescending(bitrate)`.
+    /// </summary>
+    internal static bool IsDrcFormat(JsonNode? f)
+    {
+        if (f == null) return false;
+        if (f["isDrc"] is JsonValue dv && (!dv.TryGetValue<bool>(out var b) || b))
+            return true;
+        var tid = f.S("audioTrack", "id");
+        if (!string.IsNullOrEmpty(tid) && tid.Contains("drc", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var url = f.S("url");
+        if (!string.IsNullOrEmpty(url) &&
+            (url.Contains("drc%3D1", StringComparison.OrdinalIgnoreCase)
+             || url.Contains("drc=1", StringComparison.OrdinalIgnoreCase)
+             || url.Contains("%3Adrc", StringComparison.OrdinalIgnoreCase)
+             || url.Contains(":drc", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Detects YouTube synthetic AI auto-dubbed tracks (`isAutoDubbed: true` / `xtags=acont=dubbed-auto`), which duck the stereo mix
+    /// into a muffled low-bitrate stem. Never auto-select AI dubs via `AudioLanguage` (keep original or real studio human dubs!).
+    /// </summary>
+    internal static bool IsAutoDubbedFormat(JsonNode? f)
+    {
+        if (f == null) return false;
+        if (f.P("audioTrack", "isAutoDubbed") is JsonValue av && av.TryGetValue<bool>(out var autoDub) && autoDub)
+            return true;
+        var url = f.S("url");
+        return !string.IsNullOrEmpty(url) && url.Contains("dubbed-auto", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static void Remember(Client c, string id, JsonNode n)
     {
         if (!c.WholeStream) return; // the other client's links stop after the beginning and it lists no dubs
@@ -298,11 +334,14 @@ public static class QuickStream
         if (n.P("streamingData", "adaptiveFormats") is JsonArray formats)
         {
             // one entry per language: highest-bitrate non-DRC Opus/AAC (774/141/251/140)
-            foreach (var g in formats.Where(f => IsAudio(f) && f?["audioTrack"] != null && f.S("url") != null && f?["isDrc"] == null).GroupBy(f => f.S("audioTrack", "id") ?? ""))
+            foreach (var g in formats.Where(f => IsAudio(f) && f?["audioTrack"] != null && f.S("url") != null && !IsDrcFormat(f)).GroupBy(f => f.S("audioTrack", "id") ?? ""))
             {
                 var best = g.OrderByDescending(AudioRank).ThenByDescending(f => Num(f, "bitrate")).First();
                 var isDef = best.P("audioTrack", "audioIsDefault") is JsonValue dv && dv.TryGetValue<bool>(out var d) && d;
-                x.Audio.Add(new AudioTrack(g.Key, g.Key.Split('.')[0], best.S("audioTrack", "displayName") ?? g.Key, isDef, best.S("url")!));
+                var dispName = best.S("audioTrack", "displayName") ?? g.Key;
+                if (IsAutoDubbedFormat(best) && !dispName.Contains("AI", StringComparison.OrdinalIgnoreCase))
+                    dispName += " [AI]";
+                x.Audio.Add(new AudioTrack(g.Key, g.Key.Split('.')[0], dispName, isDef, best.S("url")!));
             }
             x.Audio.Sort((a, b) => a.IsDefault != b.IsDefault ? (a.IsDefault ? -1 : 1) : string.Compare(a.Name, b.Name, StringComparison.CurrentCulture));
         }
@@ -847,7 +886,10 @@ public static class QuickStream
         var quality = AppSettings.Current.PlayerQuality;
         var cap = previewMaxHeight > 0 ? previewMaxHeight : (int.TryParse(quality, out var q) ? q : 100000);
         // Do not drop formats missing contentLength (StreamProxy probes length via Range 0-0 when needed!)
-        var usable = adaptive.Where(f => f.S("url") != null && f?["isDrc"] == null).ToList();
+        // Strip YouTube's server-side DRC-squashed audio (`isDrc` AND VISIONOS `xtags=drc=1`) whenever clean masters exist.
+        var allWithUrl = adaptive.Where(f => f.S("url") != null).ToList();
+        bool hasCleanAudio = allWithUrl.Any(f => IsAudio(f) && !IsDrcFormat(f));
+        var usable = hasCleanAudio ? allWithUrl.Where(f => !IsDrcFormat(f)).ToList() : allWithUrl;
         List<JsonNode?> videos, audios;
         if (wantV > 0)
         {
@@ -856,7 +898,7 @@ public static class QuickStream
             audios = usable.Where(f => Num(f, "itag") == (wantA > 0 ? wantA : wantV))
                 .OrderByDescending(f =>
                 {
-                    if (!string.IsNullOrEmpty(prefLangExact))
+                    if (!string.IsNullOrEmpty(prefLangExact) && !IsAutoDubbedFormat(f))
                     {
                         var lang = (f.S("audioTrack", "id") ?? "").Split('.')[0];
                         if (lang.Equals(prefLangExact, StringComparison.OrdinalIgnoreCase)
@@ -887,8 +929,10 @@ public static class QuickStream
             List<JsonNode?> preferred = [];
             if (!string.IsNullOrEmpty(prefLang))
             {
+                // Match official studio human dubs or original language, NEVER robotic low-bitrate AI auto-dubs!
                 preferred = allAudio.Where(f =>
                 {
+                    if (IsAutoDubbedFormat(f)) return false;
                     var tid = f.S("audioTrack", "id") ?? "";
                     var lang = tid.Split('.')[0];
                     return lang.Equals(prefLang, StringComparison.OrdinalIgnoreCase)
@@ -896,7 +940,7 @@ public static class QuickStream
                 }).ToList();
             }
             if (preferred.Count == 0)
-                preferred = allAudio.Where(f => f?["audioTrack"] == null || (f.P("audioTrack", "audioIsDefault") is JsonValue dv && dv.TryGetValue<bool>(out var isDef) && isDef)).ToList();
+                preferred = allAudio.Where(f => !IsAutoDubbedFormat(f) && (f?["audioTrack"] == null || (f.P("audioTrack", "audioIsDefault") is JsonValue dv && dv.TryGetValue<bool>(out var isDef) && isDef))).ToList();
             if (preferred.Count == 0) preferred = allAudio;
             audios = preferred
                 .OrderByDescending(AudioRank).ThenByDescending(f => Num(f, "contentLength") > 0 ? 1 : 0).ThenByDescending(f => Num(f, "bitrate"))

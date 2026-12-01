@@ -329,21 +329,22 @@ public static class AudioDsp
     /// IMPORTANT: in FFmpeg `afir`, `dry` is INPUT gain BEFORE convolution (must be `1`, NEVER `0`!),
     /// `wet` is OUTPUT gain (`1`), and `irnorm=-1` preserves our exact unity L2 normalization from ImpulseBank!
     /// </summary>
-    // Empirically calibrated FFmpeg 62.x YouTube-style Stable Volume:
-    // f=75:g=5 -> 0.45s lookahead (was 2.10s), m=15.0 -> +23.5 dB whisper lift, r=0.22 -> -13.9 dBFS YouTube loudness target,
-    // t=0.0005 (-66 dBFS true silence gate prevents room-hiss pumping), b=1 (instant level after seek), alimiter level=0 (no auto-makeup overshoot)
-    private const string StableVolDyn = "dynaudnorm=f=75:g=5:p=0.92:m=15.0:r=0.22:t=0.0005:b=1:c=1";
-    private const string StableVolChain = StableVolDyn + ",alimiter=level_in=1:level_out=1:limit=0.95:attack=5:release=55:level=0";
+    // Smooth, non-pumping speech loudness rider for spoken videos (automatically bypassed in Music Mode & on Lossless FLAC!):
+    // f=125:g=5 (~0.62s Gaussian window), p=0.94 peak ceiling, r=0.32 (-9.9 dBFS natural loudness target so normal speech/music isn't squashed),
+    // NO c=1 (zero transient/kick crest compression!), m=12.0 (+21.5 dB whisper lift), t=0.0005 (-66 dBFS silence gate).
+    private const string StableVolDyn = "dynaudnorm=f=125:g=5:p=0.94:m=12.0:r=0.32:t=0.0005:b=1";
+    private const string StableVolChain = StableVolDyn + ",alimiter=level_in=1:level_out=1:limit=0.96:attack=5:release=55:level=0";
 
-    public static string BuildFilterGraph(AppSettings s)
+    public static string BuildFilterGraph(AppSettings s, bool bypassStableVol = false)
     {
         EnsureEqArray(s);
+        bool useStable = s.StableVolume && !bypassStableVol;
         if (!s.AudioFxEnabled)
         {
-            if (!s.PlayerAudio8D && !s.StableVolume) return "";
-            if (!s.PlayerAudio8D && s.StableVolume) return $"lavfi=[{StableVolChain}]";
+            if (!s.PlayerAudio8D && !useStable) return "";
+            if (!s.PlayerAudio8D && useStable) return $"lavfi=[{StableVolChain}]";
             var ir8d = ImpulseBank.GetImpulsePath("hall");
-            string svPrefix = s.StableVolume ? StableVolChain + "," : "";
+            string svPrefix = useStable ? StableVolChain + "," : "";
             if (ir8d != null)
             {
                 var esc8 = ImpulseBank.EscapeForLavfi(ir8d);
@@ -520,14 +521,14 @@ public static class AudioDsp
             pre.Add("bs2b=profile=jmeier");
         if (s.PlayerAudio8D)
             pre.Add("apulsator=hz=0.14:width=1:amount=0.84");
-        if (s.StableVolume)
+        if (useStable)
             pre.Add(StableVolDyn);
 
         // 12. Post-reverb makeup + Psychoacoustic Mastering Clipper (`apsyclip`) + Lookahead Safety Limiter!
         var post = new List<string>(4);
-        if ((s.FxLimiter || s.StableVolume) && (pre.Count > 0 || rev > 0.01f))
+        if ((s.FxLimiter || useStable) && (pre.Count > 0 || rev > 0.01f))
         {
-            float makeup = s.StableVolume ? 0f : Math.Clamp(preCutDb * 0.68f, 0f, 5.6f);
+            float makeup = useStable ? 0f : Math.Clamp(preCutDb * 0.68f, 0f, 5.6f);
             if (makeup > 0.25f) post.Add($"volume=+{F(makeup)}dB");
             post.Add("apsyclip=level_in=1:level_out=0.96:clip=0.94:adaptive=0.52:iterations=8");
             post.Add("alimiter=level_in=1:level_out=0.96:limit=0.95:attack=4:release=45:level=0");
@@ -571,8 +572,8 @@ public static class AudioDsp
     /// Volume 0..150% is handled natively inside libmpv's 32-bit IEEE float audio pipeline (zero zipper noise,
     /// zero graph rebuilds, zero clicks, zero FLAC freezes — Windows WASAPI 32-bit float mixer handles headroom cleanly).
     /// </summary>
-    public static string BuildEffectiveFilterGraph(AppSettings s, double volumePct)
+    public static string BuildEffectiveFilterGraph(AppSettings s, double volumePct, bool bypassStableVol = false)
     {
-        return BuildFilterGraph(s);
+        return BuildFilterGraph(s, bypassStableVol);
     }
 }

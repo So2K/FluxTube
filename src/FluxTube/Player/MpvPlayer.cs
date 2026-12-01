@@ -299,11 +299,10 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "cache-pause-wait", "0.75");
             Opt(ctx, "demuxer-seekable-cache", "yes");
             Opt(ctx, "volume-max", "150");
-            // Audiophile-grade audio output: native WASAPI 32-bit IEEE float, 32-tap high-precision sinc resampler, zero hidden DRC/ReplayGain
+            // Audiophile-grade audio output: native WASAPI 32-bit IEEE float, 28-bit SoX (libsoxr) mastering resampler, zero hidden DRC/ReplayGain
             Opt(ctx, "ao", "wasapi");
             Opt(ctx, "audio-format", "float");
-            Opt(ctx, "audio-resample-filter-size", "32");
-            Opt(ctx, "audio-resample-cutoff", "0.96");
+            Opt(ctx, "audio-swresample-o", "resampler=soxr:precision=28");
             Opt(ctx, "audio-normalize-downmix", "no");
             Opt(ctx, "replaygain", "no");
             Opt(ctx, "sub-font", "Segoe UI Semibold");
@@ -377,9 +376,10 @@ public sealed class MpvPlayer : IDisposable
             mpv_set_option_string(ctx, "ytdl-raw-options-append", kv);
         // Streams are served to mpv over loopback; StreamProxy handles the upstream proxy.
         mpv_set_option_string(ctx, "http-proxy", "");
-        _lastAppliedAf = AudioDsp.BuildEffectiveFilterGraph(s, vol);
+        bool bypassStable = !VideoEnabled || IsLosslessAudio || s.AudioOnlyMode;
+        _lastAppliedAf = AudioDsp.BuildEffectiveFilterGraph(s, vol, bypassStable);
         mpv_set_option_string(ctx, "af", _lastAppliedAf);
-        bool ex = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && !s.StableVolume;
+        bool ex = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && (!s.StableVolume || bypassStable);
         WasapiExclusiveActive = ex;
         mpv_set_option_string(ctx, "audio-format", ex ? "no" : "float");
         mpv_set_option_string(ctx, "audio-exclusive", ex ? "yes" : "no");
@@ -462,13 +462,14 @@ public sealed class MpvPlayer : IDisposable
         var s = AppSettings.Current;
         var vol = Math.Clamp(Volume, 0, 150);
         Set("volume", vol.ToString("0.#", CultureInfo.InvariantCulture));
-        var af = AudioDsp.BuildEffectiveFilterGraph(s, vol);
+        bool bypassStable = !VideoEnabled || IsLosslessAudio || s.AudioOnlyMode;
+        var af = AudioDsp.BuildEffectiveFilterGraph(s, vol, bypassStable);
         if (af != _lastAppliedAf)
         {
             _lastAppliedAf = af;
             Set("af", af);
         }
-        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && !s.StableVolume;
+        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && (!s.StableVolume || bypassStable);
         if (wantEx != WasapiExclusiveActive)
         {
             WasapiExclusiveActive = wantEx;
@@ -500,11 +501,16 @@ public sealed class MpvPlayer : IDisposable
             Volatile.Write(ref _videoWidth, 0);
             Volatile.Write(ref _videoHeight, 0);
             ClearLiveFrameSample();
-            if (IsReady) Set("vid", "no");
+            if (IsReady)
+            {
+                Set("vid", "no");
+                ApplyAudioDsp(syncSpeed: false);
+            }
             return;
         }
         MarkFrameDirty();
         if (!IsReady) return;
+        ApplyAudioDsp(syncSpeed: false);
         bool wasPaused = Paused;
         double targetPos = Math.Max(0, TimePos);
         int loadGen = Volatile.Read(ref _loadGen);
@@ -1603,10 +1609,14 @@ public sealed class MpvPlayer : IDisposable
                             var next = strPtr != IntPtr.Zero ? (PtrToUtf8(strPtr) ?? "").Trim().ToLowerInvariant() : "";
                             if (next != AudioCodec)
                             {
+                                bool wasLossless = IsLosslessAudio;
                                 AudioCodec = next;
                                 // Clear stale bitrate from previous codec (e.g. YouTube 110 kbps Opus when switching to FLAC)
                                 AudioBitrateKbps = IsLosslessAudio ? ExpectedLosslessBitrateKbps : 0;
-                                Ui(() => { });
+                                if (wasLossless != IsLosslessAudio && AppSettings.Current.StableVolume)
+                                    Ui(() => ApplyAudioDsp(syncSpeed: false));
+                                else
+                                    Ui(() => { });
                             }
                             break;
                         }

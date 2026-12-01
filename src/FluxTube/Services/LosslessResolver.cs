@@ -770,13 +770,22 @@ public static partial class LosslessResolver
                 long len = resp.Content.Headers.ContentRange?.Length ?? resp.Content.Headers.ContentLength ?? 0;
                 var ctMime = resp.Content.Headers.ContentType?.MediaType;
                 string mime = !string.IsNullOrWhiteSpace(ctMime) && ctMime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-                    ? ctMime
+                    ? ctMime.ToLowerInvariant()
                     : "audio/flac";
+                // Reject lossy AAC/MP4/MP3 fallbacks — never label a lossy stream as ULTRA FLAC!
+                if (mime.Contains("mp4") || mime.Contains("aac") || mime.Contains("mpeg") || mime.Contains("webm"))
+                    return null;
                 byte[]? head = null;
                 if (code == 206 || (len > 0 && len <= 256 * 1024))
                 {
                     try { head = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false); }
                     catch { }
+                }
+                if (head is { Length: >= 12 })
+                {
+                    bool isFlac = head[0] == (byte)'f' && head[1] == (byte)'L' && head[2] == (byte)'a' && head[3] == (byte)'C';
+                    bool isWav = head[0] == (byte)'R' && head[1] == (byte)'I' && head[2] == (byte)'F' && head[3] == (byte)'F';
+                    if (!isFlac && !isWav) return null;
                 }
                 int sr = 44_100;
                 if (len > 0 && cand.DurationSec > 0)
