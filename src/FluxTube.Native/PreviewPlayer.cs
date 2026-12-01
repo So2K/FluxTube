@@ -329,6 +329,34 @@ public static class PreviewPlayer
         }
     }
 
+    public static void TrimIfIdle(bool force = false)
+    {
+        if (_disposed) return;
+        if (!force && (_visible || _activeId != null || Environment.TickCount64 - _lastWantedAt < 18_000)) return;
+        IntPtr ctx;
+        Thread? ev;
+        lock (_initLock)
+        {
+            if (!force && (_visible || _activeId != null)) return;
+            ctx = Interlocked.Exchange(ref _ctx, IntPtr.Zero);
+            ev = _eventThread;
+            _eventThread = null;
+        }
+        if (ctx != IntPtr.Zero)
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    mpv_wakeup(ctx);
+                    ev?.Join(500);
+                    mpv_terminate_destroy(ctx);
+                }
+                catch { }
+            });
+        }
+    }
+
     public static void Shutdown()
     {
         _disposed = true;

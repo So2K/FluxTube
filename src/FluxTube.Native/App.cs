@@ -161,7 +161,20 @@ public static unsafe class App
     private static int Run(string[] args)
     {
         if (args.Contains("--test-loopback")) return AudioAnalyzer.SelfTestProcessLoopback();
-        if (args.Contains("--self-test")) return Gfx.RunGpuSelfTest();
+        if (args.Contains("--self-test"))
+        {
+            SimdSearch.VerifySelfTest();
+            ShazamEngine.VerifySelfTest();
+            return Gfx.RunGpuSelfTest();
+        }
+        if (args.Contains("--test-shazam"))
+        {
+            int si = Array.IndexOf(args, "--test-shazam");
+            string path = si + 1 < args.Length ? args[si + 1] : "";
+            var hit = ShazamEngine.RecognizeMomentAsync(path, 35.0, 180.0).GetAwaiter().GetResult();
+            Paths.Log(hit != null ? $"shazam-test OK: {hit.Artist} - {hit.Title} ({hit.Album ?? "-"})" : "shazam-test NONE");
+            return hit != null ? 0 : 2;
+        }
         if (args.Contains("--test-drag-source"))
         {
             int idx = Array.IndexOf(args, "--test-drag-source");
@@ -313,6 +326,31 @@ public static unsafe class App
         W.DwmSetWindowAttribute(Hwnd, 34, &border, 4);
         var margins = new W.MARGINS { L = 0, R = 0, T = 0, B = 1 };
         W.DwmExtendFrameIntoClientArea(Hwnd, &margins);
+    }
+
+    private static long _lastTrimTick;
+    public static void TrimProcessMemory(bool aggressive)
+    {
+        long now = Environment.TickCount64;
+        if (!aggressive && now - Interlocked.Read(ref _lastTrimTick) < 25_000) return;
+        Interlocked.Exchange(ref _lastTrimTick, now);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, aggressive ? GCCollectionMode.Aggressive : GCCollectionMode.Optimized, blocking: aggressive, compacting: aggressive);
+                if (aggressive)
+                {
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                }
+                var proc = W.GetCurrentProcess();
+                W.SetProcessWorkingSetSize(proc, -1, -1);
+                if (aggressive) W.K32EmptyWorkingSet(proc);
+            }
+            catch { }
+        });
     }
 
     private static void Frame()
@@ -471,16 +509,20 @@ public static unsafe class App
                     if ((int)w == 1 /*SIZE_MINIMIZED*/)
                     {
                         PreviewPlayer.HideNow();
+                        PreviewPlayer.TrimIfIdle(force: true);
                         if (Gfx.DC != null)
                         {
                             Gfx.TrimMemory(minimized: true);
                             Images.TrimMemory(minimized: true);
                             MusicArt.Trim(MpvPlayer.Instance.CurrentVideoId);
                         }
-                        ThreadPool.QueueUserWorkItem(_ => GC.Collect(2, GCCollectionMode.Optimized, blocking: false));
+                        bool mediaActive = (MpvPlayer.Instance.HasMedia && !MpvPlayer.Instance.Paused) || BgPlayers.ActiveCount > 0;
+                        if (!mediaActive) W.SetEcoQoS(true);
+                        TrimProcessMemory(aggressive: true);
                     }
                     else if (Gfx.DC != null)
                     {
+                        W.SetEcoQoS(false);
                         Gfx.Resize();
                         // Synchronous present inside WM_SIZE eliminates black resize gutters completely!
                         Frame();

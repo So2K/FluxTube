@@ -456,7 +456,7 @@ public sealed class SettingsPage : IPage
             _proxy = new Edit(L.T("пусто = системный прокси; пример: socks5://127.0.0.1:1080", "empty = system proxy; e.g. socks5://127.0.0.1:1080"));
             _hl = new Edit("ru");
             _gl = new Edit(L.T("по IP", "by IP"));
-            _proxy.Changed = () => { s.Proxy = _proxy.Text.Trim(); Saved(); };
+            _proxy.Changed = () => { s.Proxy = _proxy.Text.Trim(); DpiBypass.ApplyMode(s.DpiBypassMode, interactiveElevation: false); Saved(); };
             _hl.Changed = () => { s.Hl = string.IsNullOrWhiteSpace(_hl.Text) ? "ru" : _hl.Text.Trim(); Saved(); InnerTube.Instance.ResetSession(); };
             _gl.Changed = () => { s.Gl = _gl.Text.Trim().ToUpperInvariant(); Saved(); InnerTube.Instance.ResetSession(); };
         }
@@ -559,15 +559,7 @@ public sealed class SettingsPage : IPage
     private bool Matches(string? a, string? b = null, string? kw = null)
     {
         if (!_searching) return true;
-        for (int i = 0; i < _terms.Length; i++)
-        {
-            var t = _terms[i];
-            bool hit = (a != null && a.Contains(t, StringComparison.OrdinalIgnoreCase))
-                    || (b != null && b.Contains(t, StringComparison.OrdinalIgnoreCase))
-                    || (kw != null && kw.Contains(t, StringComparison.OrdinalIgnoreCase));
-            if (!hit) return false;
-        }
-        return true;
+        return SimdSearch.MatchesTerms(a, b, kw, 0, 0, _terms);
     }
 
     private bool MatchesPillGrid(string title, string hint, (string Key, string Ru, string En)[] items, string? kw)
@@ -576,16 +568,16 @@ public sealed class SettingsPage : IPage
         for (int i = 0; i < _terms.Length; i++)
         {
             var t = _terms[i];
-            bool hit = title.Contains(t, StringComparison.OrdinalIgnoreCase)
-                    || hint.Contains(t, StringComparison.OrdinalIgnoreCase)
-                    || (kw != null && kw.Contains(t, StringComparison.OrdinalIgnoreCase));
+            bool hit = SimdSearch.ContainsFolded(title, t)
+                    || SimdSearch.ContainsFolded(hint, t)
+                    || (kw != null && SimdSearch.ContainsFolded(kw, t));
             if (!hit)
             {
                 for (int j = 0; j < items.Length; j++)
                 {
-                    if (items[j].Ru.Contains(t, StringComparison.OrdinalIgnoreCase)
-                        || items[j].En.Contains(t, StringComparison.OrdinalIgnoreCase)
-                        || items[j].Key.Contains(t, StringComparison.OrdinalIgnoreCase))
+                    if (SimdSearch.ContainsFolded(items[j].Ru, t)
+                        || SimdSearch.ContainsFolded(items[j].En, t)
+                        || SimdSearch.ContainsFolded(items[j].Key, t))
                     {
                         hit = true;
                         break;
@@ -1392,7 +1384,11 @@ public sealed class SettingsPage : IPage
                     AudioStudioPanel.Show();
             }
         }
-        ToggleRow("audio8d", L.T("8D Аудио и реверберация в плеере", "8D Audio & Reverb in player"), s.PlayerAudio8D, v => { s.PlayerAudio8D = v; BgPlayers.ApplyAudioDsp(); }, L.T("Плавный 8D-эффект вращения звука и глубокая реверберация на видео и музыку (включается на лету)", "Smooth 8D spatial orbit and rich hall reverb on video & music (toggles live)"), "8d аудио звук реверберация reverb spatial audio");
+        ToggleRow("stablevol", L.T("Стабильная громкость (как на YouTube)", "Stable Volume (YouTube-style normalizer)"), s.StableVolume,
+            v => { s.StableVolume = v; MpvPlayer.Instance.ApplyAudioDsp(); BgPlayers.ApplyAudioDsp(); },
+            L.T("Мягко подтягивает тихую речь/шёпот и приглушает резкие крики и взрывы без клиппинга", "Smoothly lifts quiet voices and tames sudden loud peaks without clipping"),
+            "стабильная громкость нормализация компрессор выравнивание звук тихий громкий stable volume normalizer compressor");
+        ToggleRow("audio8d", L.T("8D Аудио и реверберация в плеере", "8D Audio & Reverb in player"), s.PlayerAudio8D, v => { s.PlayerAudio8D = v; MpvPlayer.Instance.ApplyAudioDsp(); BgPlayers.ApplyAudioDsp(); }, L.T("Плавный 8D-эффект вращения звука и глубокая реверберация на видео и музыку (включается на лету)", "Smooth 8D spatial orbit and rich hall reverb on video & music (toggles live)"), "8d аудио звук реверберация reverb spatial audio");
         ToggleRow("audioonly", L.T("Режим «Только звук» (волны вместо видео, 0% GPU)", "Audio-only mode (visualizer, 0% GPU)"), s.AudioOnlyMode, _ => Shell.ToggleAudioOnlyMode(), L.T("Полностью отключает декодирование видео и показывает живые аудиоволны поверх обложки", "Disables video decoding completely and renders a live audio visualizer over cover art"), "только звук музыка волны аудио audio only music mode visualizer");
         ToggleRow("scwave", L.T("Кругляшки комментариев на плеере (и волна в музыке)", "SoundCloud comment avatars on player bar (wave in Music Mode)"), s.SoundCloudWave, v => { s.SoundCloudWave = v; Shell.PushPlayerState(); },
             L.T("В видео — аватарки комментариев над полоской плеера; в режиме «Только звук» — волна с отметкой самого громкого момента", "Comment avatars above the video seekbar; in Audio-Only mode, a waveform with the loudest-moment marker"),
@@ -1813,6 +1809,75 @@ public sealed class SettingsPage : IPage
 
     private void DrawCatSystem(AppSettings s)
     {
+        Section(L.T("Интеграции и статус", "Integrations & Presence"));
+        ToggleRow("discordrpc", L.T("Статус активности в Discord (Играет / Слушает FluxTube)", "Discord Rich Presence (Playing / Listening to FluxTube)"),
+            s.DiscordRichPresence,
+            v =>
+            {
+                s.DiscordRichPresence = v;
+                if (!v) DiscordRpc.Shutdown();
+            },
+            L.T("Показывает в профиле Discord название видео или трека, канал, обложку и таймер воспроизведения",
+                "Shows current video/song title, channel, cover art, and live progress in your Discord profile"),
+            "discord дискорд статус играет слушает активность rich presence rpc");
+
+        Section(L.T("Обход блокировок YouTube (DPI)", "YouTube Censorship & DPI Bypass"));
+        (string Key, string Ru, string En)[] dpiModes =
+        [
+            ("off", "Выкл", "Off"),
+            ("zapret2", "🥇 Zapret 2 (winws2)", "🥇 Zapret 2 (winws2)"),
+            ("zapret1", "🥈 Zapret 1 (winws)", "🥈 Zapret 1 (winws)"),
+            ("byedpi", "🥉 ByeDPI (без админа)", "🥉 ByeDPI (no admin)"),
+            ("goodbyedpi", "GoodbyeDPI", "GoodbyeDPI"),
+        ];
+        var dpiTitle = L.T("Движок обхода блокировок", "DPI circumvention engine");
+        var dpiHint = DpiBypass.StatusSummary;
+        if (MatchesPillGrid(dpiTitle, dpiHint, dpiModes, "обход блокировок dpi zapret winws winws2 byedpi goodbyedpi ютуб не открывается"))
+        {
+            EnsureCatHeader();
+            var dpiRow = Row(dpiTitle, dpiHint, 92, 16);
+            if (Visible(dpiRow.Y, dpiRow.H))
+            {
+                float px = dpiRow.X + 14f;
+                float py = dpiRow.Bottom - 40f;
+                for (int i = 0; i < dpiModes.Length; i++)
+                {
+                    var m = dpiModes[i];
+                    var lbl = L.En ? m.En : m.Ru;
+                    bool on = (s.DpiBypassMode ?? "off") == m.Key;
+                    float pw = UI.PillWidth(null, lbl);
+                    if (UI.Pill(UI.Id("set:dpi:" + m.Key), px, py, 30f, null, lbl, out _,
+                        on ? Gfx.Fade(Th.Brand, 0.88f) : Th.A(0.08f), on ? Th.OnBrand : Th.Sub))
+                    {
+                        DpiBypass.ApplyMode(m.Key, interactiveElevation: false);
+                        Saved();
+                        App.Invalidate();
+                    }
+                    px += pw + 6f;
+                }
+
+                // Optional driver launch / stop button on the top-right when a WinDivert mode is selected
+                var curMode = s.DpiBypassMode ?? "off";
+                if (curMode is "zapret2" or "zapret1" or "goodbyedpi")
+                {
+                    bool extRun = DpiBypass.IsExternalRunning();
+                    bool hasBin = File.Exists(DpiBypass.GetExternalExePath(curMode));
+                    string actLbl = DpiBypass.IsInstalling ? L.T("Скачиваю…", "Downloading…")
+                        : extRun ? L.T("Остановить драйвер", "Stop driver")
+                        : hasBin ? L.T("Запустить драйвер (UAC)", "Start driver (UAC)")
+                        : L.T("Скачать и запустить", "Download & Start");
+                    float aw = UI.PillWidth(null, actLbl);
+                    if (UI.Pill(UI.Id("set:dpi:act"), dpiRow.Right - aw - 14f, dpiRow.Y + 10f, 30f, null, actLbl, out _,
+                        extRun ? Gfx.Fade(Th.Warn, 0.22f) : Th.A(0.11f), extRun ? Th.Warn : Th.Text) && !DpiBypass.IsInstalling)
+                    {
+                        if (extRun) { DpiBypass.StopExternalEngine(); App.Invalidate(); }
+                        else _ = Task.Run(async () => { await DpiBypass.LaunchOrInstallExternalAsync(curMode); App.Post(App.Invalidate); });
+                    }
+                }
+            }
+        }
+
+        Section(L.T("Сеть и прокси", "Network & Proxy"));
         ToggleRow("imp", L.T("Отпечаток Chrome при загрузке с других сайтов", "Chrome fingerprint for external sites"), s.Impersonate, v => s.Impersonate = v, L.T("TLS и HTTP/2 как у настоящего браузера (curl_cffi)", "Browser-like TLS and HTTP/2 via curl_cffi"), "chrome отпечаток curl tls http impersonate");
 
         var prTitle = L.T("Прокси", "Proxy");
@@ -1824,9 +1889,11 @@ public sealed class SettingsPage : IPage
         }
         else _proxy?.Hide();
 
-        var route = string.IsNullOrWhiteSpace(s.Proxy)
-            ? YtDlp.EffectiveProxy is null ? L.T("Напрямую", "Direct") : L.T("Системный прокси Windows", "Windows system proxy")
-            : L.T("Прокси FluxTube", "FluxTube proxy");
+        var route = !string.IsNullOrWhiteSpace(s.Proxy)
+            ? L.T("Прокси FluxTube", "FluxTube proxy")
+            : (!string.IsNullOrEmpty(s.DpiBypassMode) && s.DpiBypassMode != "off")
+                ? $"{DpiBypass.ModeLabel(s.DpiBypassMode)} · {DpiBypass.StatusSummary}"
+                : (YtDlp.EffectiveProxy is null ? L.T("Напрямую", "Direct") : L.T("Системный прокси Windows", "Windows system proxy"));
         var rtTitle = L.T("Маршрут YouTube", "YouTube route");
         if (Matches(rtTitle, route, "маршрут прокси сеть route proxy direct"))
         {
@@ -1939,8 +2006,8 @@ public sealed class SettingsPage : IPage
                 _statsAt = UI.Now;
                 using var proc = Process.GetCurrentProcess();
                 _stats = L.T(
-                    $"Кадр {App.LastFrameMs:0.00} мс · память {proc.WorkingSet64 >> 20} МБ · превью на GPU {Images.GpuBytes >> 20} МБ",
-                    $"Frame {App.LastFrameMs:0.00} ms · RAM {proc.WorkingSet64 >> 20} MB · GPU thumbs {Images.GpuBytes >> 20} MB");
+                    $"Кадр {App.LastFrameMs:0.00} мс · память {proc.WorkingSet64 >> 20} МБ · превью на GPU {Images.GpuBytes >> 20} МБ · поиск {SimdSearch.ActiveBackend}",
+                    $"Frame {App.LastFrameMs:0.00} ms · RAM {proc.WorkingSet64 >> 20} MB · GPU thumbs {Images.GpuBytes >> 20} MB · search {SimdSearch.ActiveBackend}");
             }
             if (Visible(_y + 10, 20)) Gfx.Draw(_stats, _x, _y + 10, 12, Th.Dim);
         }

@@ -12,7 +12,7 @@ public static class YtDlp
     {
         get
         {
-            if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) return AppSettings.Current.Proxy.Trim();
+            if (DpiBypass.GetEffectiveProxyForApp() is { Length: > 0 } dpiOrApp) return dpiOrApp;
             try
             {
                 var proxy = WebRequest.GetSystemWebProxy().GetProxy(YouTube);

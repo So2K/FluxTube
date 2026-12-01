@@ -689,6 +689,15 @@ public static class AudioStudioPanel
         MiniToggle("dsp:tape", L.T("Тон=Скорость", "Tape pitch"), s.FxTapePitch, () => { s.FxTapePitch = !s.FxTapePitch; AudioDsp.MarkCustom(s); ApplyNow(syncSpeed: true); });
         MiniToggle("dsp:bs2b", "3D BS2B", s.FxHeadphone3D, () => { s.FxHeadphone3D = !s.FxHeadphone3D; AudioDsp.MarkCustom(s); ApplyNow(); });
         MiniToggle("dsp:8d", "8D", s.PlayerAudio8D, () => { s.PlayerAudio8D = !s.PlayerAudio8D; AudioDsp.MarkCustom(s); ApplyNow(); });
+        MiniToggle("dsp:stablevol", L.T("Стаб. громкость", "Stable Vol"), s.StableVolume, () =>
+        {
+            s.StableVolume = !s.StableVolume;
+            ApplyNow();
+            Shell.Toast(s.StableVolume
+                ? L.T("Стабильная громкость включена (выравнивание речи и пиков)", "Stable Volume ON (speech & peak leveling)")
+                : L.T("Стабильная громкость выключена", "Stable Volume OFF"), s.StableVolume ? 0xFF39E68B : Th.Sub, 1800);
+            App.Invalidate();
+        });
         MiniToggle("dsp:lim", L.T("Лимитер", "Limiter"), s.FxLimiter, () => { s.FxLimiter = !s.FxLimiter; ApplyNow(); });
         MiniToggle("dsp:audioonly", L.T("Только звук", "Audio only"), s.AudioOnlyMode, () => Shell.ToggleAudioOnlyMode());
         MiniToggle("dsp:scwave", L.T("Волна", "Wave"), s.SoundCloudWave, () => { s.SoundCloudWave = !s.SoundCloudWave; s.Save(); Shell.PushPlayerState(); App.Invalidate(); });

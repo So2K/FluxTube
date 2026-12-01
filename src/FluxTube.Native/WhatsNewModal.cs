@@ -17,20 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Максимальная оптимизация полноэкранного режима",
-            "В полноэкранном режиме полностью отключаются все анимации интерфейса, адаптивная подсветка, чтение кадров и фоновая отрисовка Direct2D (0% нагрузки UI на CPU/GPU — все ресурсы отдаются видео).",
-            "Zero-overhead fullscreen mode",
-            "In fullscreen, all UI animations, ambient/adaptive frame sampling, and parent Direct2D redraws are completely paused (0% UI CPU/GPU overhead)."),
+            "Встроенный FluxShazam (момент, окно ±2.5 мин, всё видео)",
+            "Кнопка Shazam в шапке и режиме музыки (Ctrl+S): мгновенно распознаёт трек сейчас, ищет все треки в 5-минутном окне (±2.5 мин) или собирает полный треклист микса/видео с таймкодами.",
+            "Built-in FluxShazam (Now, ±2.5m Window, Full Video)",
+            "Click Shazam in the top bar or Music Stage (Ctrl+S) to identify the current song, scan a 5-minute (±2.5m) window, or extract every track across the entire video."),
         new(
-            "Zero-copy D3D11VA видео без лагов и зависаний в играх",
-            "Перевели аппаратное декодирование на прямой zero-copy d3d11va без копирования кадров через CPU и убрали бесконечный цикл пере-синка watchdog при высокой нагрузке GPU (Unreal Engine / DX12).",
-            "Zero-copy D3D11VA playback without freezes in games",
-            "Switched hardware decoding to zero-copy d3d11va (eliminating GPU->CPU readback stalls under Unreal Engine / DX12 load) and fixed the watchdog exact-seek freeze loop."),
+            "Ультра-диета по памяти (-70% RAM) и AVX2/Bloom поиск",
+            "Потребление приватной памяти снижено с ~430 МБ до ~125 МБ (DXGI Trim, EcoQoS, авто-выгрузка превью), а поиск работает на регистрах AVX2/SSE2 + 64-битном Bloom-фильтре с безопасным фолбэком.",
+            "Hyper-Diet Memory Engine (-70% RAM) & AVX2/Bloom Search",
+            "Private memory cut from ~430 MB to ~125 MB (DXGI Trim, EcoQoS, idle preview unload) with AVX2/SSE2 + 64-bit Bloom search and universal CPU fallback."),
         new(
-            "Полноэкранные бинды и точная перемотка (±5 сек)",
-            "Починили слетающие горячие клавиши (F, стрелки, Пробел, Esc) в полноэкранном режиме на русской и английской раскладках. Стрелки Влево/Вправо теперь точно перематывают на 5 секунд назад и вперёд.",
-            "Reliable fullscreen hotkeys & exact ±5s seeking",
-            "Fixed fullscreen hotkeys (F, arrows, Space, Esc) dropping or ignoring keyboard layout. Left/Right arrows now seek exactly 5 seconds backward and forward."),
+            "Обход блокировок (DPI), Стабильная громкость, Субтитры и Discord",
+            "В Настройках → Сеть и система добавлены Zapret 2, Zapret 1, ByeDPI (без прав админа + DoH) и GoodbyeDPI (по умолчанию выкл) + статус активности в Discord. Починены субтитры и добавлена «Стабильная громкость».",
+            "Selectable DPI Bypass, Stable Volume, Subtitles & Discord RPC",
+            "Added Zapret 2, Zapret 1, zero-admin ByeDPI+DoH, and GoodbyeDPI in Settings (off by default), Discord Rich Presence, YouTube-style Stable Volume, and rock-solid json3 subtitles."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

@@ -2279,6 +2279,17 @@ public static unsafe class Gfx
             DisposeDanceAtlas();
             DropIdleText();
             _glyphCache.Clear();
+            try
+            {
+                _d2dDev?.ClearResources(0);
+                using var dxgi3 = _dev?.QueryInterfaceOrNull<Vortice.DXGI.IDXGIDevice3>();
+                dxgi3?.Trim();
+            }
+            catch { }
+        }
+        else
+        {
+            try { _d2dDev?.ClearResources(1000); } catch { }
         }
     }
 

@@ -60,11 +60,11 @@ public sealed class StreamProxy
 
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
     private readonly ConcurrentDictionary<string, LiveDvrEntry> _dvr = new();
-    private readonly HttpClient _http;
+    private volatile HttpClient _http;
     private TcpListener? _listener;
     private int _port;
 
-    private StreamProxy()
+    private static HttpClient MakeStreamHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
@@ -75,8 +75,15 @@ public sealed class StreamProxy
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
             ConnectTimeout = TimeSpan.FromSeconds(4),
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) { handler.Proxy = new WebProxy(AppSettings.Current.Proxy); handler.UseProxy = true; }
-        _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+        var prx = DpiBypass.GetEffectiveProxyForApp();
+        if (!string.IsNullOrWhiteSpace(prx)) { handler.Proxy = new WebProxy(prx); handler.UseProxy = true; }
+        return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+    }
+
+    private StreamProxy()
+    {
+        _http = MakeStreamHttpClient();
+        DpiBypass.RouteChanged += () => _http = MakeStreamHttpClient();
     }
 
     public void Start()

@@ -239,6 +239,12 @@ public sealed class AppSettings
     public string LastSeenVersion { get; set; } = "";
     /// <summary>Bit-Perfect WASAPI Exclusive mode (bypasses Windows mixer when DSP/8D are off).</summary>
     public bool AudioWasapiExclusive { get; set; } = false;
+    /// <summary>YouTube-style Stable Volume: smooth dynamic loudness normalizer + true-peak lookahead limiter so quiet speech is audible and sudden jumps never blast.</summary>
+    public bool StableVolume { get; set; } = false;
+    /// <summary>Show live playing/watching status in local Discord client via Discord IPC (Rich Presence).</summary>
+    public bool DiscordRichPresence { get; set; } = true;
+    /// <summary>Optional YouTube/network DPI circumvention engine ("off", "zapret2", "zapret1", "byedpi", "goodbyedpi"). Off by default.</summary>
+    public string DpiBypassMode { get; set; } = "off";
     /// <summary>User-saved custom DSP Studio presets.</summary>
     public List<SavedAudioPreset> CustomAudioPresets { get; set; } = [];
     /// <summary>Optional custom sound display names per UI sound slot (normalized WAV copies stored in .fluxtube/sfx).</summary>

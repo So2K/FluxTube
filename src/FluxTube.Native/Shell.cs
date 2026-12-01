@@ -1182,7 +1182,7 @@ public static class Shell
         return false;
     }
 
-    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open;
+    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open;
 
     /// <summary>Closes top-most floating modal/menu when clicking outside it (e.g. on VideoHwnd backdrop). Returns true if consumed.</summary>
     public static bool CloseModalOnOutsideClick()
@@ -1192,6 +1192,7 @@ public static class Shell
         if (SharePanel.Open) { SharePanel.Close(); return true; }
         if (AudioStudioPanel.Open) { AudioStudioPanel.Close(); return true; }
         if (AnalyticsPanel.Open) { AnalyticsPanel.Close(); return true; }
+        if (ShazamPanel.Open) { ShazamPanel.Close(); return true; }
         if (WhatsNewModal.Open) { WhatsNewModal.Close(); return true; }
         if (LoginModal.Open) { LoginModal.Close(); return true; }
         if (ThemeCodeEditor.Open) return true; // never dismiss unsaved code editor on stray click
@@ -1283,6 +1284,7 @@ public static class Shell
     {
         _args = args;
         ThumbPack.Open();
+        if (!App.Test) DpiBypass.InitFromSettings();
         ImpulseBank.PrewarmAllAsync();
         MediaCache.IsActive = BgPlayers.HasVideo;
         ThreadPool.SetMinThreads(4, 2);
@@ -1402,7 +1404,11 @@ public static class Shell
         _wasLoggedIn = CookieStore.IsLoggedIn;
         AccountMenu.LoadCached();
         AccountMenu.Refresh();
-        if (!App.Test) App.After(4000, () => Updater.Check(manual: false));
+        if (!App.Test)
+        {
+            App.After(3800, () => App.TrimProcessMemory(aggressive: false));
+            App.After(4000, () => Updater.Check(manual: false));
+        }
         if (!App.Test && !App.Bench) App.After(650, WhatsNewModal.ShowIfUpdated);
 
         OpenRoot("home");
@@ -2436,6 +2442,25 @@ public static class Shell
             }
             MusicBounce.Pop(tfFx);
 
+            // Shazam button in the top bar whenever media is active (recognizes current track, ±2.5m window, or full video!)
+            if (P.HasMedia)
+            {
+                const string shzLbl = "Shazam";
+                var shzW = UI.PillWidth(null, shzLbl);
+                var shzX = fxBtnX - shzW - 8;
+                if (shzX > _searchBox.Right + 10)
+                {
+                    var shzR = new R(shzX, 9, shzW, 34);
+                    _topHits.Add(shzR);
+                    var tfShz = MusicBounce.Push(shzR, 14, amp: 0.95f);
+                    if (UI.Pill(UI.Id("top:shazam"), shzX, 9, 34, null, shzLbl, out _,
+                        ShazamPanel.Open ? 0xFF0088FF : Th.A(0.08f), ShazamPanel.Open ? 0xFFFFFFFF : Th.Text))
+                        ShazamPanel.Toggle();
+                    MusicBounce.Pop(tfShz);
+                    fxBtnX = shzX;
+                }
+            }
+
             // Analytics sits next to EQ on a video page (moved up from the row under the player); hidden when turned off in settings.
             if (_cur is WatchPage wpAn && AppSettings.Current.AnalyticsEnabled)
             {
@@ -2562,12 +2587,13 @@ public static class Shell
         UI.DrawAutoScrollIndicator();
         UI.Modal = null;
         // Pass 3: only when a frosted-glass modal/overlay is actually open (never on tab hover or opaque popup menu!)
-        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || WhatsNewModal.Open || AccountMenu.Open || DropTarget.IsDragging)
+        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || WhatsNewModal.Open || AccountMenu.Open || ShazamPanel.Open || DropTarget.IsDragging)
             Gfx.CaptureGlassLayer();
         DrawTabPreview();
         ThemeCodeEditor.Draw();
         AudioStudioPanel.Draw();
         AnalyticsPanel.Draw();
+        ShazamPanel.Draw();
         LoginModal.Draw();
         WhatsNewModal.Draw();
         AccountMenu.Draw();
@@ -3252,6 +3278,7 @@ public static class Shell
         {
             if (UI.AutoScrollActive) UI.StopAutoScroll();
             else if (WhatsNewModal.Open) WhatsNewModal.Close();
+            else if (ShazamPanel.Open) ShazamPanel.Close();
             else if (LoginModal.Open) LoginModal.Close();
             else if (AnalyticsPanel.Open) AnalyticsPanel.Close();
             else if (AudioStudioPanel.Open) AudioStudioPanel.Close();
@@ -3264,8 +3291,9 @@ public static class Shell
         }
         if (WhatsNewModal.Open && (vk == W.VK_RETURN || vk == W.VK_SPACE)) { WhatsNewModal.Close(); return true; }
         if (ctrl && !alt && vk == 'E' && !Edit.AnyFocused) { AudioStudioPanel.Toggle(); return true; }
+        if (ctrl && !alt && vk == 'S' && !Edit.AnyFocused) { ShazamPanel.Toggle(); return true; }
         // Block navigation/player hotkeys while an overlay panel is open
-        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open) return false;
+        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
 
         // Global Ctrl+V anywhere outside Edit boxes -> immediately paste link or text into search!
         if (ctrl && !alt && vk == 'V' && !Edit.AnyFocused)
@@ -3545,6 +3573,33 @@ public static class Shell
         {
             Images.TrimMemory(minimized: false);
             MusicArt.Trim(P.CurrentVideoId);
+            PreviewPlayer.TrimIfIdle(force: false);
+        }
+        if (now - UI.LastInput > 30_000)
+        {
+            App.TrimProcessMemory(aggressive: false);
+        }
+
+        // Live Discord Rich Presence sync (0 overhead when disabled in Settings)
+        if (!App.Test)
+        {
+            var curItem = T.Current;
+            if (curItem != null && P.HasMedia)
+            {
+                DiscordRpc.Update(
+                    curItem.VideoId,
+                    curItem.Title,
+                    curItem.Channel,
+                    P.TimePos,
+                    P.Duration,
+                    P.Paused,
+                    P.IsLiveStream || curItem.IsLive,
+                    AppSettings.Current.AudioOnlyMode);
+            }
+            else
+            {
+                DiscordRpc.ClearActivity();
+            }
         }
 
         var stamp = CookieStamp();
@@ -3642,6 +3697,8 @@ public static class Shell
             AudioAnalyzer.Shutdown();
             VinylEngine.Shutdown();
             Sfx.Shutdown();
+            DiscordRpc.Shutdown();
+            DpiBypass.Shutdown();
             BgPlayers.DisposeAll();
             AppSettings.Current.Save();
             P.Dispose();

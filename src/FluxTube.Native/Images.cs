@@ -262,7 +262,7 @@ internal static class Wic
 /// </summary>
 public static partial class Images
 {
-    private const long GpuBudget = 48L * 1024 * 1024; // BC1: ~700+ thumbnails on GPU, fewer evictions during fast scroll
+    private const long GpuBudget = 24L * 1024 * 1024; // BC1: ~380+ HD thumbnails in VRAM with half the memory footprint
     private const int MaxParallel = 8;
     [System.Text.RegularExpressions.GeneratedRegex(@"/vi(?:_webp)?/([A-Za-z0-9_-]{11})/([^/?]+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex YtThumbRx();
@@ -279,7 +279,7 @@ public static partial class Images
     private static long _syncFrame;
     private static bool _bc1Works = true;
     private static HttpClient _http = MakeClient();
-    private static string _httpProxy = AppSettings.Current.Proxy ?? "";
+    private static string _httpProxy = DpiBypass.GetEffectiveProxyForApp() ?? "";
 
     static Images()
     {
@@ -288,7 +288,7 @@ public static partial class Images
 
     private static HttpClient Client()
     {
-        var cur = AppSettings.Current.Proxy ?? "";
+        var cur = DpiBypass.GetEffectiveProxyForApp() ?? "";
         if (cur != _httpProxy)
         {
             _httpProxy = cur;
@@ -307,6 +307,27 @@ public static partial class Images
         _gpuBytes = 0;
     }
 
+    public static unsafe void TrimForSleep(bool releaseAll)
+    {
+        long target = releaseAll ? 0 : (10L * 1024 * 1024);
+        if (_gpuBytes <= target) return;
+        long cutoffFrame = Gfx.Frame - 12;
+        foreach (var (k, img) in _map)
+        {
+            if (!releaseAll && Volatile.Read(ref img.WantedFrame) >= cutoffFrame) continue;
+            if (img.Bmp != null)
+            {
+                img.Bmp.Dispose();
+                img.Bmp = null;
+                _gpuBytes = Math.Max(0, _gpuBytes - img.GpuBytes);
+                img.GpuBytes = 0;
+                if (Volatile.Read(ref img.State) == 2)
+                    Volatile.Write(ref img.State, img.PackGen == ThumbPack.PackGeneration && img.Data != null ? 1 : 4);
+            }
+            if (_gpuBytes <= target) break;
+        }
+    }
+
     public static long GpuBytes => _gpuBytes;
     public static int Count => _map.Count;
     public static int Uploaded;
@@ -322,7 +343,8 @@ public static partial class Images
             PooledConnectionLifetime = TimeSpan.FromMinutes(4),
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) { h.Proxy = new WebProxy(AppSettings.Current.Proxy); h.UseProxy = true; }
+        var prx = DpiBypass.GetEffectiveProxyForApp();
+        if (!string.IsNullOrWhiteSpace(prx)) { h.Proxy = new WebProxy(prx); h.UseProxy = true; }
         var c = new HttpClient(h)
         {
             Timeout = TimeSpan.FromSeconds(12),
@@ -686,7 +708,7 @@ public static partial class Images
     /// <summary>Aggressively trims off-screen GPU bitmaps when minimized or idle (ThumbPack MMF restores them in &lt;1ms).</summary>
     public static void TrimMemory(bool minimized)
     {
-        Evict(minimized ? 6L * 1024 * 1024 : GpuBudget / 2, keepRecentFrames: minimized ? 0 : 120);
+        Evict(minimized ? 0L : GpuBudget / 2, keepRecentFrames: minimized ? -1 : 90);
     }
 
     private static void Evict(long targetBudget, long keepRecentFrames = 2)

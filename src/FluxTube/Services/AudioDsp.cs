@@ -329,22 +329,29 @@ public static class AudioDsp
     /// IMPORTANT: in FFmpeg `afir`, `dry` is INPUT gain BEFORE convolution (must be `1`, NEVER `0`!),
     /// `wet` is OUTPUT gain (`1`), and `irnorm=-1` preserves our exact unity L2 normalization from ImpulseBank!
     /// </summary>
+    // Smooth YouTube-style Stable Volume chain: 175ms RMS window + 11-frame (~1.9s) Gaussian smoothing + up to +14.8 dB quiet-voice lift + brickwall true-peak limiter
+    private const string StableVolChain = "dynaudnorm=f=175:g=11:p=0.93:m=5.5:r=0.45:s=12.0:c=1,alimiter=level_in=1:level_out=0.96:limit=0.95:attack=5:release=55";
+
     public static string BuildFilterGraph(AppSettings s)
     {
         EnsureEqArray(s);
         if (!s.AudioFxEnabled)
         {
-            if (!s.PlayerAudio8D) return "";
+            if (!s.PlayerAudio8D && !s.StableVolume) return "";
+            if (!s.PlayerAudio8D && s.StableVolume) return $"lavfi=[{StableVolChain}]";
             var ir8d = ImpulseBank.GetImpulsePath("hall");
+            string svPrefix = s.StableVolume ? StableVolChain + "," : "";
             if (ir8d != null)
             {
                 var esc8 = ImpulseBank.EscapeForLavfi(ir8d);
-                return $"lavfi=[aformat=channel_layouts=stereo:sample_rates=48000,apulsator=hz=0.14:width=1:amount=0.82,asplit=2[d8][w8];[w8]highpass=f=185:poles=2,adelay=24|24[wp8];amovie='{esc8}',aformat=channel_layouts=stereo:sample_rates=48000[ir8];[wp8][ir8]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m=1.22:c=1[rv8];[d8][rv8]amix=inputs=2:weights=0.92 0.48:normalize=0:duration=first]";
+                return $"lavfi=[aformat=channel_layouts=stereo:sample_rates=48000,{svPrefix}apulsator=hz=0.14:width=1:amount=0.82,asplit=2[d8][w8];[w8]highpass=f=185:poles=2,adelay=24|24[wp8];amovie='{esc8}',aformat=channel_layouts=stereo:sample_rates=48000[ir8];[wp8][ir8]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m=1.22:c=1[rv8];[d8][rv8]amix=inputs=2:weights=0.92 0.48:normalize=0:duration=first]";
             }
-            return "lavfi=[apulsator=hz=0.14:width=1:amount=0.82]";
+            return $"lavfi=[{svPrefix}apulsator=hz=0.14:width=1:amount=0.82]";
         }
 
-        var pre = new List<string>(28);
+        var pre = new List<string>(30);
+        if (s.StableVolume)
+            pre.Add("dynaudnorm=f=175:g=11:p=0.93:m=5.5:r=0.45:s=12.0:c=1");
         float bass = Math.Clamp(s.FxBass, 0f, 100f) / 100f;
         float exc = Math.Clamp(s.FxExciter, 0f, 100f) / 100f;
         float rev = Math.Clamp(s.FxReverb, 0f, 100f) / 100f;

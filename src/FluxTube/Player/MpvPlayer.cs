@@ -286,9 +286,9 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "osd-font", "Segoe UI");
             Opt(ctx, "osd-font-size", "28");
             Opt(ctx, "demuxer-thread", "yes");
-            // 64 MiB held only ~15 s of 4K/1440p VP9/AV1, so the cache ran dry on bitrate spikes: room for the full 30 s readahead
-            Opt(ctx, "demuxer-max-bytes", "160MiB");
-            Opt(ctx, "demuxer-max-back-bytes", "48MiB");
+            // StreamProxy already caches chunks on SSD over 127.0.0.1 loopback (>2 GB/s): 28 MiB forward + 8 MiB back saves ~172 MB of duplicate RAM!
+            Opt(ctx, "demuxer-max-bytes", "28MiB");
+            Opt(ctx, "demuxer-max-back-bytes", "8MiB");
             // Allow dropping non-reference frames during exact HR-seek so 4K/60 seeks snap to exact A/V sync without multi-second stalls
             Opt(ctx, "hr-seek", "yes");
             Opt(ctx, "hr-seek-framedrop", "yes");
@@ -306,19 +306,21 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "audio-resample-cutoff", "0.96");
             Opt(ctx, "audio-normalize-downmix", "no");
             Opt(ctx, "replaygain", "no");
-            Opt(ctx, "sub-font", "Segoe UI");
-            Opt(ctx, "sub-font-size", "40");
-            Opt(ctx, "sub-border-size", "2.2");
+            Opt(ctx, "sub-font", "Segoe UI Semibold");
+            Opt(ctx, "sub-font-size", "38");
+            Opt(ctx, "sub-border-style", "background-box");
+            Opt(ctx, "sub-back-color", "#B408080D");
+            Opt(ctx, "sub-border-size", "4");
             Opt(ctx, "sub-shadow-offset", "0");
-            Opt(ctx, "sub-margin-y", "64");
+            Opt(ctx, "sub-margin-y", "66");
             Opt(ctx, "sub-auto", "no");
             Opt(ctx, "ytdl", "yes");
             Opt(ctx, "script-opts", "ytdl_hook-ytdl_path=" + Paths.YtDlp.Replace('\\', '/') + (ScriptOpts.Length > 0 ? "," + ScriptOpts : ""));
-            Opt(ctx, "demuxer-readahead-secs", "30");
-            Opt(ctx, "stream-buffer-size", "256KiB");
+            Opt(ctx, "demuxer-readahead-secs", "12");
+            Opt(ctx, "stream-buffer-size", "128KiB");
             Opt(ctx, "network-timeout", "12");
             Opt(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
-            Opt(ctx, "vd-lavc-threads", "6");
+            Opt(ctx, "vd-lavc-threads", "4");
             Opt(ctx, "ad-lavc-threads", "2");
             if (Mute) { Opt(ctx, "mute", "yes"); Muted = true; }
             if (Environment.GetEnvironmentVariable("FLUX_MPV_LOG") is { Length: > 0 } logFile) { Opt(ctx, "log-file", logFile); Opt(ctx, "msg-level", "all=v"); }
@@ -617,11 +619,42 @@ public sealed class MpvPlayer : IDisposable
         Command("loadfile", url, "replace", "-1", string.Join(',', opts));
     }
 
+    private string? _attachedSubVideoId;
+    private string? _attachedSubFile;
+
+    public void AttachSubtitle(string videoId, string? filePath, string? title = null, string? lang = null)
+    {
+        if (string.IsNullOrEmpty(filePath))
+        {
+            _attachedSubVideoId = null;
+            _attachedSubFile = null;
+            if (IsReady)
+            {
+                Set("sub-visibility", "no");
+                Set("sid", "no");
+            }
+            return;
+        }
+        var norm = filePath.Replace('\\', '/');
+        _attachedSubVideoId = videoId;
+        _attachedSubFile = norm;
+        if (IsReady && CurrentVideoId == videoId)
+        {
+            Set("sub-visibility", "yes");
+            Command("sub-add", norm, "select", title ?? "Subtitles", lang ?? "");
+        }
+    }
+
     /// <summary>Plays already-resolved googlevideo URLs directly: no yt-dlp on the critical path.</summary>
     public void LoadStream(StreamInfo s, string? title, double startSeconds, bool keepPause = false)
     {
         if (!IsReady) return;
         Interlocked.Increment(ref _loadGen);
+        if (_attachedSubVideoId != s.VideoId)
+        {
+            _attachedSubVideoId = null;
+            _attachedSubFile = null;
+        }
         CurrentUrl = s.Video;
         CurrentAudioUrl = s.Audio ?? s.Video;
         CurrentVideoId = s.VideoId;
@@ -652,6 +685,11 @@ public sealed class MpvPlayer : IDisposable
         if (!s.IsLive)
             opts.Add("start=" + (startSeconds > 0.3 ? startSeconds.ToString("0.00", CultureInfo.InvariantCulture) : "0"));
         if (s.Audio != null) opts.Add("audio-file=" + Escaped(s.Audio));
+        if (_attachedSubVideoId == s.VideoId && !string.IsNullOrEmpty(_attachedSubFile))
+        {
+            Set("sub-visibility", "yes");
+            opts.Add("sub-file=" + Escaped(_attachedSubFile));
+        }
         var t = string.IsNullOrEmpty(title) ? s.Title : title;
         if (!string.IsNullOrEmpty(t)) opts.Add("force-media-title=" + Escaped(t));
         Command("loadfile", s.Video, "replace", "-1", string.Join(',', opts));

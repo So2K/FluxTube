@@ -18,7 +18,7 @@ public sealed class InnerTube
     private sealed record SessionState(JsonObject Context, string ClientVersion, string? VisitorData, string SessionIndex, string? DelegatedSessionId, bool LoggedIn, DateTime BootAt);
 
     private const string Origin = "https://www.youtube.com";
-    private readonly HttpClient _http;
+    private volatile HttpClient _http;
     private volatile SessionState? _session;
     private JsonNode? _bootInitialData;
     private readonly SemaphoreSlim _bootLock = new(1, 1);
@@ -28,7 +28,7 @@ public sealed class InnerTube
 
     public bool LoggedIn => _session?.LoggedIn ?? false;
 
-    private InnerTube()
+    private static HttpClient CreateHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
@@ -37,18 +37,25 @@ public sealed class InnerTube
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             EnableMultipleHttp2Connections = true,
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy))
+        var prx = DpiBypass.GetEffectiveProxyForApp();
+        if (!string.IsNullOrWhiteSpace(prx))
         {
-            handler.Proxy = new WebProxy(AppSettings.Current.Proxy);
+            handler.Proxy = new WebProxy(prx);
             handler.UseProxy = true;
         }
-        _http = new HttpClient(handler)
+        return new HttpClient(handler)
         {
             DefaultRequestVersion = HttpVersion.Version20,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             Timeout = TimeSpan.FromSeconds(25),
         };
+    }
+
+    private InnerTube()
+    {
+        _http = CreateHttpClient();
         CookieStore.Changed += ResetSession;
+        DpiBypass.RouteChanged += () => { _http = CreateHttpClient(); ResetSession(); };
     }
 
     // ---------------- headers ----------------
@@ -332,6 +339,14 @@ public sealed class InnerTube
     /// exact views, publish UTC date, category, monetization signals (adPlacements), full adaptiveFormats capabilities
     /// (max res/FPS/HDR/AV1/VP9/H.264/audio tracks/captions), SEO tags, comments count, chapters, and 100-point Most Replayed heatmap!
     /// </summary>
+    public async Task<JsonNode?> FetchWebPlayerAsync(string videoId, CancellationToken ct = default)
+        => await PostAsync("player", new JsonObject
+        {
+            ["videoId"] = videoId,
+            ["contentCheckOk"] = true,
+            ["racyCheckOk"] = true,
+        }, $"{Origin}/watch?v={videoId}", ct).ConfigureAwait(false);
+
     public async Task<VideoAnalyticsData> VideoAnalyticsAsync(string videoId, CancellationToken ct = default)
     {
         var res = new VideoAnalyticsData { VideoId = videoId };

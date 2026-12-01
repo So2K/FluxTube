@@ -26,7 +26,7 @@ public static class QuickStream
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         "Oculus", "Quest 3", "Android", "12L", 32, WholeStream: false);
 
-    private static readonly HttpClient Http = Make();
+    private static volatile HttpClient Http = Make();
     private static readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();
     private static long _visionBlockedUntil;
     private static long _questBlockedUntil;
@@ -37,6 +37,11 @@ public static class QuickStream
     private static Task<string?>? _visitor;
     private static DateTime _visitorAt;
 
+    static QuickStream()
+    {
+        DpiBypass.RouteChanged += () => { Http = Make(); Invalidate(); };
+    }
+
     private static HttpClient Make()
     {
         var h = new SocketsHttpHandler
@@ -45,8 +50,9 @@ public static class QuickStream
             PooledConnectionLifetime = TimeSpan.FromMinutes(10), PooledConnectionIdleTimeout = TimeSpan.FromMinutes(4), EnableMultipleHttp2Connections = true,
             ConnectTimeout = TimeSpan.FromSeconds(4),
         };
-        if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy)) { h.Proxy = new WebProxy(AppSettings.Current.Proxy); h.UseProxy = true; }
-        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(5), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+        var prx = DpiBypass.GetEffectiveProxyForApp();
+        if (!string.IsNullOrWhiteSpace(prx)) { h.Proxy = new WebProxy(prx); h.UseProxy = true; }
+        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(6), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
 
     /// <summary>Gets the anonymous visitor id and opens the connection ahead of the first click.</summary>
@@ -311,39 +317,143 @@ public static class QuickStream
     /// Downloads one subtitle track (optionally machine-translated by YouTube) and writes it as an .srt file.
     /// YouTube's own formats carry rolling duplicates for automatic captions; plain timed lines are what a player wants.
     /// </summary>
+    /// <summary>Ensures subtitle &amp; dubbed-audio tracks are loaded for videoId (queries VISIONOS first, then falls back to WEB player captions).</summary>
+    public static async Task EnsureExtrasAsync(string videoId)
+    {
+        if (_extras.TryGetValue(videoId, out var existing) && existing.Captions.Count > 0) return;
+        await EnsureSpecAsync(videoId);
+        if (_extras.TryGetValue(videoId, out existing) && existing.Captions.Count > 0) return;
+
+        try
+        {
+            var webNode = await InnerTube.Instance.FetchWebPlayerAsync(videoId);
+            if (webNode != null)
+            {
+                var x = _extras.TryGetValue(videoId, out var prev) ? prev : new Extras { UA = InnerTube.UserAgent };
+                if (webNode.P("captions", "playerCaptionsTracklistRenderer", "captionTracks") is JsonArray caps)
+                {
+                    foreach (var t in caps)
+                    {
+                        if (t.S("baseUrl") is { } url)
+                        {
+                            var lang = t.S("languageCode") ?? "";
+                            bool isAuto = t.S("kind") == "asr";
+                            if (!x.Captions.Any(c => c.Lang == lang && c.Auto == isAuto))
+                                x.Captions.Add(new CaptionTrack(lang, t.P("name").Text() ?? lang, isAuto, url));
+                        }
+                    }
+                }
+                _extras[videoId] = x;
+            }
+        }
+        catch (Exception e) { Paths.Log($"captions web fallback {videoId}: {e.Message}"); }
+    }
+
     public static async Task<string?> CaptionFileAsync(string videoId, Extras x, CaptionTrack t, string? translateTo)
     {
         var dir = Path.Combine(Paths.Data, "subs");
         var file = Path.Combine(dir, $"{videoId}.{t.Lang}{(t.Auto ? ".auto" : "")}{(translateTo != null ? "." + translateTo : "")}.srt");
         if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
 
+        static string WithFmt(string rawUrl, string fmt, string? tlang = null)
+        {
+            var clean = System.Text.RegularExpressions.Regex.Replace(rawUrl, @"([?&])fmt=[^&]*", "$1").Replace("?&", "?").TrimEnd('&', '?');
+            clean = System.Text.RegularExpressions.Regex.Replace(clean, @"([?&])tlang=[^&]*", "$1").Replace("?&", "?").TrimEnd('&', '?');
+            var sep = clean.Contains('?') ? "&" : "?";
+            return clean + sep + "fmt=" + fmt + (tlang != null ? "&tlang=" + Uri.EscapeDataString(tlang) : "");
+        }
+
         async Task<string?> Get(string url)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("User-Agent", x.UA);
-            using var resp = await Http.SendAsync(req);
-            if (resp.IsSuccessStatusCode) return await resp.Content.ReadAsStringAsync();
-            if ((int)resp.StatusCode != 429) Paths.Log($"captions {videoId}: http {(int)resp.StatusCode}");
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.TryAddWithoutValidation("User-Agent", attempt == 0 ? x.UA : InnerTube.UserAgent);
+                    req.Headers.TryAddWithoutValidation("Accept-Language", "ru,en;q=0.9");
+                    var cookie = CookieStore.HeaderFor("www.youtube.com");
+                    if (!string.IsNullOrEmpty(cookie)) req.Headers.TryAddWithoutValidation("Cookie", cookie);
+                    using var resp = await Http.SendAsync(req);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        var body = await resp.Content.ReadAsStringAsync();
+                        if (!string.IsNullOrWhiteSpace(body)) return body;
+                    }
+                    else if ((int)resp.StatusCode != 429)
+                        Paths.Log($"captions {videoId}: http {(int)resp.StatusCode}");
+                }
+                catch { }
+                if (attempt == 0) await Task.Delay(180);
+            }
             return null;
         }
 
         List<(double Start, double End, string Text)>? cues = null;
-        // YouTube's own translation first: it answers only now and then (it wants a token we do not have)
-        if (translateTo != null && await Get(t.Url + "&fmt=srv1&tlang=" + translateTo) is { } done) cues = ParseCues(done);
+
+        // 1. Try YouTube native json3 translated track first (cleanest timing & zero XML entity issues!)
+        if (translateTo != null && await Get(WithFmt(t.Url, "json3", translateTo)) is { } trJson)
+            cues = ParseJson3Cues(trJson);
+        if ((cues == null || cues.Count == 0) && translateTo != null && await Get(WithFmt(t.Url, "srv1", translateTo)) is { } done)
+            cues = ParseCues(done);
+
+        // 2. Fetch source track via json3 -> srv3 -> srv1, then machine-translate if requested
         if (cues == null || cues.Count == 0)
         {
-            var xml = await Get(t.Url + "&fmt=srv1");
-            if (xml == null) return null;
-            cues = ParseCues(xml);
-            if (cues.Count == 0) { Paths.Log($"captions {videoId}: nothing in {xml.Length} chars"); return null; }
+            if (await Get(WithFmt(t.Url, "json3")) is { } j3)
+                cues = ParseJson3Cues(j3);
+            if (cues == null || cues.Count == 0)
+            {
+                var xml = await Get(WithFmt(t.Url, "srv1")) ?? await Get(WithFmt(t.Url, "srv3"));
+                if (xml != null) cues = ParseCues(xml);
+            }
+            if (cues == null || cues.Count == 0)
+            {
+                Paths.Log($"captions {videoId}: empty track ({t.Lang})");
+                return null;
+            }
             if (t.Auto) cues = Merge(cues);
-            if (translateTo != null && !await TranslateAsync(cues, translateTo)) { Paths.Log($"captions {videoId}: translation failed"); return null; }
+            if (translateTo != null && !await TranslateAsync(cues, translateTo))
+            {
+                Paths.Log($"captions {videoId}: translation failed");
+                return null;
+            }
         }
         Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(file, WriteSrt(cues), Encoding.UTF8);
-        // a bounded folder: the oldest files go once there are many
-        try { foreach (var old in new DirectoryInfo(dir).GetFiles("*.srt").OrderByDescending(f => f.LastWriteTimeUtc).Skip(60)) old.Delete(); } catch { }
+        try { foreach (var old in new DirectoryInfo(dir).GetFiles("*.srt").OrderByDescending(f => f.LastWriteTimeUtc).Skip(80)) old.Delete(); } catch { }
         return file;
+    }
+
+    private static List<(double Start, double End, string Text)> ParseJson3Cues(string json)
+    {
+        var cues = new List<(double Start, double End, string Text)>();
+        try
+        {
+            var root = JsonNode.Parse(json);
+            if (root?["events"] is not JsonArray events) return cues;
+            var sb = new StringBuilder();
+            foreach (var ev in events)
+            {
+                if (ev?["segs"] is not JsonArray segs) continue;
+                double tMs = Num(ev, "tStartMs");
+                double dMs = Num(ev, "dDurationMs");
+                if (tMs < 0) continue;
+                sb.Clear();
+                foreach (var s in segs)
+                {
+                    var u = s.S("utf8");
+                    if (!string.IsNullOrEmpty(u)) sb.Append(u);
+                }
+                var text = sb.ToString().Replace("\r", "").Trim();
+                if (text.Length == 0 || text == "\n") continue;
+                double start = tMs / 1000.0;
+                double dur = dMs > 0 ? dMs / 1000.0 : 3.0;
+                cues.Add((start, start + dur, text));
+            }
+        }
+        catch { }
+        return cues;
     }
 
     /// <summary>Automatic captions come two or three words at a time: joined into lines that read (and translate) as phrases.</summary>

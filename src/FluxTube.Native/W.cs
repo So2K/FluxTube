@@ -168,6 +168,34 @@ internal static unsafe partial class W
     [LibraryImport("ole32.dll")] public static partial int DoDragDrop(void* pDataObj, void* pDropSource, uint dwOKEffects, uint* pdwEffect);
     [LibraryImport("ole32.dll")] public static partial void ReleaseStgMedium(void* pmedium);
 
+    [LibraryImport("kernel32.dll")] public static partial nint GetCurrentProcess();
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetProcessWorkingSetSize(nint hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool K32EmptyWorkingSet(nint hProcess);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetProcessInformation(nint hProcess, int ProcessInformationClass, void* ProcessInformation, uint ProcessInformationSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    public static void SetEcoQoS(bool enable)
+    {
+        try
+        {
+            var s = new PROCESS_POWER_THROTTLING_STATE
+            {
+                Version = 1,
+                ControlMask = 1 /*PROCESS_POWER_THROTTLING_EXECUTION_SPEED*/,
+                StateMask = enable ? 1u : 0u,
+            };
+            SetProcessInformation(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, &s, (uint)sizeof(PROCESS_POWER_THROTTLING_STATE));
+        }
+        catch { }
+    }
+
     public static int LoWord(nint l) => (short)(l.ToInt64() & 0xFFFF);
     public static int HiWord(nint l) => (short)((l.ToInt64() >> 16) & 0xFFFF);
     public static bool KeyDown(int vk) => (GetKeyState(vk) & 0x8000) != 0;

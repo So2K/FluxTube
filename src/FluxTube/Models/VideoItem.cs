@@ -32,6 +32,8 @@ public sealed class VideoItem
     private string? _channelMeta;
     public string ChannelMeta => _channelMeta ??= string.IsNullOrEmpty(Meta) ? Channel : $"{Channel} · {Meta}";
     private string? _thumb, _thumbHq, _thumb720;
+    private ulong _searchBloom;
+    public ulong SearchBloom => _searchBloom != 0 ? _searchBloom : (_searchBloom = FluxTube.Services.SimdSearch.ComputeBloom64(Title, Channel));
     public bool HasDuration => !string.IsNullOrEmpty(Duration) || IsLive;
     public string DurationBadge => IsLive ? "LIVE" : Duration;
 }

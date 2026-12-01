@@ -532,11 +532,17 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
     {
         _need ??= Needs(arg ?? "");
         if (_need.Length == 0) return true;
-        var hay = (v.Title + " " + v.Channel).ToLowerInvariant();
+        ulong vBloom = v.SearchBloom;
         int hit = 0;
         foreach (var words in _need)
+        {
             foreach (var w in words)
-                if (hay.Contains(w)) { hit++; break; }
+            {
+                ulong wb = SimdSearch.ComputeBloom64(w);
+                if (vBloom != 0 && (vBloom & wb) != wb) continue;
+                if (SimdSearch.ContainsFolded(v.Title, w) || SimdSearch.ContainsFolded(v.Channel, w)) { hit++; break; }
+            }
+        }
         // one or two words: every one of them; longer questions: most of them
         var need = _need.Length <= 2 ? _need.Length : (int)MathF.Ceiling(_need.Length * 0.6f);
         return hit >= need;
@@ -2438,6 +2444,16 @@ public sealed class WatchPage : IPage
             MusicBounce.Pop(tfDj);
             topRx -= 7;
 
+            const string msShzLbl = "Shazam";
+            var msShzW = UI.PillWidth(null, msShzLbl);
+            topRx -= msShzW;
+            var tfShz = MusicBounce.Push(new R(topRx, topY, msShzW, 30), 12, amp: 0.92f, textSafe: true);
+            if (UI.Pill(UI.Id("ms:shazam", _infoScroll), topRx, topY, 30, null, msShzLbl, out _,
+                ShazamPanel.Open ? 0xFF0088FF : darkPill, 0xFFFFFFFF))
+                App.Post(() => ShazamPanel.Toggle());
+            MusicBounce.Pop(tfShz);
+            topRx -= 7;
+
             // 4-State Shake Mode Cycler (Выкл / Мин / Средн / Макс)
             string shakeLvl = !sOpt.MusicBassShake ? "off" : (sOpt.MusicShakeLevel ?? "med");
             var shLbl = shakeLvl switch
@@ -3788,13 +3804,14 @@ public sealed class WatchPage : IPage
         var id = Video.VideoId;
         if (PlaybackTracker.Instance.IsLocal) { Shell.Toast(L.T("У скачанного файла дорожки те, что в нём сохранены", "Local file uses its embedded tracks")); return; }
         var x = QuickStream.ExtrasOf(id);
-        if (x == null)
+        if (x == null || x.Captions.Count == 0)
         {
             Shell.Toast(L.T("Загружаю список дорожек…", "Loading track list…"), null, 1500);
-            _ = QuickStream.EnsureSpecAsync(id).ContinueWith(_ => App.Post(() =>
+            _ = QuickStream.EnsureExtrasAsync(id).ContinueWith(_ => App.Post(() =>
             {
                 if (Shell.Current != this) return;
-                if (QuickStream.ExtrasOf(id) != null) TracksMenu();
+                var loaded = QuickStream.ExtrasOf(id);
+                if (loaded != null) Menus.Popup(TrackItems(loaded));
                 else Shell.Toast(L.T("Список субтитров не загрузился", "Could not load subtitles list"), Th.Warn);
             }));
             return;
@@ -3842,7 +3859,7 @@ public sealed class WatchPage : IPage
         if (t == null)
         {
             _subKey = "";
-            p.Command("set", "sid", "no");
+            p.AttachSubtitle("", null);
             Shell.PushPlayerState();
             return;
         }
@@ -3867,7 +3884,9 @@ public sealed class WatchPage : IPage
                 if (file == null) { Shell.Toast(translateTo != null ? L.T("Перевод субтитров не получился, попробуйте ещё раз", "Subtitle translation failed, try again") : L.T("Субтитры не загрузились", "Failed to load subtitles"), Th.Warn); return; }
                 _subKey = key;
                 var trName = translateTo != null ? TranslateTo.First(l => l.Code == translateTo) : default;
-                p.Command("sub-add", file.Replace('\\', '/'), "cached", translateTo != null ? L.T("Перевод: " + trName.Ru, "Translated: " + trName.En) : t.Name, translateTo ?? t.Lang);
+                var subTitle = translateTo != null ? L.T("Перевод: " + trName.Ru, "Translated: " + trName.En) : t.Name;
+                p.AttachSubtitle(id, file, subTitle, translateTo ?? t.Lang);
+                Shell.Toast(L.T("Субтитры: ", "Subtitles: ") + subTitle, 0xFF39E68B, 1600);
                 Shell.PushPlayerState();
             });
         });
@@ -3928,6 +3947,15 @@ public sealed class WatchPage : IPage
             new(L.T("Широкий экран (Кинотеатр)", "Theater mode"), ToggleTheater, check: s.TheaterMode, icon: Th.Theater, shortcut: "T"),
             new(L.T("Картинка в картинке (PiP)", "Picture-in-Picture"), () => App.Post(Pip.Toggle), check: Pip.Active, icon: "\uE8A7"),
             new(L.T("Видео в бит", "Video beat"), Shell.ToggleVideoBeatShake, check: s.VideoBeatShake, icon: Th.Headphones),
+            new(L.T("Стабильная громкость", "Stable Volume"), () =>
+            {
+                s.StableVolume = !s.StableVolume;
+                s.SaveAsync();
+                MpvPlayer.Instance.ApplyAudioDsp();
+                BgPlayers.ApplyAudioDsp();
+                Shell.Toast(s.StableVolume ? L.T("Стабильная громкость включена", "Stable Volume ON") : L.T("Стабильная громкость выключена", "Stable Volume OFF"), s.StableVolume ? 0xFF39E68B : Th.Sub, 1700);
+            }, check: s.StableVolume, icon: Th.Headphones),
+            new(L.T("Shazam: распознать музыку…", "Shazam: recognize music…"), () => App.Post(() => ShazamPanel.Show(0)), icon: Th.Search, shortcut: "Ctrl+S"),
             MenuItem.Sep,
             new(L.T("Поделиться…", "Share…"), OpenShare, icon: Th.Share),
             new(L.T("Копировать ссылку с текущего момента", "Copy link at current time"), () => Cards.Copy(SharePanel.LinkFor(Video.VideoId, MpvPlayer.Instance.TimePos)), icon: Th.Link, shortcut: "Ctrl+Shift+C"),
