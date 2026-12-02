@@ -660,7 +660,7 @@ public sealed class SettingsPage : IPage
         _y += 30;
     }
 
-    private R Row(string label, string? hint = null, float h = 50, float reserveRight = 250)
+    private R Row(string label, string? hint = null, float h = 50, float reserveRight = 250, int hintLines = 1)
     {
         var r = new R(_x, _y, _w, h);
         if (Visible(_y, h))
@@ -668,7 +668,7 @@ public sealed class SettingsPage : IPage
             Gfx.FillFrosted(r, Th.Card, 10, opacity: 0.46f, border: true);
             float maxTextW = MathF.Max(120, _w - reserveRight);
             var t = Gfx.Draw(label, _x + 16, _y + (hint == null ? (h - 19) / 2 : 8), 14, Th.Text, 400, maxTextW);
-            if (hint != null) Gfx.Draw(hint, _x + 16, _y + 8 + t.H + 1, 12, Th.Sub, 400, maxTextW);
+            if (hint != null) Gfx.Draw(hint, _x + 16, _y + 8 + t.H + 1, 12, Th.Sub, 400, maxTextW, hintLines);
         }
         _y += h + 6;
         return r;
@@ -2049,7 +2049,7 @@ public sealed class SettingsPage : IPage
         if (Matches(stDiskTitle, stDiskVal, "статистика диск кэш место размер очистить cache disk data clear"))
         {
             EnsureCatHeader();
-            var dr = Row(stDiskTitle, stDiskVal, 54, 160);
+            var dr = Row(stDiskTitle, stDiskVal, 82, 160, hintLines: 3);
             if (Visible(dr.Y, dr.H))
             {
                 var clrLbl = AppStats.IsClearing ? L.T("Очищаю…", "Clearing…") : L.T("Очистить кэш", "Clear cache");

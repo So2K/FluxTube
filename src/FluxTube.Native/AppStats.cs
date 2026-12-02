@@ -27,6 +27,8 @@ internal static class AppStats
     private static long _lastDiskTick;
     public static long CacheBytes { get; private set; }
     public static long DataBytes { get; private set; }
+    public static long DataLogicalBytes { get; private set; }
+    public static int DiskSkipped { get; private set; }
     public static bool DiskReady { get; private set; }
 
     private static volatile bool _ghLoading;
@@ -72,7 +74,8 @@ internal static class AppStats
                     }
                 }
                 CacheBytes = DirSize(Path.Combine(Paths.Data, "media")) + DirSize(Paths.YtCache);
-                DataBytes = DirSize(Paths.Data);
+                var disk = MeasureDirectory(Paths.Data);
+                DataBytes = disk.Allocated; DataLogicalBytes = disk.Logical; DiskSkipped = disk.Skipped;
                 DiskReady = true;
                 string freedStr = FmtSize(freed);
                 App.Post(() =>
@@ -115,8 +118,8 @@ internal static class AppStats
         }
         catch { }
 
-        // Lazy one-time background scan of disk cache & GitHub community stats when Settings is viewed
-        if (!DiskReady && !_diskScanning && now - _lastDiskTick > 30_000)
+        // Disk use changes while the app is running; keep counting off the UI thread.
+        if (!_diskScanning && now - _lastDiskTick > 30_000)
             RefreshDiskAsync();
         if (!GhLoaded && !_ghLoading && now - _lastGhTick > 60_000)
             _ = RefreshGitHubAsync();
@@ -138,13 +141,15 @@ internal static class AppStats
             try
             {
                 CacheBytes = DirSize(Path.Combine(Paths.Data, "media")) + DirSize(Paths.YtCache);
-                DataBytes = DirSize(Paths.Data);
+                var disk = MeasureDirectory(Paths.Data);
+                DataBytes = disk.Allocated; DataLogicalBytes = disk.Logical; DiskSkipped = disk.Skipped;
                 DiskReady = true;
             }
             catch { }
             finally
             {
                 _diskScanning = false;
+                _lastDiskTick = Environment.TickCount64;
                 App.Post(App.Invalidate);
             }
         });
@@ -162,18 +167,32 @@ internal static class AppStats
     }
 
     private static long DirSize(string? path)
+        => MeasureDirectory(path).Allocated;
+
+    internal static (long Logical, long Allocated, int Skipped) MeasureDirectory(string? path)
     {
-        if (string.IsNullOrEmpty(path) || !Directory.Exists(path)) return 0;
-        long total = 0;
-        try
+        if (string.IsNullOrEmpty(path) || !Directory.Exists(path)) return (0, 0, 0);
+        long logical = 0, allocated = 0; int skipped = 0;
+        var pending = new Stack<string>(); pending.Push(path);
+        while (pending.TryPop(out var directory))
         {
-            foreach (var f in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            try
             {
-                try { total += RealDiskSize(f); } catch { }
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    try
+                    {
+                        var attributes = File.GetAttributes(entry);
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) { skipped++; continue; }
+                        if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
+                        else { logical += new FileInfo(entry).Length; allocated += RealDiskSize(entry); }
+                    }
+                    catch { skipped++; }
+                }
             }
+            catch { skipped++; }
         }
-        catch { }
-        return total;
+        return (logical, allocated, skipped);
     }
 
     private static string FmtSize(long bytes)
@@ -263,7 +282,10 @@ internal static class AppStats
         if (!DiskReady) return L.T("Подсчёт размера кэша…", "Calculating cache size…");
         string cacheStr = FmtSize(CacheBytes);
         string totalStr = FmtSize(DataBytes);
-        return L.T($"Медиа-кэш: {cacheStr} · Всего на диске (.fluxtube): {totalStr}", $"Media cache: {cacheStr} · Total on disk (.fluxtube): {totalStr}");
+        string logicalStr = FmtSize(DataLogicalBytes);
+        string partial = DiskSkipped > 0 ? L.T(" · неполный подсчёт", " · incomplete count") : "";
+        return L.T($"Размер файлов (.fluxtube): {logicalStr}\nЗанято на диске: {totalStr}\nМедиа-кэш на диске: {cacheStr}",
+                   $"File size (.fluxtube): {logicalStr}\nAllocated on disk: {totalStr}\nMedia cache on disk: {cacheStr}") + partial;
     }
 
     public static string CommunitySummary()
