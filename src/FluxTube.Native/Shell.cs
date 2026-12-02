@@ -1368,6 +1368,7 @@ public static class Shell
                 }
             };
             GameMode.Start();
+            BrowserYouTubeInterceptor.Start();
         }
         if (AppSettings.Current.AudioFxEnabled && AppSettings.Current.FxReverb > 0)
             ImpulseBank.PrewarmAllAsync();
@@ -2216,6 +2217,45 @@ public static class Shell
         else OpenSearch(q);
     }
 
+    /// <summary>Handles a YouTube URL automatically intercepted from any browser window.</summary>
+    public static void HandleBrowserInterceptUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        if (W.IsIconic(App.Hwnd)) W.ShowWindow(App.Hwnd, W.SW_SHOWNORMAL);
+        W.SetForegroundWindow(App.Hwnd);
+
+        // Video, Shorts ID, Playlist, Channel, or @handle -> open directly
+        if (ExtractYouTubeId(url) != null
+            || System.Text.RegularExpressions.Regex.IsMatch(url, @"[?&]list=[A-Za-z0-9_-]{10,}")
+            || System.Text.RegularExpressions.Regex.IsMatch(url, @"youtube\.com/(?:channel/UC|@[A-Za-z0-9_.-]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            HandleDropped(url, newTab: false, backgroundTab: false);
+            Toast(L.T("Открыто из браузера", "Opened from browser"), Th.Brand, 2000);
+            return;
+        }
+
+        // YouTube Search results -> open in FluxTube Search
+        var sm = System.Text.RegularExpressions.Regex.Match(url, @"[?&]search_query=([^&]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (sm.Success)
+        {
+            var sq = Uri.UnescapeDataString(sm.Groups[1].Value.Replace('+', ' ')).Trim();
+            if (sq.Length > 0)
+            {
+                _search.Text = sq;
+                OpenSearch(sq);
+                Toast(L.T("Поиск открыт из браузера", "Search opened from browser"), Th.Brand, 2000);
+                return;
+            }
+        }
+
+        // YouTube Shorts feed or Home
+        if (url.Contains("/shorts", StringComparison.OrdinalIgnoreCase))
+            OpenRoot("shorts");
+        else
+            OpenRoot("home");
+        Toast(L.T("YouTube открыт в FluxTube", "YouTube opened in FluxTube"), Th.Brand, 2000);
+    }
+
     private static void DrawDropOverlay(float w, float h)
     {
         if (!DropTarget.IsDragging) return;
@@ -2455,7 +2495,8 @@ public static class Shell
         MusicStageRect = default;
         bool onActivePlayingWatch = CurrentTabOwnsMainPlayer && _cur is WatchPage wpCur && wpCur.Video.VideoId == cur?.VideoId;
         bool stagePlaying = onActivePlayingWatch && P.HasMedia && !P.Paused && !P.Muted && P.Volume > 0 && !App.Test;
-        bool shakeEnabled = AppSettings.Current.MusicBassShake && AppSettings.Current.MusicShakeLevel != "off";
+        bool overdriveVol = P.Volume >= 295;
+        bool shakeEnabled = (AppSettings.Current.MusicBassShake && AppSettings.Current.MusicShakeLevel != "off") || overdriveVol;
         bool musicBounceOn = AppSettings.Current.AudioOnlyMode && shakeEnabled && stagePlaying;
         MusicBounce.Update(musicBounceOn, (float)UI.Dt);
         MusicStageEffects.Update(AppSettings.Current.AudioOnlyMode && AppSettings.Current.MusicImpactEffects && stagePlaying);
@@ -3891,6 +3932,7 @@ public static class Shell
             Sfx.Shutdown();
             DiscordRpc.Shutdown();
             GameMode.Stop();
+            BrowserYouTubeInterceptor.Stop();
             DpiBypass.Shutdown();
             ShazamEngine.Shutdown();
             BgPlayers.DisposeAll();

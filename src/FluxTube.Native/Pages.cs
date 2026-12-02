@@ -2442,79 +2442,46 @@ public sealed class WatchPage : IPage
                 MusicBounce.Pop(tfViz);
             }
 
-            // 3. Top Controls Row (dark frosted pills laid right-to-left, zero overlap!)
-            float topRx = video.Right - 16;
+            // 3. Compact Top Controls Row (only 3 sleek pills: [⋯ Сцена] [🎧 EQ] [▷ Видео] — 70% less clutter!)
+            float topRx = video.Right - 14;
             float topY = video.Y + 12;
             uint darkPill = Gfx.Fade(0xFF101018, 0.72f);
 
-            var showVidLbl = L.T("Показать видео", "Show video");
+            var showVidLbl = L.T("Видео", "Video");
             var showVidW = UI.PillWidth(Th.Play, showVidLbl);
             topRx -= showVidW;
-            var tfVid = MusicBounce.Push(new R(topRx, topY, showVidW, 30), 26, amp: 0.85f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:vid", _infoScroll), topRx, topY, 30, Th.Play, showVidLbl, out _, darkPill, 0xFFFFFFFF))
+            var tfVid = MusicBounce.Push(new R(topRx, topY, showVidW, 28), 26, amp: 0.85f, textSafe: true);
+            if (UI.Pill(UI.Id("ms:vid", _infoScroll), topRx, topY, 28, Th.Play, showVidLbl, out _, darkPill, 0xFFFFFFFF))
                 App.Post(Shell.ToggleAudioOnlyMode);
             MusicBounce.Pop(tfVid);
-            topRx -= 7;
-
-            var eqW = UI.PillWidth(Th.Headphones, "EQ / FX");
-            topRx -= eqW;
-            var tfEq = MusicBounce.Push(new R(topRx, topY, eqW, 30), 21, amp: 0.90f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:eq", _infoScroll), topRx, topY, 30, Th.Headphones, "EQ / FX", out _,
-                sOpt.AudioFxEnabled ? Th.Brand : darkPill, sOpt.AudioFxEnabled ? Th.OnBrand : 0xFFFFFFFF))
-                App.Post(AudioStudioPanel.Toggle);
-            MusicBounce.Pop(tfEq);
-            topRx -= 7;
+            topRx -= 6;
 
             bool djOn = AudioStudioPanel.IsDjFxActive(sOpt);
-            var djLbl = "DJ";
-            var djW = UI.PillWidth("\uE958", djLbl);
-            topRx -= djW;
-            var tfDj = MusicBounce.Push(new R(topRx, topY, djW, 30), 16, amp: 0.95f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:dj", _infoScroll), topRx, topY, 30, "\uE958", djLbl, out _,
-                djOn ? Th.Brand : darkPill, djOn ? Th.OnBrand : 0xFFFFFFFF))
-                App.Post(AudioStudioPanel.ShowDj);
-            MusicBounce.Pop(tfDj);
-            topRx -= 7;
+            bool eqActive = sOpt.AudioFxEnabled || djOn;
+            var eqW = UI.PillWidth(Th.Headphones, "EQ");
+            topRx -= eqW;
+            var eqR = new R(topRx, topY, eqW, 28);
+            var tfEq = MusicBounce.Push(eqR, 21, amp: 0.90f, textSafe: true);
+            if (UI.Pill(UI.Id("ms:eq", _infoScroll), topRx, topY, 28, Th.Headphones, "EQ", out _,
+                eqActive ? Th.Brand : darkPill, eqActive ? Th.OnBrand : 0xFFFFFFFF))
+                App.Post(AudioStudioPanel.Toggle);
+            if (UI.RightClick(eqR)) App.Post(AudioStudioPanel.ShowDj);
+            MusicBounce.Pop(tfEq);
+            topRx -= 6;
 
-            const string msShzLbl = "Shazam";
-            var msShzW = UI.PillWidth(null, msShzLbl);
-            topRx -= msShzW;
-            var tfShz = MusicBounce.Push(new R(topRx, topY, msShzW, 30), 12, amp: 0.92f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:shazam", _infoScroll), topRx, topY, 30, null, msShzLbl, out _,
-                ShazamPanel.Open ? 0xFF0088FF : darkPill, 0xFFFFFFFF))
-                App.Post(() => ShazamPanel.Toggle());
-            MusicBounce.Pop(tfShz);
-            topRx -= 7;
-
-            // 4-State Shake Mode Cycler (Выкл / Мин / Средн / Макс)
             string shakeLvl = !sOpt.MusicBassShake ? "off" : (sOpt.MusicShakeLevel ?? "med");
-            var shLbl = shakeLvl switch
-            {
-                "off" => L.T("Тряска: Выкл", "Shake: Off"),
-                "low" => L.T("Тряска: Мин", "Shake: Min"),
-                "high" => L.T("Тряска: Макс", "Shake: Max"),
-                _ => L.T("Тряска: Средн", "Shake: Med"),
-            };
-            var shW = UI.PillWidth(null, shLbl);
-            topRx -= shW;
-            var tfSh = MusicBounce.Push(new R(topRx, topY, shW, 30), 11, amp: 0.95f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:shake", _infoScroll), topRx, topY, 30, null, shLbl, out _,
-                shakeLvl != "off" ? Th.Brand : darkPill, shakeLvl != "off" ? Th.OnBrand : 0xFFFFFFFF))
-            {
-                string next = shakeLvl switch { "off" => "low", "low" => "med", "med" => "high", _ => "off" };
-                sOpt.MusicShakeLevel = next;
-                sOpt.MusicBassShake = next != "off";
-                sOpt.Save();
-                App.Invalidate();
-            }
-            MusicBounce.Pop(tfSh);
-            topRx -= 7;
-
             string fxMode = !sOpt.MusicImpactEffects ? "off" : (sOpt.MusicStageEffect ?? "fluid");
             (string Key, string Ru, string En)[] fxPresets =
             [
                 ("fluid", "Флюид", "Fluid"),
                 ("fluid_sparks", "Флюид+Искры", "Fluid+Sparks"),
+                ("shockwave", "Ударная волна", "Beat Shockwave"),
+                ("cybergrid", "Киберсетка", "Cyber Grid"),
+                ("pulse_rings", "Импульс", "Pulse Rings"),
+                ("synthwave", "Синтвейв", "Synthwave"),
+                ("kaleid", "Калейдоскоп", "Kaleidoscope"),
+                ("plasma", "Плазма", "Plasma"),
+                ("physarum", "Нейросеть", "Neural Web"),
                 ("drift", "Дрифт", "Drift Car"),
                 ("milkdrop", "Милкдроп", "MilkDrop"),
                 ("tunnel", "Гипертуннель", "Point Tunnel"),
@@ -2522,26 +2489,29 @@ public sealed class WatchPage : IPage
                 ("ferro", "Ферро", "Ferro"),
                 ("fire", "Огонь", "Fire"),
                 ("xpbd_cloth", "Шёлк XPBD", "XPBD Silk"),
-                ("off", "Эффект: Выкл", "FX: Off"),
+                ("off", "Выкл", "Off"),
             ];
             int fxIdx = Array.FindIndex(fxPresets, p => string.Equals(p.Key, fxMode, StringComparison.OrdinalIgnoreCase));
             if (fxIdx < 0) fxIdx = 0;
-            var impLbl = L.T(fxPresets[fxIdx].Ru, fxPresets[fxIdx].En);
-            var impW = UI.PillWidth(null, impLbl);
-            topRx -= impW;
-            var impR = new R(topRx, topY, impW, 30);
-            var tfImp = MusicBounce.Push(impR, 7, amp: 0.90f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:impact", _infoScroll), topRx, topY, 30, null, impLbl, out _,
-                fxMode != "off" ? Th.Brand : darkPill, fxMode != "off" ? Th.OnBrand : 0xFFFFFFFF))
+            bool centerLayout = string.Equals(sOpt.MusicStageLayout, "center", StringComparison.OrdinalIgnoreCase);
+
+            // Dedicated FX pill: LMB cycles next effect, RMB opens full effect picker!
+            var fxLbl = L.T(fxPresets[fxIdx].Ru, fxPresets[fxIdx].En);
+            bool fxOn = fxPresets[fxIdx].Key != "off";
+            var fxW = UI.PillWidth(null, fxLbl);
+            topRx -= fxW;
+            var fxR = new R(topRx, topY, fxW, 28);
+            var tfFx = MusicBounce.Push(fxR, 16, amp: 0.90f, textSafe: true);
+            if (UI.Pill(UI.Id("ms:fx", _infoScroll), topRx, topY, 28, null, fxLbl, out _,
+                fxOn ? Gfx.Fade(0xFFFFFFFF, 0.86f) : darkPill, fxOn ? 0xFF0E0E14 : 0xFFFFFFFF))
             {
-                int nextIdx = (fxIdx + 1) % fxPresets.Length;
-                sOpt.MusicStageEffect = fxPresets[nextIdx].Key;
-                sOpt.MusicImpactEffects = fxPresets[nextIdx].Key != "off";
+                var next = fxPresets[(fxIdx + 1) % fxPresets.Length];
+                sOpt.MusicStageEffect = next.Key;
+                sOpt.MusicImpactEffects = next.Key != "off";
                 sOpt.SaveAsync();
-                Shell.Toast(L.T($"Эффект: {fxPresets[nextIdx].Ru}", $"FX: {fxPresets[nextIdx].En}"), Th.Brand, 1200);
                 App.Invalidate();
             }
-            if (UI.RightClick(impR))
+            if (UI.RightClick(fxR))
             {
                 Menus.Popup(fxPresets.Select((p, i) => new MenuItem(L.T(p.Ru, p.En), () =>
                 {
@@ -2551,48 +2521,54 @@ public sealed class WatchPage : IPage
                     App.Invalidate();
                 }, null, i == fxIdx)).ToList());
             }
-            MusicBounce.Pop(tfImp);
-            topRx -= 7;
+            MusicBounce.Pop(tfFx);
+            topRx -= 6;
 
-            var visLbl = L.T("Визуал: ", "Visual: ") + AudioStudioPanel.CurrentVisualizerName(sOpt);
-            var visW = UI.PillWidth(null, visLbl);
-            topRx -= visW;
-            var tfVis = MusicBounce.Push(new R(topRx, topY, visW, 30), 5, amp: 0.85f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:visstyle", _infoScroll), topRx, topY, 30, null, visLbl, out _,
-                sOpt.VisualizerStyle != "off" ? Gfx.Fade(Th.Brand, 0.28f) : darkPill, 0xFFFFFFFF))
-                AudioStudioPanel.CycleVisualizerStyle(sOpt);
-            MusicBounce.Pop(tfVis);
-            topRx -= 7;
-
-            bool centerLayout = string.Equals(sOpt.MusicStageLayout, "center", StringComparison.OrdinalIgnoreCase);
-            if (!fullArtMode)
+            var stageW = UI.PillWidth(Th.More, null);
+            topRx -= stageW;
+            var tfStage = MusicBounce.Push(new R(topRx, topY, stageW, 28), 12, amp: 0.90f, textSafe: true);
+            if (UI.Pill(UI.Id("ms:more", _infoScroll), topRx, topY, 28, Th.More, null, out _, darkPill, 0xFFFFFFFF))
             {
-                var layLbl = centerLayout ? L.T("Центр", "Center") : L.T("Слева", "Left");
-                var layW = UI.PillWidth(null, layLbl);
-                topRx -= layW;
-                var tfLay = MusicBounce.Push(new R(topRx, topY, layW, 30), 4, amp: 0.85f, textSafe: true);
-                if (UI.Pill(UI.Id("ms:layout", _infoScroll), topRx, topY, 30, null, layLbl, out _, darkPill, 0xFFFFFFFF))
+                var menu = new List<MenuItem>
                 {
-                    sOpt.MusicStageLayout = centerLayout ? "left" : "center";
-                    sOpt.SaveAsync();
-                    App.Invalidate();
+                    new("Shazam", () => App.Post(() => ShazamPanel.Toggle()), null, ShazamPanel.Open),
+                    new(L.T("DJ Пульт", "DJ Deck"), () => App.Post(AudioStudioPanel.ShowDj), null, djOn),
+                    new(L.T($"Визуал: {AudioStudioPanel.CurrentVisualizerName(sOpt)}", $"Visual: {AudioStudioPanel.CurrentVisualizerName(sOpt)}"),
+                        () => AudioStudioPanel.CycleVisualizerStyle(sOpt)),
+                    new(L.T($"Эффект: {fxPresets[fxIdx].Ru}", $"FX: {fxPresets[fxIdx].En}"), null,
+                        fxPresets.Select((p, i) => new MenuItem(L.T(p.Ru, p.En), () =>
+                        {
+                            sOpt.MusicStageEffect = p.Key;
+                            sOpt.MusicImpactEffects = p.Key != "off";
+                            sOpt.SaveAsync();
+                            App.Invalidate();
+                        }, null, i == fxIdx)).ToList()),
+                    new(L.T("Тряска", "Bass Shake"), null, new List<MenuItem>
+                    {
+                        new(L.T("Выкл", "Off"), () => { sOpt.MusicShakeLevel = "off"; sOpt.MusicBassShake = false; sOpt.Save(); App.Invalidate(); }, null, shakeLvl == "off"),
+                        new(L.T("Мин", "Min"), () => { sOpt.MusicShakeLevel = "low"; sOpt.MusicBassShake = true; sOpt.Save(); App.Invalidate(); }, null, shakeLvl == "low"),
+                        new(L.T("Средн", "Med"), () => { sOpt.MusicShakeLevel = "med"; sOpt.MusicBassShake = true; sOpt.Save(); App.Invalidate(); }, null, shakeLvl == "med"),
+                        new(L.T("Макс", "Max"), () => { sOpt.MusicShakeLevel = "high"; sOpt.MusicBassShake = true; sOpt.Save(); App.Invalidate(); }, null, shakeLvl == "high"),
+                    }),
+                    new(fullArtMode ? L.T("Вид: Карточка", "View: Card") : L.T("Вид: На весь фон", "View: Full Art"), () =>
+                    {
+                        sOpt.MusicStageBg = fullArtMode ? "hero" : "full";
+                        sOpt.Save();
+                        App.Invalidate();
+                    }, null, fullArtMode),
+                };
+                if (!fullArtMode)
+                {
+                    menu.Add(new(centerLayout ? L.T("Обложка: Слева", "Cover: Left") : L.T("Обложка: По центру", "Cover: Center"), () =>
+                    {
+                        sOpt.MusicStageLayout = centerLayout ? "left" : "center";
+                        sOpt.SaveAsync();
+                        App.Invalidate();
+                    }, null, centerLayout));
                 }
-                MusicBounce.Pop(tfLay);
-                topRx -= 7;
+                Menus.Popup(menu);
             }
-
-            var bgLbl = fullArtMode ? L.T("Карточка", "Card") : L.T("На весь фон", "Full Art");
-            var bgW = UI.PillWidth(null, bgLbl);
-            topRx -= bgW;
-            var tfBg = MusicBounce.Push(new R(topRx, topY, bgW, 30), 3, amp: 0.85f, textSafe: true);
-            if (UI.Pill(UI.Id("ms:bgmode", _infoScroll), topRx, topY, 30, null, bgLbl, out _,
-                fullArtMode ? Th.Brand : darkPill, fullArtMode ? Th.OnBrand : 0xFFFFFFFF))
-            {
-                sOpt.MusicStageBg = fullArtMode ? "hero" : "full";
-                sOpt.Save();
-                App.Invalidate();
-            }
-            MusicBounce.Pop(tfBg);
+            MusicBounce.Pop(tfStage);
 
             float maxChipW = topRx - (video.X + 26);
             if (maxChipW > 90)

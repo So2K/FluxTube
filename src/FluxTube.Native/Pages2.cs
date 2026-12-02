@@ -1946,6 +1946,13 @@ public sealed class SettingsPage : IPage
                 ? L.T($"Активен для игры: {GameMode.ActiveGameName} (видео приостановлено, звук играет)", $"Active for game: {GameMode.ActiveGameName} (video suspended, audio playing)")
                 : L.T("Сам определяет любые игры (Steam, Epic, Riot, Roblox, Minecraft, полноэкранные/без рамок) и снижает нагрузку на GPU до ~0%, оставляя звук", "Auto-detects any game (Steam, Epic, Riot, Roblox, Minecraft, fullscreen/borderless) and drops GPU usage to ~0% while keeping audio playing"),
             "игровой режим игра игры fps gpu фпс game mode auto steam");
+        ToggleRow("ytintercept", L.T("Перехватывать YouTube из любого браузера", "Intercept YouTube from any browser"), s.BrowserInterceptYouTube, v => s.BrowserInterceptYouTube = v,
+            L.T("Когда в Chrome, Edge, Яндекс, Opera, Brave, Firefox и др. открывается youtube.com / youtu.be — сразу открывает FluxTube без расширений", "When Chrome, Edge, Yandex, Opera, Brave, Firefox, etc. open youtube.com / youtu.be — immediately opens FluxTube with zero extensions"),
+            "браузер перехват ссылки youtube chrome edge yandex opera firefox intercept browser");
+        if (s.BrowserInterceptYouTube)
+            ToggleRow("ytintclose", L.T("Закрывать перехваченную вкладку в браузере (Ctrl+W)", "Close intercepted browser tab (Ctrl+W)"), s.BrowserInterceptCloseTab, v => s.BrowserInterceptCloseTab = v,
+                L.T("Автоматически закрывает вкладку YouTube в браузере, чтобы звук не играл в два голоса", "Automatically closes the YouTube tab in the browser so audio does not double-play"),
+                "браузер вкладка закрывать перехват ctrl+w tab close");
 
         Section(L.T("Сеть и прокси", "Network & Proxy"));
         ToggleRow("imp", L.T("Отпечаток Chrome при загрузке с других сайтов", "Chrome fingerprint for external sites"), s.Impersonate, v => s.Impersonate = v, L.T("TLS и HTTP/2 как у настоящего браузера (curl_cffi)", "Browser-like TLS and HTTP/2 via curl_cffi"), "chrome отпечаток curl tls http impersonate");
@@ -2065,6 +2072,52 @@ public sealed class SettingsPage : IPage
         {
             EnsureCatHeader();
             Row(stComTitle, stComVal, 50, 16);
+        }
+
+        Section(L.T("Горячие клавиши (бинды)", "Keyboard shortcuts"));
+        (string Keys, string Ru, string En, string Tags)[] keybinds =
+        [
+            ("Space / K", "Пауза / воспроизведение", "Play / Pause", "пауза старт пробел play pause"),
+            ("← / →", "Перемотка ±5 секунд (точно)", "Seek ±5 seconds (exact)", "перемотка стрелки назад вперед seek"),
+            ("J / L", "Перемотка ±10 секунд", "Seek ±10 seconds", "перемотка 10 сек seek"),
+            ("↑ / ↓", "Громкость (или прокрутка вне плеера)", "Volume (or scroll outside player)", "громкость звук вверх вниз volume"),
+            ("M", "Выключить / включить звук", "Mute / Unmute", "звук без звука mute"),
+            ("F / Esc", "Полный экран / выход", "Fullscreen / Exit", "экран фулскрин fullscreen"),
+            ("T", "Режим театра", "Theater mode", "театр широкий theater"),
+            ("C", "Субтитры и аудиодорожки (в Shorts — комментарии)", "Subtitles & tracks (comments in Shorts)", "субтитры дорожки комментарии captions"),
+            ("0 – 9", "Переход на 0% – 90% видео", "Jump to 0% – 90% of video", "проценты переход цифры seek"),
+            ("[ / ] / Backspace", "Скорость воспроизведения (− / + / сброс 1×)", "Playback speed (− / + / reset 1×)", "скорость быстрее медленнее speed"),
+            (", / .", "Покадровая перемотка (назад / вперёд)", "Frame step (previous / next)", "кадр покадрово frame"),
+            ("S", "Скриншот текущего кадра", "Screenshot current frame", "скриншот кадр screenshot"),
+            ("Ctrl + R / F5", "Полная перезагрузка текущего видео / страницы", "Full reload current video / page", "обновить перезагрузить reload refresh"),
+            ("Ctrl + E", "Эквалайзер и DJ-эффекты (EQ / FX)", "Equalizer & DJ effects (EQ / FX)", "эквалайзер эффекты eq dj audio"),
+            ("Ctrl + S", "Распознать трек (Shazam)", "Identify track (Shazam)", "шазам трек музыка shazam"),
+            ("Ctrl + F / /", "Фокус на строку поиска", "Focus search bar", "поиск найти search"),
+            ("Ctrl + V", "Открыть YouTube-ссылку из буфера обмена", "Open YouTube link from clipboard", "вставить ссылка буфер paste link"),
+            ("Ctrl + C", "Скопировать выделенный текст или ссылку на видео", "Copy selected text or video link", "копировать ссылка copy"),
+            ("Ctrl + T / Ctrl + W", "Новая вкладка / закрыть текущую вкладку", "New tab / Close current tab", "вкладка новая закрыть tab"),
+            ("Ctrl + Tab / 1–9", "Переключение между вкладками", "Switch between tabs", "вкладки переключить tab"),
+            ("Ctrl + B", "Свернуть / развернуть боковую панель", "Toggle sidebar", "панель сайдбар меню sidebar"),
+            ("Ctrl + + / − / 0", "Масштаб интерфейса (увеличить / уменьшить / 100%)", "UI zoom (in / out / reset 100%)", "масштаб зум размер zoom"),
+            ("Alt + ← / →", "Назад / вперёд по истории навигации", "Navigate back / forward", "назад вперед история back forward"),
+        ];
+        foreach (var kb in keybinds)
+        {
+            var kbDesc = L.T(kb.Ru, kb.En);
+            if (Matches(kbDesc, kb.Keys, "бинды клавиши горячие хоткеи управление клавиатура shortcuts hotkeys keybinds " + kb.Tags))
+            {
+                EnsureCatHeader();
+                var kr = Row(kbDesc, null, 40, 175);
+                if (Visible(kr.Y, kr.H))
+                {
+                    var kt = Gfx.Text(kb.Keys, 11.5f, 600, 165);
+                    float kw = MathF.Max(46f, kt.W + 18f);
+                    var kbox = new R(kr.Right - kw - 14f, kr.Y + 8f, kw, 24f);
+                    Gfx.Fill(kbox, Th.A(0.08f), 7f);
+                    Gfx.Stroke(kbox, Th.A(0.16f), 7f, 1f);
+                    Gfx.Draw(kt, kbox.X + (kbox.W - kt.W) * 0.5f, kbox.Y + (kbox.H - kt.H) * 0.5f, Th.Text);
+                }
+            }
         }
 
         Section(L.T("Обновления", "Updates"));

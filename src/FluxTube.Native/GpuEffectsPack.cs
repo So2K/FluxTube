@@ -229,28 +229,31 @@ float4 PS_MilkdropDisplay(VSOut i) : SV_Target
     return float4(c * a, a);
 }
 
-// ==================== 2. WMP 2000s ALCHEMY / PLASMA WAVES (Calm & Hypnotic!) ====================
+// ==================== 2. VELVET AURORA PLASMA WAVES (Silky Smooth & Beat-Luminous!) ====================
 float4 PS_Plasma(VSOut i) : SV_Target
 {
-    float2 p = (i.uv - 0.5) * float2(aspect, 1.0) * 2.2;
-    float t = time * 0.24;
-    float v1 = sin(p.x * 2.0 + t * 1.1 + sin(p.y * 1.6 - t * 0.8));
-    float v2 = sin(p.y * 2.2 - t * 0.9 + cos(p.x * 1.9 + t * 0.7));
-    float v3 = sin(length(p - float2(pan * 0.45, sin(t * 0.5) * 0.25)) * (3.6 + bass * 1.1) - t * 1.6);
-    float v4 = cos((p.x + p.y) * 1.8 + t * 1.1 + high * 0.8);
+    float2 p = (i.uv - 0.5) * float2(aspect, 1.0) * (2.05 - beat * 0.10);
+    float t = time * 0.30;
+    float v1 = sin(p.x * 1.65 + t * 0.95 + sin(p.y * 1.35 - t * 0.65));
+    float v2 = sin(p.y * 1.85 - t * 0.78 + cos(p.x * 1.55 + t * 0.58));
+    float v3 = sin(length(p - float2(sin(t * 0.42) * 0.35, cos(t * 0.36) * 0.22)) * 2.75 - t * 1.35);
+    float v4 = cos((p.x - p.y) * 1.45 + t * 0.82);
     float v = (v1 + v2 + v3 + v4) * 0.25;
 
-    float rib1 = exp(-abs(v) * (9.0 - bass * 2.8));
-    float rib2 = exp(-abs(v - 0.38) * 10.5);
-    float rib3 = exp(-abs(v + 0.38) * 10.5);
+    // Soft velvety bands (no harsh razor contour lines or frequency jitter!)
+    float rib1 = exp(-abs(v) * 3.6);
+    float rib2 = exp(-abs(v - 0.36) * 4.2);
+    float rib3 = exp(-abs(v + 0.36) * 4.2);
+    float glow = 0.5 + 0.5 * sin(v * 3.14159 + t * 0.5);
 
-    float3 c = col0 * rib1 * (1.05 + bass * 0.6)
-             + col1 * rib2 * (0.95 + mid * 0.5)
-             + col2 * rib3 * (0.90 + high * 0.6);
-    c += (col0 * 0.22 + col1 * 0.22) * (0.5 + 0.5 * v) * (0.32 + bass * 0.30);
-    c = c / (1.0 + 0.34 * c);
+    float beatBoost = 1.0 + bass * 0.24 + beat * 0.24;
+    float3 c = col0 * rib1 * (0.68 * beatBoost)
+             + col1 * rib2 * (0.62 + mid * 0.24 + beat * 0.18)
+             + col2 * rib3 * (0.58 + high * 0.24 + beat * 0.16);
+    c += lerp(col0, col1, glow) * (0.20 + bass * 0.15 + beat * 0.12);
+    c = c / (1.0 + 0.85 * c);
 
-    float a = clamp((rib1 * 0.76 + rib2 * 0.60 + rib3 * 0.56 + 0.12) * calm, 0.0, 0.86) * edgeFade(i.uv);
+    float a = clamp((rib1 * 0.50 + rib2 * 0.38 + rib3 * 0.36 + 0.14 + beat * 0.08) * calm, 0.0, 0.68) * edgeFade(i.uv);
     return float4(c * a, a);
 }
 
@@ -332,32 +335,37 @@ float4 PS_Tunnel(VSOut i) : SV_Target
     return float4(color * a, a);
 }
 
-// ==================== 4. ITUNES / GEISS 8-RAY FRACTAL KALEIDOSCOPE ====================
+// ==================== 4. SMOOTH 8-RAY FRACTAL KALEIDOSCOPE (Zero Jitter, Seamless Mirror!) ====================
 float4 PS_Kaleidoscope(VSOut i) : SV_Target
 {
-    float2 p = (i.uv - 0.5) * float2(aspect, 1.0) * 2.2;
-    float ang = atan2(p.y, p.x) + time * (0.22 + pan * 0.18);
+    float zoom = 1.95 / (1.0 + bass * 0.14 + beat * 0.18);
+    float2 p = (i.uv - 0.5) * float2(aspect, 1.0) * zoom;
+    // Constant smooth rotation (NEVER multiply time * pan!)
+    float ang = atan2(p.y, p.x) + time * 0.18 + pan * 0.12;
     float r = length(p);
-    // 8-fold mirror symmetry!
-    float sector = 3.14159265 / 4.0;
-    ang = abs(fmod(abs(ang), sector * 2.0) - sector);
+    // Seamless 8-fold mirror symmetry (positive modulo eliminates seam at ang=0)
+    const float sector = 3.14159265 / 4.0;
+    const float twoSec = sector * 2.0;
+    ang = ang - twoSec * floor(ang / twoSec);
+    ang = abs(ang - sector);
     float2 kp = float2(cos(ang), sin(ang)) * r;
 
     float3 acc = 0;
+    float2 foldShift = float2(0.84 + sin(time * 0.31) * 0.08, 0.64 + cos(time * 0.27) * 0.08);
     for (int k = 0; k < 4; k++)
     {
         float fk = (float)k;
-        kp = abs(kp) / max(dot(kp, kp), 0.18) - float2(0.85 + bass * 0.28, 0.65 + mid * 0.25);
-        float rot = time * 0.35 + fk * 0.7;
+        kp = abs(kp) / max(dot(kp, kp), 0.24) - foldShift;
+        float rot = time * 0.22 + fk * 0.75;
         float cs = cos(rot), sn = sin(rot);
         kp = float2(kp.x * cs - kp.y * sn, kp.x * sn + kp.y * cs);
-        float d = exp(-abs(length(kp) - 0.45) * (5.5 - high * 1.8));
+        float d = exp(-abs(length(kp) - 0.48) * 3.8);
         float3 kc = (k == 0) ? col0 : ((k == 1) ? col1 : ((k == 2) ? col2 : lerp(col0, col2, 0.5)));
-        acc += kc * d * (0.45 + bass * 0.35);
+        acc += kc * d * (0.22 + bass * 0.14 + beat * 0.14);
     }
-    acc *= smoothstep(1.9, 0.2, r) * calm;
-    acc = acc / (1.0 + 0.38 * acc);
-    float a = clamp(max(acc.r, max(acc.g, acc.b)) * 1.05, 0.0, 0.88) * edgeFade(i.uv);
+    acc *= smoothstep(1.95, 0.18, r) * calm;
+    acc = acc / (1.0 + 1.15 * acc);
+    float a = clamp(max(acc.r, max(acc.g, acc.b)) * 0.92, 0.0, 0.62) * edgeFade(i.uv);
     return float4(acc * a, a);
 }
 
@@ -375,7 +383,7 @@ float4 PS_Synthwave(VSOut i) : SV_Target
         float dy = max(uv.y - horizon, 0.004);
         float z = 0.35 / dy;
         float x = (uv.x - 0.5) * aspect * z;
-        float scrollZ = z + time * (2.6 + bass * 2.4);
+        float scrollZ = z + param0;
 
         float gx = abs(frac(x * 0.75 + 0.5) - 0.5) / max(0.015, fwidth(x * 0.75) * 1.2 + 0.012);
         float gz = abs(frac(scrollZ * 0.55) - 0.5) / max(0.015, fwidth(scrollZ * 0.55) * 1.2 + 0.012);
@@ -547,51 +555,68 @@ float4 PS_NeuralWeb(VSOut i) : SV_Target
     float2 uv = (i.uv - 0.5) * float2(aspect, 1.0);
     float3 total = 0;
 
-    // 2 parallax depth layers of live firing neurons & synaptic arcs!
+    // 2 parallax depth layers of seamless firing neurons & synaptic arcs (zero cell-boundary clipping!)
     for (int layer = 0; layer < 2; layer++)
     {
-        float scale = (layer == 0) ? 4.2 : 7.0;
-        float t = time * (layer == 0 ? 0.85 : 1.25) + layer * 13.7;
-        float2 p = uv * scale + float2(pan * 0.45, time * 0.14);
+        float scale = (layer == 0) ? 4.0 : 6.6;
+        float t = time * (layer == 0 ? 0.68 : 0.96) + layer * 13.7;
+        float2 p = uv * scale + float2(sin(time * 0.12) * 0.35, time * 0.11);
         float2 id = floor(p);
-        float2 centerPt = neuralNode(id, t);
 
+        // Precompute all 9 neighbor neuron positions in the 3x3 cell block
+        float2 pts[9];
+        float2 ids[9];
         float layerGlow = 0.0, nodeGlow = 0.0, pulseGlow = 0.0;
+        int idx = 0;
         for (int dy = -1; dy <= 1; dy++)
         {
             for (int dx = -1; dx <= 1; dx++)
             {
                 float2 nbId = id + float2(dx, dy);
                 float2 nbPt = neuralNode(nbId, t);
+                ids[idx] = nbId;
+                pts[idx] = nbPt;
+                idx++;
+
                 float dNode = length(p - nbPt);
-                float fire = 0.5 + 0.5 * sin(t * 2.5 + hash21(nbId) * 12.0);
-                nodeGlow += exp(-dNode * 16.0) * (0.45 + fire * (0.65 + bass * 0.85));
+                float fire = 0.5 + 0.5 * sin(t * 2.1 + hash21(nbId) * 12.0);
+                nodeGlow += exp(-dNode * 15.0) * (0.35 + fire * (0.45 + bass * 0.40 + beat * 0.45));
+            }
+        }
 
-                if (dx != 0 || dy != 0)
+        // Connect ALL adjacent cell pairs inside the 3x3 block so diagonal & cross-boundary axons NEVER clip!
+        for (int a = 0; a < 9; a++)
+        {
+            int ax = a % 3, ay = a / 3;
+            for (int b = a + 1; b < 9; b++)
+            {
+                int bx = b % 3, by = b / 3;
+                if (abs(ax - bx) > 1 || abs(ay - by) > 1) continue;
+
+                float2 pa = pts[a], pb = pts[b];
+                float len = length(pb - pa);
+                if (len < 1.32)
                 {
-                    float len = length(nbPt - centerPt);
-                    if (len < 1.35)
-                    {
-                        float dSeg = segDist(p, centerPt, nbPt);
-                        float fadeLen = smoothstep(1.35, 0.55, len);
-                        layerGlow += exp(-dSeg * 32.0) * fadeLen * (0.35 + mid * 0.65);
+                    float dSeg = segDist(p, pa, pb);
+                    float fadeLen = smoothstep(1.32, 0.52, len);
+                    layerGlow += exp(-dSeg * 28.0) * fadeLen * (0.30 + mid * 0.35 + beat * 0.30);
 
-                        // Travelling synaptic electric spark along the axon!
-                        float sparkT = frac(time * (0.65 + bass * 0.85) + hash21(nbId + id));
-                        float2 sparkPos = lerp(centerPt, nbPt, sparkT);
-                        pulseGlow += exp(-length(p - sparkPos) * 18.0) * fadeLen * (0.65 + high * 1.1 + hit * 0.8);
-                    }
+                    // Smooth travelling synaptic spark along the axon (no time*bass teleport!)
+                    float sparkT = frac(time * 0.52 + hash21(ids[a] + ids[b] * 1.7));
+                    float2 sparkPos = lerp(pa, pb, sparkT);
+                    pulseGlow += exp(-length(p - sparkPos) * 17.0) * fadeLen * (0.38 + high * 0.45 + beat * 0.55);
                 }
             }
         }
-        float w = (layer == 0) ? 1.0 : 0.55;
+
+        float w = (layer == 0) ? 0.90 : 0.45;
         float3 lc = (layer == 0) ? col0 : col1;
-        total += (lc * layerGlow + lerp(lc, col2, 0.5) * nodeGlow + lerp(col2, float3(1, 1, 1), 0.7) * pulseGlow) * w;
+        total += (lc * layerGlow + lerp(lc, col2, 0.45) * nodeGlow + lerp(col2, float3(1, 1, 1), 0.45) * pulseGlow) * w;
     }
 
     total *= calm;
-    total = total / (1.0 + 0.35 * total);
-    float a = clamp(max(total.r, max(total.g, total.b)) * 1.15, 0.0, 0.90) * edgeFade(i.uv);
+    total = total / (1.0 + 0.85 * total);
+    float a = clamp(max(total.r, max(total.g, total.b)) * 0.95, 0.0, 0.72) * edgeFade(i.uv);
     return float4(total * a, a);
 }
 
@@ -738,7 +763,7 @@ float4 PS_GpuFire(VSOut i) : SV_Target
     private static bool _reqBeat;
     private static long _lastStepMs;
     private static int _seed;
-    private static float _tunnelZ, _tunnelSteerX, _tunnelSteerY;
+    private static float _tunnelZ, _tunnelSteerX, _tunnelSteerY, _beatEnv;
 
     public static ID2D1Bitmap1? OutputBitmap => _d2dBmp;
 
@@ -917,14 +942,20 @@ float4 PS_GpuFire(VSOut i) : SV_Target
         int sd = beatHit ? ++_seed : _seed;
         float bx = 0.22f + ((sd * 0.371f) % 0.56f);
         float by = 0.22f + ((sd * 0.619f) % 0.56f);
+        _beatEnv = beatHit ? MathF.Max(_beatEnv, 0.72f) : _beatEnv * MathF.Exp(-dt * 8.0f);
+        float beatVal = Math.Clamp(_beatEnv, 0f, 0.78f);
 
         var cb = new FxCB
         {
-            Time = t, Dt = dt, Bass = bass, Mid = mid,
-            High = high, Hit = hit, Pan = pan, Calm = calm,
+            Time = t, Dt = dt,
+            Bass = Math.Clamp(bass * 1.08f + beatVal * 0.18f, 0f, 1.25f),
+            Mid = mid,
+            High = high,
+            Hit = Math.Clamp(hit * 1.08f + beatVal * 0.25f, 0f, 1.25f),
+            Pan = pan, Calm = calm,
             R0 = r0, G0 = g0, B0 = b0, Param0 = bx,
             R1 = r1, G1 = g1, B1 = b1, Param1 = by,
-            R2 = r2, G2 = g2, B2 = b2, Beat = beatHit ? 1f : 0f,
+            R2 = r2, G2 = g2, B2 = b2, Beat = beatVal,
             TexelX = 1f / OutW, TexelY = 1f / OutH, Aspect = _reqAspect,
         };
 
@@ -965,6 +996,8 @@ float4 PS_GpuFire(VSOut i) : SV_Target
                 QuadPass(ctx, _psKaleid!, _outRtv!, OutW, OutH, null, cb);
                 break;
             case "synthwave":
+                _tunnelZ += dt * (1.8f + bass * 1.6f + beatVal * 2.2f) * calm;
+                cb.Param0 = _tunnelZ;
                 QuadPass(ctx, _psSynth!, _outRtv!, OutW, OutH, null, cb);
                 break;
             case "water":

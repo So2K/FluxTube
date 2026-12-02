@@ -2463,11 +2463,22 @@ public static unsafe class Gfx
             Assert(MathF.Abs(safeTf.M11 - 1f) < 1e-4f && MathF.Abs(safeTf.M12) < 1e-4f && MathF.Abs(safeTf.M21) < 1e-4f && MathF.Abs(safeTf.M22 - 1f) < 1e-4f,
                 $"MusicBounce textSafe=true mutated linear matrix ({safeTf.M11},{safeTf.M12},{safeTf.M21},{safeTf.M22})");
 
-            MusicBounce.SetTestState(bass: 0.45f, mid: 0.35f, high: 0.25f, kick: 0.40f, loud: 0.25f);
-            float quietAmp = MusicBounce.MeasureWaveAmp();
-            MusicBounce.SetTestState(bass: 0.85f, mid: 0.65f, high: 0.55f, kick: 1.15f, loud: 1.45f);
-            float loudAmp = MusicBounce.MeasureWaveAmp();
-            Assert(loudAmp > quietAmp * 2.2f, $"Loudness scaling too weak: quiet={quietAmp:0.00} loud={loudAmp:0.00}");
+            int savedVol = Services.AppSettings.Current.Volume;
+            float steadyAmp, quietAmp, loudAmp;
+            try
+            {
+                Services.AppSettings.Current.Volume = 100;
+                MusicBounce.SetTestState(bass: 0.85f, mid: 0.65f, high: 0.55f, kick: 1.15f, loud: 1.45f);
+                steadyAmp = MusicBounce.MeasureWaveAmp();
+                Services.AppSettings.Current.Volume = 300;
+                MusicBounce.SetTestState(bass: 0.45f, mid: 0.35f, high: 0.25f, kick: 0.40f, loud: 0.25f);
+                quietAmp = MusicBounce.MeasureWaveAmp();
+                MusicBounce.SetTestState(bass: 0.85f, mid: 0.65f, high: 0.55f, kick: 1.15f, loud: 1.45f);
+                loudAmp = MusicBounce.MeasureWaveAmp();
+            }
+            finally { Services.AppSettings.Current.Volume = savedVol; }
+            Assert(steadyAmp == 0f, $"Text shook below 300% overdrive: steadyAmp={steadyAmp:0.00}");
+            Assert(loudAmp > quietAmp * 2.2f, $"Loudness scaling too weak at 300% overdrive: quiet={quietAmp:0.00} loud={loudAmp:0.00}");
             // C1 smoothness + physical chain propagation check: spring-damper never jerks & impulse travels Node 0 -> Node 4!
             float maxStep = MusicBounce.MeasureMaxSpringStep();
             Assert(maxStep < 4.5f, $"Spring-damper jerked too hard in one frame: maxStep={maxStep:0.00} DIPs");
@@ -2768,26 +2779,29 @@ public static class MusicBounce
 
     public static float BandEnergy(int band) => Active ? _bandPulse[band & 31] : 0f;
 
+    private static bool IsMaxVolumeOverdrive() => Services.AppSettings.Current.Volume >= 295;
+
     private static float ShakeLevelMul() => Services.AppSettings.Current.MusicShakeLevel switch
     {
-        "off" => 0f,
-        "low" => 0.36f,
+        "off" => IsMaxVolumeOverdrive() ? 1.15f : 0f,
+        "low" => IsMaxVolumeOverdrive() ? 1.15f : 0.36f,
         "high" => 1.18f,
-        _ => 0.85f,
+        _ => IsMaxVolumeOverdrive() ? 1.15f : 0.85f,
     };
 
     /// <summary>
     /// Pro VJ Coupled Spring-Chain per-element choreography: Node 0 (Cover) -> Node 1 (Likes) -> Nodes 2..15 (Buttons/Cards).
-    /// Pure continuous math, zero mode branches, pure translation when textSafe=true (0 D2D glyph-atlas cost).
+    /// Pure continuous math, zero mode branches. Text/UI elements (textSafe=true) stay rock-steady unless volume is cranked to 300%!
     /// </summary>
     public static Matrix3x2 Push(R rect, int band, float amp = 1.0f, float rotAmp = 1.0f, bool textSafe = true)
     {
         var prev = Gfx.DC.Transform;
         if (!Active) return prev;
+        bool overdrive = IsMaxVolumeOverdrive();
+        // Text & UI chrome NEVER shake below 300% volume (only shake at 300% overdrive!)
+        if (textSafe && !overdrive) return prev;
         string lvl = Services.AppSettings.Current.MusicShakeLevel;
-        if (lvl == "off") return prev;
-        // Minimal mode: buttons & chrome stay completely still; only the cover art (textSafe=false) moves gently!
-        if (lvl == "low" && textSafe) return prev;
+        if (lvl == "off" && !overdrive) return prev;
         float lvlMul = ShakeLevelMul();
         amp *= lvlMul;
         rotAmp *= lvlMul;
@@ -2832,7 +2846,7 @@ public static class MusicBounce
     {
         var prev = Gfx.DC.Transform;
         energy = 0f;
-        if (!Active) return prev;
+        if (!Active || !IsMaxVolumeOverdrive()) return prev;
         float lvlMul = ShakeLevelMul();
         if (lvlMul <= 0.001f) return prev;
         amp *= lvlMul;

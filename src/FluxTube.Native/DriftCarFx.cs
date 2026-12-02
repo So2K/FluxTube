@@ -26,7 +26,7 @@ public static class DriftCarFx
 
     // Metric rigid-body state (meters, m/s, rad, rad/s)
     private static float _xm, _ym, _vxm, _vym, _heading, _omega;
-    private static float _steer, _rearWheelOmega, _rpm = 2200f, _throttle, _wheelSpin, _backfire, _bodyRoll;
+    private static float _steer, _rearWheelOmega, _rpm = 2200f, _throttle, _wheelSpin, _backfire, _bodyRoll, _beatPulse;
     private static float _apexX, _apexY;
     private static int _apexStep;
     private static float _prevRLx, _prevRLy, _prevRRx, _prevRRy;
@@ -51,13 +51,16 @@ public static class DriftCarFx
 
     private static (float ax, float ay) PickNextApex(R stage, int step)
     {
-        // Classic Gymkhana figure-8 clipping points well inside all 4 walls (forces BOTH left & right drift transitions!)
-        float padX = MathF.Min(stage.W * 0.24f, 210f);
-        float padY = MathF.Min(stage.H * 0.24f, 125f);
+        // Classic Gymkhana figure-8 clipping points strictly inside safe inner arena (car NEVER nears walls!)
+        float padX = Math.Clamp(stage.W * 0.25f, 130f, 260f);
+        float padY = Math.Clamp(stage.H * 0.26f, 110f, 180f);
         float left = stage.X + padX, right = stage.Right - padX;
         float top = stage.Y + padY + 26f, bot = stage.Bottom - padY; // +26 clears top status pill!
-        float midX = stage.X + stage.W * 0.5f, midY = stage.Y + stage.H * 0.50f;
-        float jx = (Rand01() - 0.5f) * 55f, jy = (Rand01() - 0.5f) * 35f;
+        if (left > right) { float m = stage.X + stage.W * 0.5f; left = right = m; }
+        if (top > bot) { float m = stage.Y + stage.H * 0.52f; top = bot = m; }
+        float midX = stage.X + stage.W * 0.5f, midY = stage.Y + stage.H * 0.52f;
+        float jx = (Rand01() - 0.5f) * MathF.Min(44f, MathF.Max(0f, (right - left) * 0.2f));
+        float jy = (Rand01() - 0.5f) * MathF.Min(28f, MathF.Max(0f, (bot - top) * 0.2f));
         return (step & 7) switch
         {
             0 => (right + jx, top + jy),
@@ -73,22 +76,28 @@ public static class DriftCarFx
 
     private static void StepSim(R stage, float dt, float bass, float mid, float high, float hit, float loud, float calm, bool beat, out float rearLatSlip)
     {
-        float minXm = (stage.X + 70f) / PxPerMeter, maxXm = (stage.Right - 70f) / PxPerMeter;
-        float minYm = (stage.Y + 76f) / PxPerMeter, maxYm = (stage.Bottom - 62f) / PxPerMeter;
-        float midXm = (stage.X + stage.W * 0.5f) / PxPerMeter, midYm = (stage.Y + stage.H * 0.50f) / PxPerMeter;
+        // Generous soft boundary well inside stage edges (car curves smoothly long before any wall!)
+        float safePadX = Math.Clamp(stage.W * 0.14f, 88f, 145f);
+        float safePadY = Math.Clamp(stage.H * 0.15f, 82f, 125f);
+        float minXm = (stage.X + safePadX) / PxPerMeter, maxXm = (stage.Right - safePadX) / PxPerMeter;
+        float minYm = (stage.Y + safePadY + 18f) / PxPerMeter, maxYm = (stage.Bottom - safePadY) / PxPerMeter;
+        if (minXm > maxXm) { float m = (stage.X + stage.W * 0.5f) / PxPerMeter; minXm = maxXm = m; }
+        if (minYm > maxYm) { float m = (stage.Y + stage.H * 0.52f) / PxPerMeter; minYm = maxYm = m; }
+        float midXm = (stage.X + stage.W * 0.5f) / PxPerMeter, midYm = (stage.Y + stage.H * 0.52f) / PxPerMeter;
 
-        // Advance clipping-point apex when car drifts within 125px of it
+        // Advance clipping-point apex when car drifts within 135px of it
         float px = _xm * PxPerMeter, py = _ym * PxPerMeter;
         float dApex = MathF.Sqrt((px - _apexX) * (px - _apexX) + (py - _apexY) * (py - _apexY));
-        if (dApex < 130f)
+        if (dApex < 135f)
         {
             _apexStep++;
             (_apexX, _apexY) = PickNextApex(stage, _apexStep);
         }
 
-        // ---- SYSTEM 1: AUDIO = ENGINE THROTTLE & HIGH TORQUE ----
-        float targetThr = Math.Clamp((0.36f + loud * 0.52f + bass * 0.58f + hit * 0.35f + (beat ? 0.42f : 0f)) * calm, 0.22f, 1.35f);
-        _throttle += (targetThr - _throttle) * (1f - MathF.Exp(-dt * 15f));
+        // ---- SYSTEM 1: AUDIO = ENGINE THROTTLE & BEAT TURBO SURGE ----
+        float beatBoost = _beatPulse * 0.52f + (beat ? 0.58f : 0f);
+        float targetThr = Math.Clamp((0.34f + loud * 0.48f + bass * 0.65f + hit * 0.42f + beatBoost) * calm, 0.22f, 1.55f);
+        _throttle += (targetThr - _throttle) * (1f - MathF.Exp(-dt * 18f));
 
         const int subSteps = 4;
         float h = dt / subSteps;
@@ -103,70 +112,69 @@ public static class DriftCarFx
             float vLat = _vxm * rightX + _vym * rightY;
             float speed = MathF.Sqrt(vLong * vLong + vLat * vLat);
 
-            // ---- SYSTEM 2: SMART PREDICTIVE DRIFT DRIVER (Apex Tracking + Wall Avoidance + Counter-Steer!) ----
-            // Predictive position 0.55s ahead -> if headed toward any wall, smoothly pull target inward!
-            float predX = _xm + _vxm * 0.55f;
-            float predY = _ym + _vym * 0.55f;
+            // ---- SYSTEM 2: ZERO-CRASH PREDICTIVE DRIFT DRIVER (Dual Lookahead + Smooth Inward Arc!) ----
+            float pred1X = _xm + _vxm * 0.45f, pred1Y = _ym + _vym * 0.45f;
+            float pred2X = _xm + _vxm * 0.95f, pred2Y = _ym + _vym * 0.95f;
             float txm = _apexX / PxPerMeter, tym = _apexY / PxPerMeter;
-            if (predX < minXm + 3.0f || predX > maxXm - 3.0f || predY < minYm + 2.5f || predY > maxYm - 2.5f)
+
+            float wallRisk = 0f;
+            if (pred1X < minXm || pred1X > maxXm || pred1Y < minYm || pred1Y > maxYm) wallRisk = 1f;
+            else if (pred2X < minXm || pred2X > maxXm || pred2Y < minYm || pred2Y > maxYm) wallRisk = 0.75f;
+
+            if (wallRisk > 0f)
             {
-                txm = midXm;
-                tym = midYm;
+                // Smoothly redirect aim toward center so car carves a clean drift arc well before any border
+                txm = txm + (midXm - txm) * wallRisk;
+                tym = tym + (midYm - tym) * wallRisk;
             }
 
             float toApexAng = MathF.Atan2(tym - _ym, txm - _xm);
             float headingErr = WrapAngle(toApexAng - _heading);
             float velAng = speed > 1.5f ? MathF.Atan2(_vym, _vxm) : _heading;
             float velErr = WrapAngle(toApexAng - velAng);
-            float slipBeta = WrapAngle(velAng - _heading); // positive when sliding right relative to nose!
+            float slipBeta = WrapAngle(velAng - _heading);
 
-            // True pro drift steering:
-            // - velErr steers velocity vector toward the next apex (works equally LEFT and RIGHT!)
-            // - slipBeta * 0.95 counter-steers into the slide to catch oversteer & hold a heroic 25-50° drift angle!
-            // - _omega * 0.14 damps wild spin-outs!
-            float targetSteer = Math.Clamp(velErr * 1.45f + slipBeta * 0.92f + _omega * 0.14f, -0.74f, 0.74f);
-            // If car is ever pointed nearly opposite to apex at low speed, full lock turn!
-            if (MathF.Abs(headingErr) > 1.7f && speed < 8f)
-                targetSteer = MathF.Sign(headingErr == 0f ? 1f : headingErr) * 0.74f;
+            float steerGain = wallRisk > 0f ? 1.85f : 1.48f;
+            float targetSteer = Math.Clamp(velErr * steerGain + slipBeta * 0.90f + _omega * 0.14f, -0.78f, 0.78f);
+            if (MathF.Abs(headingErr) > 1.65f && speed < 9f)
+                targetSteer = MathF.Sign(headingErr == 0f ? 1f : headingErr) * 0.78f;
 
-            _steer += (targetSteer - _steer) * (1f - MathF.Exp(-h * 14f));
+            _steer += (targetSteer - _steer) * (1f - MathF.Exp(-h * 16f));
 
             // ---- REAL ENGINE TORQUE, RPM & REAR WHEELSPIN ----
-            float engineTorque = _throttle * 10500f; // N at rear contact patch
-            float maxTireForce = Mass * 9.81f * 0.50f * 1.15f; // ~7050 N per axle
-            float targetWheelOmega = MathF.Max(vLong / WheelR, 14f) + MathF.Max(0f, engineTorque - maxTireForce * 0.65f) * 0.0085f;
-            _rearWheelOmega += (targetWheelOmega - _rearWheelOmega) * (1f - MathF.Exp(-h * 11f));
-            _rpm = Math.Clamp(1600f + _rearWheelOmega * 72f + _throttle * 1400f, 1600f, 8600f);
+            float engineTorque = _throttle * 11200f; // N at rear contact patch
+            float maxTireForce = Mass * 9.81f * 0.50f * 1.15f;
+            float targetWheelOmega = MathF.Max(vLong / WheelR, 14f) + MathF.Max(0f, engineTorque - maxTireForce * 0.62f) * 0.0092f;
+            _rearWheelOmega += (targetWheelOmega - _rearWheelOmega) * (1f - MathF.Exp(-h * 12f));
+            _rpm = Math.Clamp(1600f + _rearWheelOmega * 72f + _throttle * 1550f, 1600f, 8800f);
 
             float wheelSpd = _rearWheelOmega * WheelR;
-            float slipRatio = Math.Clamp((wheelSpd - vLong) / MathF.Max(MathF.Abs(vLong), 4.5f), 0f, 2.2f);
-            _wheelSpin = Math.Clamp(slipRatio * 0.85f, 0f, 1.5f);
+            float slipRatio = Math.Clamp((wheelSpd - vLong) / MathF.Max(MathF.Abs(vLong), 4.5f), 0f, 2.4f);
+            _wheelSpin = Math.Clamp(slipRatio * 0.90f + _beatPulse * 0.28f, 0f, 1.65f);
 
-            // Dynamic longitudinal weight transfer (accel shifts weight rear; hard turn/entry shifts front)
-            float fLongRaw = MathF.Min(engineTorque, maxTireForce * (0.95f + 0.12f * MathF.Min(1f, slipRatio)));
+            float fLongRaw = MathF.Min(engineTorque, maxTireForce * (0.95f + 0.14f * MathF.Min(1f, slipRatio)));
             float weightTransfer = Math.Clamp(fLongRaw * 0.00018f, -0.14f, 0.14f);
             float fzFront = Mass * 9.81f * (0.50f - weightTransfer);
             float fzRear = Mass * 9.81f * (0.50f + weightTransfer);
 
-            // Front & Rear slip angles
             float vLatF = vLat + _omega * Lf;
             float vLatR = vLat - _omega * Lr;
             float alphaF = MathF.Atan2(vLatF, MathF.Abs(vLong) + 2.2f) - _steer;
             float alphaR = MathF.Atan2(vLatR, MathF.Abs(vLong) + 2.2f);
 
-            // Pacejka Magic Formula lateral grip:
-            // Front keeps high cornering stiffness -> razor-sharp turn-in & counter-steer!
-            // Rear lateral grip drops along Kamm's Friction Circle as rear tires spin under audio torque!
-            float muFront = 1.32f;
-            float muRearLat = 1.18f / (1f + _wheelSpin * 1.85f); // <-- authentic RWD power-oversteer!
+            float muFront = 1.38f;
+            float muRearLat = 1.15f / (1f + _wheelSpin * 1.95f);
             float fLatF = -fzFront * muFront * MathF.Sin(1.55f * MathF.Atan(5.2f * alphaF));
             float fLatR = -fzRear * muRearLat * MathF.Sin(1.45f * MathF.Atan(4.6f * alphaR));
 
-            // Beat clutch-kick: brief rear-axle yaw impulse in current turn direction!
-            float kickYaw = (beat && s == 0) ? (MathF.Sign(_steer == 0f ? 1f : _steer) * (1.8f + bass * 2.2f)) : 0f;
+            // Beat clutch-kick: dramatic tail-whip on every bass kick (suppressed only when curving near border)
+            float kickYaw = (beat && s == 0 && wallRisk < 0.5f)
+                ? (MathF.Sign(_steer == 0f ? 1f : _steer) * (2.6f + bass * 3.2f))
+                : 0f;
 
-            // Longitudinal drag & rolling resistance (keeps top speed ~22-28 m/s = thrilling & controllable on 1000px stage)
-            float fDrag = -0.45f * vLong * MathF.Abs(vLong) - 24f * vLong;
+            // Keep top speed exhilarating yet 100% controllable inside any window size (~20-26 m/s)
+            float maxSpd = Math.Clamp(MathF.Min(stage.W, stage.H) * 0.036f, 17f, 26f);
+            float fDrag = -0.48f * vLong * MathF.Abs(vLong) - 24f * vLong;
             float fxLocal = fLongRaw + fDrag - fLatF * MathF.Sin(_steer) * 0.45f;
             float fyLocal = fLatR + fLatF * MathF.Cos(_steer);
             float torqueZ = Lf * fLatF * MathF.Cos(_steer) - Lr * fLatR;
@@ -177,23 +185,70 @@ public static class DriftCarFx
 
             _vxm += (axLocal * fwdX + ayLocal * rightX) * h;
             _vym += (axLocal * fwdY + ayLocal * rightY) * h;
-            _omega = Math.Clamp(_omega + alphaYaw * h, -5.2f, 5.2f);
+
+            // ---- SYSTEM 3: SMOOTH BANKED CUSHION FIELD (ZERO WALL IMPACTS!) ----
+            // Invisible parabolic banked-track force inside [minXm..maxXm] gently curves outward momentum
+            // back into a smooth drift arc without EVER touching or bouncing off any wall!
+            float cushionM = 4.2f; // ~55px smooth turn-back cushion outside safe box
+            float repelX = 0f, repelY = 0f;
+            if (_xm < minXm)
+            {
+                float d = MathF.Min(1.5f, (minXm - _xm) / cushionM);
+                repelX = (28f + 58f * d) * d;
+                if (_vxm < 0f) _vxm *= MathF.Exp(-h * (6f + 16f * d));
+            }
+            else if (_xm > maxXm)
+            {
+                float d = MathF.Min(1.5f, (_xm - maxXm) / cushionM);
+                repelX = -(28f + 58f * d) * d;
+                if (_vxm > 0f) _vxm *= MathF.Exp(-h * (6f + 16f * d));
+            }
+            if (_ym < minYm)
+            {
+                float d = MathF.Min(1.5f, (minYm - _ym) / cushionM);
+                repelY = (28f + 58f * d) * d;
+                if (_vym < 0f) _vym *= MathF.Exp(-h * (6f + 16f * d));
+            }
+            else if (_ym > maxYm)
+            {
+                float d = MathF.Min(1.5f, (_ym - maxYm) / cushionM);
+                repelY = -(28f + 58f * d) * d;
+                if (_vym > 0f) _vym *= MathF.Exp(-h * (6f + 16f * d));
+            }
+            _vxm += repelX * h;
+            _vym += repelY * h;
+
+            // Gently align yaw with banked turn-back when in cushion so nose smoothly follows the arc
+            if (repelX != 0f || repelY != 0f)
+            {
+                float inwardAng = MathF.Atan2(midYm - _ym, midXm - _xm);
+                float inErr = WrapAngle(inwardAng - _heading);
+                alphaYaw += inErr * 4.5f;
+            }
+
+            _omega = Math.Clamp(_omega + alphaYaw * h, -5.6f, 5.6f);
             _heading = WrapAngle(_heading + _omega * h);
 
             float spdNow = MathF.Sqrt(_vxm * _vxm + _vym * _vym);
-            if (spdNow > 30f) { float sc = 30f / spdNow; _vxm *= sc; _vym *= sc; }
+            if (spdNow > maxSpd) { float sc = maxSpd / spdNow; _vxm *= sc; _vym *= sc; }
 
             _xm += _vxm * h;
             _ym += _vym * h;
             _bodyRoll += (Math.Clamp(ayLocal * 0.012f, -0.25f, 0.25f) - _bodyRoll) * (1f - MathF.Exp(-h * 10f));
 
-            // Soft elastic wall guard (rarely touched because predictive driver steers away 0.55s early!)
-            float hardL = (stage.X + 38f) / PxPerMeter, hardR = (stage.Right - 38f) / PxPerMeter;
-            float hardT = (stage.Y + 48f) / PxPerMeter, hardB = (stage.Bottom - 36f) / PxPerMeter;
-            if (_xm < hardL) { _xm = hardL; _vxm = MathF.Abs(_vxm) * 0.6f + 4f; }
-            else if (_xm > hardR) { _xm = hardR; _vxm = -MathF.Abs(_vxm) * 0.6f - 4f; }
-            if (_ym < hardT) { _ym = hardT; _vym = MathF.Abs(_vym) * 0.6f + 4f; }
-            else if (_ym > hardB) { _ym = hardB; _vym = -MathF.Abs(_vym) * 0.6f - 4f; }
+            // Absolute safety fence (never triggered under normal drift; purely prevents out-of-bounds on sudden window resize)
+            float hardL = (stage.X + 46f) / PxPerMeter, hardR = (stage.Right - 46f) / PxPerMeter;
+            float hardT = (stage.Y + 56f) / PxPerMeter, hardB = (stage.Bottom - 44f) / PxPerMeter;
+            if (hardL < hardR)
+            {
+                if (_xm < hardL) { _xm = hardL; if (_vxm < 2f) _vxm = 2f; }
+                else if (_xm > hardR) { _xm = hardR; if (_vxm > -2f) _vxm = -2f; }
+            }
+            if (hardT < hardB)
+            {
+                if (_ym < hardT) { _ym = hardT; if (_vym < 2f) _vym = 2f; }
+                else if (_ym > hardB) { _ym = hardB; if (_vym > -2f) _vym = -2f; }
+            }
 
             rearLatSlip = MathF.Abs(vLatR);
         }
@@ -208,8 +263,16 @@ public static class DriftCarFx
         float hit = AudioAnalyzer.SharpWaveHit;
         float loud = Math.Clamp(AudioAnalyzer.Loudness, 0f, 1f);
         float calm = Math.Clamp(1f - AudioAnalyzer.QuietDim * 0.88f, 0.14f, 1f);
-        bool beat = AudioAnalyzer.BeatStamp != _lastBeat && AudioAnalyzer.BeatStamp > 0 && AudioAnalyzer.BeatAttackStrength > 0.34f;
-        if (beat) _lastBeat = AudioAnalyzer.BeatStamp;
+        bool beat = AudioAnalyzer.BeatStamp != _lastBeat && AudioAnalyzer.BeatStamp > 0 && AudioAnalyzer.BeatAttackStrength > 0.22f;
+        if (beat)
+        {
+            _lastBeat = AudioAnalyzer.BeatStamp;
+            _beatPulse = Math.Clamp(0.65f + AudioAnalyzer.BeatAttackStrength * 0.55f + bass * 0.25f, 0.7f, 1.35f);
+        }
+        else
+        {
+            _beatPulse *= MathF.Exp(-dt * 9.5f);
+        }
 
         uint bodyCol = dom1 != 0 ? Gfx.Mix(dom1, 0xFFFF3B6B, 0.22f) : 0xFFFF2E63;
         uint accentCol = dom2 != 0 && dom2 != dom1 ? dom2 : 0xFF00E5FF;
@@ -278,25 +341,43 @@ public static class DriftCarFx
         _prevRLx = rlX; _prevRLy = rlY;
         _prevRRx = rrX; _prevRRy = rrY;
 
-        if (beat || (_rpm > 7200f && hit > 0.45f))
+        if (beat || (_rpm > 7000f && hit > 0.38f))
         {
-            _backfire = MathF.Max(_backfire, 0.85f);
-            int cnt = beat ? 6 : 2;
+            _backfire = MathF.Max(_backfire, beat ? 1.25f : 0.85f);
+            int cnt = beat ? 10 : 3;
             for (int k = 0; k < cnt; k++)
             {
-                float spd = 85f + Rand01() * 140f;
-                float spAng = _heading + MathF.PI + (Rand01() - 0.5f) * 0.65f;
+                float spd = 95f + Rand01() * 175f;
+                float spAng = _heading + MathF.PI + (Rand01() - 0.5f) * 0.75f;
                 _sparks[_sparkIdx] = new Spark
                 {
                     X = exX, Y = exY,
                     Vx = MathF.Cos(spAng) * spd, Vy = MathF.Sin(spAng) * spd,
-                    Life = 0.24f + Rand01() * 0.26f,
-                    Col = (k & 1) == 0 ? 0xFFFFB74D : 0xFFFF7043,
+                    Life = 0.26f + Rand01() * 0.30f,
+                    Col = (k % 3) switch { 0 => 0xFF64E8FF, 1 => 0xFFFFB74D, _ => 0xFFFF5252 },
                 };
                 _sparkIdx = (_sparkIdx + 1) % MaxSparks;
             }
+            if (beat)
+            {
+                // Punchy beat smoke puff from both rear tires
+                for (int w = 0; w < 2; w++)
+                {
+                    float ml = 0.65f + Rand01() * 0.45f;
+                    _smoke[_smokeIdx] = new SmokePuff
+                    {
+                        X = w == 0 ? rlX : rrX, Y = w == 0 ? rlY : rrY,
+                        Vx = -cFwdX * 65f + (Rand01() - 0.5f) * 34f,
+                        Vy = -cFwdY * 65f + (Rand01() - 0.5f) * 34f,
+                        R = 8f + bass * 6.5f + _beatPulse * 4.5f,
+                        Life = ml, MaxLife = ml,
+                        Col = w == 0 ? smokeCol1 : smokeCol2,
+                    };
+                    _smokeIdx = (_smokeIdx + 1) % MaxSmoke;
+                }
+            }
         }
-        _backfire *= MathF.Exp(-dt * 18f);
+        _backfire *= MathF.Exp(-dt * 15f);
 
         // Render Skid Marks, Fluffy Smoke, Sparks
         for (int i = 0; i < MaxSkids; i++)
@@ -336,14 +417,15 @@ public static class DriftCarFx
         var carTf = Matrix3x2.CreateRotation(_heading) * Matrix3x2.CreateTranslation(x, y) * savedTf;
         Gfx.DC.Transform = carTf;
 
-        float beamLen = 74f + high * 32f;
+        float beamLen = 74f + high * 32f + _beatPulse * 38f;
         for (int side = -1; side <= 1; side += 2)
         {
             float ly = side * carWid * 0.30f;
             float sx = carLen * 0.45f;
-            Gfx.Circle(sx + beamLen * 0.55f, ly + side * 9f, 22f, Gfx.Fade(0xFFFFF6DD, 0.055f * calm));
-            Gfx.Circle(sx + beamLen * 0.30f, ly + side * 4f, 13f, Gfx.Fade(0xFFFFF6DD, 0.095f * calm));
-            Gfx.Circle(sx + beamLen * 0.12f, ly + side * 1.5f, 6.5f, Gfx.Fade(0xFFFFFFFF, 0.16f * calm));
+            float bBoost = 1f + _beatPulse * 0.55f;
+            Gfx.Circle(sx + beamLen * 0.55f, ly + side * 9f, 22f * bBoost, Gfx.Fade(0xFFFFF6DD, 0.055f * calm * bBoost));
+            Gfx.Circle(sx + beamLen * 0.30f, ly + side * 4f, 13f * bBoost, Gfx.Fade(0xFFFFF6DD, 0.095f * calm * bBoost));
+            Gfx.Circle(sx + beamLen * 0.12f, ly + side * 1.5f, 6.5f, Gfx.Fade(0xFFFFFFFF, 0.18f * calm * bBoost));
         }
 
         for (int side = -1; side <= 1; side += 2)
@@ -353,12 +435,17 @@ public static class DriftCarFx
         }
         Gfx.DC.Transform = carTf;
 
-        Gfx.Fill(new R(-carLen * 0.55f, -carWid * 0.60f, carLen * 1.10f, carWid * 1.20f), Gfx.Fade(accentCol, (0.20f + _wheelSpin * 0.25f + bass * 0.16f) * calm), 10f);
+        // Beat-reactive neon underglow halo (flares & expands on every bass kick!)
+        float glowPad = _beatPulse * 7.5f;
+        Gfx.Fill(new R(-carLen * 0.55f - glowPad, -carWid * 0.60f - glowPad * 0.7f, carLen * 1.10f + glowPad * 2f, carWid * 1.20f + glowPad * 1.4f),
+            Gfx.Fade(accentCol, Math.Clamp((0.20f + _wheelSpin * 0.24f + bass * 0.20f + _beatPulse * 0.32f) * calm, 0f, 0.85f)), 12f);
 
-        if (_backfire > 0.15f)
+        if (_backfire > 0.12f)
         {
-            Gfx.Circle(-carLen * 0.52f - 3f, carWid * 0.22f, 4.5f * _backfire, Gfx.Fade(0xFFFF9800, _backfire * 0.55f));
-            Gfx.Circle(-carLen * 0.52f - 2f, carWid * 0.22f, 2.2f * _backfire, Gfx.Fade(0xFFFFF3D0, _backfire * 0.85f));
+            float bf = MathF.Min(1.35f, _backfire);
+            Gfx.Circle(-carLen * 0.52f - 7f * bf, carWid * 0.22f, 7.0f * bf, Gfx.Fade(0xFF00E5FF, MathF.Min(1f, bf * 0.42f)));
+            Gfx.Circle(-carLen * 0.52f - 4f * bf, carWid * 0.22f, 5.2f * bf, Gfx.Fade(0xFFFF9800, MathF.Min(1f, bf * 0.68f)));
+            Gfx.Circle(-carLen * 0.52f - 2f, carWid * 0.22f, 2.6f * bf, Gfx.Fade(0xFFFFF3D0, MathF.Min(1f, bf * 0.92f)));
         }
 
         float rollShift = _bodyRoll * 6.5f;
@@ -389,7 +476,7 @@ public static class DriftCarFx
         _vxm = 16f; _vym = 0f; _heading = 0f; _omega = 0f; _steer = 0f; _rearWheelOmega = 50f;
         _apexStep = 0; (_apexX, _apexY) = PickNextApex(box, 0);
         int lefts = 0, rights = 0, hits = 0;
-        for (int f = 0; f < 360; f++)
+        for (int f = 0; f < 480; f++)
         {
             StepSim(box, 1f / 60f, 0.72f, 0.55f, 0.45f, f % 20 == 0 ? 0.8f : 0.1f, 0.8f, 1f, f % 20 == 0, out _);
             if (_omega < -0.35f) lefts++;
@@ -398,6 +485,6 @@ public static class DriftCarFx
             if (px <= 42f || px >= 1238f || py <= 52f || py >= 680f) hits++;
         }
         _inited = false;
-        return (lefts > 25 && rights > 25 && hits < 10, lefts, rights, hits);
+        return (lefts > 25 && rights > 25 && hits == 0, lefts, rights, hits);
     }
 }

@@ -42,7 +42,7 @@ public static unsafe class MusicStageEffects
     private static ID2D1Bitmap1? _fluidBmp;
     private static int _fluidBmpGen = -1;
     private static long _lastFluidSimMs, _lastFluidBeat;
-    private static float _fluidBurstPower;
+    private static float _fluidBurstPower, _stageBeatPulse;
     private static int _fluidSplatSeed;
 
     private static void ClearRgbFluid()
@@ -845,43 +845,67 @@ public static unsafe class MusicStageEffects
             }
         }
 
+        // Unified high-sensitivity beat tracker for ALL stage effects
+        bool stageBeatHit = (AudioAnalyzer.BeatStamp != _lastFluidBeat && AudioAnalyzer.BeatStamp > 0 && AudioAnalyzer.BeatAttackStrength > 0.20f)
+                         || (AudioAnalyzer.DropImpact > 0.44f && _stageBeatPulse < 0.30f);
+        if (stageBeatHit)
+        {
+            _lastFluidBeat = AudioAnalyzer.BeatStamp;
+            _stageBeatPulse = Math.Clamp(0.45f + AudioAnalyzer.BeatAttackStrength * 0.38f + AudioAnalyzer.DropImpact * 0.22f, 0.48f, 0.92f);
+        }
+        else
+        {
+            _stageBeatPulse *= MathF.Exp(-(float)Math.Clamp(UI.Dt, 0.004, 0.032) * 7.5f);
+        }
+        float beatBass = Math.Clamp(AudioAnalyzer.BassEnergy * 1.12f + _stageBeatPulse * 0.22f, 0f, 1.35f);
+        float beatHitVal = Math.Clamp(AudioAnalyzer.SharpWaveHit * 1.12f + _stageBeatPulse * 0.30f, 0f, 1.35f);
+
         // ---- 2A. HARDWARE D3D11 PAVEL FLUID (+ optional 16k GPU Flow-Field Sparks!) ----
         if (mode is "fluid" or "fluid_sparks")
         {
-            bool beatHit = AudioAnalyzer.BeatStamp != _lastFluidBeat && AudioAnalyzer.BeatStamp > 0 && AudioAnalyzer.BeatAttackStrength > 0.34f;
-            if (beatHit) _lastFluidBeat = AudioAnalyzer.BeatStamp;
-            float burst = _fluidBurstPower;
+            float burst = _fluidBurstPower + (stageBeatHit ? 0.38f + AudioAnalyzer.DropImpact * 0.45f : 0f);
             _fluidBurstPower = 0f;
             GpuFluidEngine.RequestStep(dom1, dom2,
-                AudioAnalyzer.BassEnergy, AudioAnalyzer.MidEnergy, AudioAnalyzer.HighEnergy,
-                AudioAnalyzer.SharpWaveHit, AudioAnalyzer.StereoPan, qDim, beatHit, burst, withSparks: mode == "fluid_sparks", stageAspect: stage.W / MathF.Max(1f, stage.H));
+                beatBass, AudioAnalyzer.MidEnergy, AudioAnalyzer.HighEnergy,
+                beatHitVal, AudioAnalyzer.StereoPan, qDim, stageBeatHit, burst, withSparks: mode == "fluid_sparks", stageAspect: stage.W / MathF.Max(1f, stage.H));
 
             var gpuBmp = GpuFluidEngine.OutputBitmap;
             if (gpuBmp != null)
             {
-                float fluidOp = Math.Clamp(0.74f + AudioAnalyzer.BassEnergy * 0.22f + AudioAnalyzer.DropImpact * 0.14f, 0.50f, 0.96f) * Math.Clamp(1f - qDim * 0.72f, 0.18f, 1f);
+                float fluidOp = Math.Clamp(0.74f + beatBass * 0.20f + _stageBeatPulse * 0.14f, 0.50f, 0.98f) * Math.Clamp(1f - qDim * 0.72f, 0.18f, 1f);
                 Gfx.DC.DrawBitmap(gpuBmp, new RawRectF(stage.X, stage.Y, stage.Right, stage.Bottom), fluidOp,
                     Vortice.Direct2D1.InterpolationMode.Linear, null, null);
             }
             UI.Animate();
         }
-        // ---- 2B. GPU SHADER PACK: MilkDrop / Plasma 2000 / Tunnel / Water / Ferro ----
-        else if (mode is "milkdrop" or "plasma" or "tunnel" or "water" or "ferro")
+        // ---- 2B. GPU SHADER PACK: MilkDrop / Synthwave / Kaleid / Plasma / Tunnel / Water / Ferro / Neural ----
+        else if (mode is "milkdrop" or "plasma" or "tunnel" or "water" or "ferro" or "synthwave" or "kaleid" or "physarum" or "rd")
         {
-            bool beatHit = AudioAnalyzer.BeatStamp != _lastFluidBeat && AudioAnalyzer.BeatStamp > 0 && AudioAnalyzer.BeatAttackStrength > 0.34f;
-            if (beatHit) _lastFluidBeat = AudioAnalyzer.BeatStamp;
             GpuEffectsPack.RequestStep(mode, dom1, dom2,
-                AudioAnalyzer.BassEnergy, AudioAnalyzer.MidEnergy, AudioAnalyzer.HighEnergy,
-                AudioAnalyzer.SharpWaveHit, AudioAnalyzer.StereoPan, qDim, beatHit, stageAspect: stage.W / MathF.Max(1f, stage.H));
+                beatBass, AudioAnalyzer.MidEnergy, AudioAnalyzer.HighEnergy,
+                beatHitVal, AudioAnalyzer.StereoPan, qDim, stageBeatHit, stageAspect: stage.W / MathF.Max(1f, stage.H));
 
             var fxBmp = GpuEffectsPack.OutputBitmap;
             if (fxBmp != null)
             {
-                float fxOp = Math.Clamp(0.76f + AudioAnalyzer.BassEnergy * 0.20f, 0.52f, 0.96f) * Math.Clamp(1f - qDim * 0.72f, 0.20f, 1f);
+                float fxOp = Math.Clamp(0.76f + beatBass * 0.18f + _stageBeatPulse * 0.12f, 0.52f, 0.98f) * Math.Clamp(1f - qDim * 0.72f, 0.20f, 1f);
                 Gfx.DC.DrawBitmap(fxBmp, new RawRectF(stage.X, stage.Y, stage.Right, stage.Bottom), fxOp,
                     Vortice.Direct2D1.InterpolationMode.Linear, null, null);
             }
             UI.Animate();
+        }
+        // ---- 2B2. ULTRA-PUNCHY BEAT-REACTIVE D2D PACK (Shockwave / CyberGrid / Pulse Rings) ----
+        else if (mode == "shockwave")
+        {
+            BeatFxPack.DrawShockwave(stage, dom1, dom2);
+        }
+        else if (mode == "cybergrid")
+        {
+            BeatFxPack.DrawCyberGrid(stage, dom1, dom2);
+        }
+        else if (mode == "pulse_rings")
+        {
+            BeatFxPack.DrawPulseRings(stage, dom1, dom2);
         }
         // ---- 2C. AUDIO-REACTIVE TOP-DOWN DRIFT CAR ----
         else if (mode == "drift")
@@ -948,6 +972,18 @@ public static unsafe class MusicStageEffects
                 Gfx.Circle(x, y, sz * 2.0f, Gfx.Fade(ec, a * 0.22f));
                 Gfx.Circle(x, y, sz, Gfx.Fade(0xFFFFFFFF, a * 0.88f));
             }
+        }
+
+        // Soft eye-friendly beat-synced side glow pulse
+        if (mode != "off" && _stageBeatPulse > 0.06f)
+        {
+            uint pc = dom1 != 0 ? dom1 : Th.Brand;
+            var (pr, pg, pb) = VividColor(pc);
+            float pulseA = Math.Clamp(_stageBeatPulse * 0.09f * (1f - qDim * 0.75f), 0f, 0.12f);
+            float rx = stage.W * (0.18f + _stageBeatPulse * 0.09f);
+            float ry = stage.H * 0.62f;
+            Gfx.RadialGlow(stage.X, stage.Y + stage.H * 0.5f, rx, ry, pr, pg, pb, pulseA, slot: 6);
+            Gfx.RadialGlow(stage.Right, stage.Y + stage.H * 0.5f, rx, ry, pr, pg, pb, pulseA, slot: 7);
         }
 
         Gfx.PopClip();

@@ -156,6 +156,10 @@ public sealed class AppSettings
     public string FallbackBrowserCmd { get; set; } = "";
     /// <summary>When enabled, copying any YouTube link in Telegram/Discord/outside FluxTube automatically opens it in FluxTube (zero browser change needed).</summary>
     public bool AutoOpenCopiedYouTubeLinks { get; set; } = false;
+    /// <summary>Automatically detects when any browser opens a youtube.com / youtu.be link and opens it directly in FluxTube.</summary>
+    public bool BrowserInterceptYouTube { get; set; } = true;
+    /// <summary>Automatically closes the intercepted YouTube browser tab (Ctrl+W) so audio does not double-play.</summary>
+    public bool BrowserInterceptCloseTab { get; set; } = true;
     /// <summary>Automatically suspends mpv video decoding (vid=no) whenever FluxTube is minimized or viewing another tab.</summary>
     public bool AutoSuspendVideoWhenHidden { get; set; } = true;
     /// <summary>Live audio visualizer style ("bars_wave", "cyber", "bars", "orbit", "matrix", "pulse", "ribbon", "off").</summary>

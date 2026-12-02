@@ -17,30 +17,30 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Мгновенный запуск окна и сверхбыстрое открытие видео",
-            "Окно и превью главной ленты открываются с первого кадра без задержек, плеер прогревается в фоне заранее, а потоковый cut-through старт и кэш ссылок запускают ролики за доли секунды сразу при клике.",
-            "Instant App Launch & Sub-Frame Video Start",
-            "Window and cached Home thumbnails render on Frame #1, the player pre-warms in the background, and cut-through streaming + persistent link caching start videos almost instantaneously on click."),
+            "Мгновенный запуск окна и старт видео за ~35 мс",
+            "Окно и превью главной ленты рисуются уже с первого кадра без серых плашек, плеер и TLS-соединение прогреваются заранее в фоне, а потоковый cut-through старт и кэш ссылок включают ролики мгновенно при клике.",
+            "Instant App Launch & ~35 ms Sub-Frame Video Start",
+            "Window and cached Home thumbnails render on Frame #1, the player and TLS socket pre-warm in the background, and cut-through streaming + persistent link caching start videos almost instantaneously on click."),
         new(
-            "Игровой режим (0% GPU в играх) и быстрые настройки",
-            "FluxTube сам замечает, когда вы зашли в игру (Steam, Epic, Riot, Roblox, Minecraft и любые полноэкранные игры), снижает нагрузку на видеокарту до ~0% и оставляет чистый звук. Тема «Адаптивная (видео)» с глубоким чёрным и iOS-сглаживание теперь включены по умолчанию.",
+            "Перехват YouTube из любого браузера (без расширений)",
+            "Когда в Chrome, Edge, Яндекс, Opera, Brave, Firefox и др. открывается youtube.com или youtu.be — FluxTube сам выходит на передний план, открывает ссылку у себя и закрывает дублирующую вкладку. Включено по умолчанию, можно выключить в Настройках.",
+            "Universal Browser YouTube Interceptor (Zero Extensions)",
+            "Opening youtube.com or youtu.be in Chrome, Edge, Yandex, Opera, Brave, Firefox, etc. automatically opens it in FluxTube and closes the duplicate browser tab. Enabled by default, toggleable in Settings."),
+        new(
+            "+7 новых бит-эффектов и дрифт-машинка без врезаний",
+            "Добавлены «Ударная волна», «Киберсетка», «Импульс», «Синтвейв», «Калейдоскоп», «Плазма» и «Нейросеть» с мягким, комфортным для глаз свечением и сильной реакцией на бит. Машинка в «Дрифте» больше никогда не врезается в стены. Сверху вернулась удобная кнопка эффектов (ЛКМ — следующий, ПКМ — список).",
+            "+7 New Beat Effects & Zero-Crash Drift Car",
+            "Added Beat Shockwave, Cyber Grid, Pulse Rings, Synthwave, Kaleidoscope, Plasma, and Neural Web with eye-friendly glow and strong beat response. The Drift Car never hits walls, and the dedicated FX button is back on top."),
+        new(
+            "Тряска текста только на 300% и список всех биндов",
+            "Текст и кнопки больше не трясутся при обычной громкости — режим овердрайва включается только на 300%. В Настройках появился полный список всех горячих клавиш (биндов), а уведомление про FLAC-серверы больше не спамит.",
+            "300% Volume Text Overdrive & Keybinds List",
+            "Text stays rock-steady below 300% volume and only shakes in 300% overdrive. Added a complete Keyboard Shortcuts reference in Settings and silenced repeated offline FLAC notices."),
+        new(
+            "Игровой режим (0% GPU) и быстрые настройки по умолчанию",
+            "FluxTube сам определяет игры, снижает нагрузку на GPU до ~0% и оставляет звук. Компактная верхняя панель музыкальной сцены, «Адаптивная (видео)» тема и iOS-сглаживание включены сразу.",
             "Auto Game Mode (0% GPU) & Fast Defaults",
-            "FluxTube automatically detects running games (Steam, Epic, Riot, Roblox, Minecraft, fullscreen/borderless), drops GPU usage to ~0% while keeping audio playing. Deep-black Adaptive (Video) theme and iOS Smooth Motion are now on by default."),
-        new(
-            "Моментальная перемотка, Shorts и перезагрузка (Ctrl+R)",
-            "Перемотка по таймлайну и свайпы в Shorts стали в разы быстрее, починено зависание картинки перед скипом рекламы SponsorBlock, а по Ctrl+R (или кнопке ↻ под видео) можно полностью переоткрыть ролик с текущей секунды.",
-            "Instant Seeking, Faster Shorts & Ctrl+R Reload",
-            "Timeline seeks and Shorts swipes are much faster, SponsorBlock startup video freezes are fixed, and Ctrl+R (or the ↻ button) reloads the current video cleanly from its timestamp."),
-        new(
-            "Починенные субтитры и стабильный обход YouTube",
-            "Субтитры снова загружаются на всех видео (с автопереводом и резервным движком). Обход блокировок получил аккуратный интерфейс, улучшенные стратегии для видео-серверов (GGC), кнопку «Автоподбор» и проверку связи.",
-            "Fixed Subtitles & Stable YouTube Bypass",
-            "Subtitles now load reliably on all videos with auto-translation fallback. The DPI bypass card has a clean layout, upgraded video-server (GGC) strategies, 1-click Auto-Pick, and live connection testing."),
-        new(
-            "Вкладка «Разработчикам» и сброс настроек",
-            "В Настройках появились вкладка «Разработчикам» (живой журнал app.log с фильтрами, тайминг старта видео и инструменты кэша), статистика с очисткой кэша и кнопка «Сбросить все настройки».",
-            "Developer Tab & Reset to Defaults",
-            "Added a Developer tab in Settings (live app.log viewer with filters, video start timing toast, cache tools), live resource stats with Clear Cache, and a 2-click Reset All Settings button."),
+            "FluxTube auto-detects games to drop GPU usage to ~0% while keeping audio playing, with a sleek compact Music Stage header, Adaptive (Video) theme, and iOS Smooth Motion on by default."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>
