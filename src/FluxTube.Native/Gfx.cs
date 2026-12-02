@@ -2744,26 +2744,29 @@ public static class MusicBounce
 
     public static float BandEnergy(int band) => Active ? _bandPulse[band & 31] : 0f;
 
+    private static bool IsMaxVolumeOverdrive() => Services.AppSettings.Current.Volume >= 295;
+
     private static float ShakeLevelMul() => Services.AppSettings.Current.MusicShakeLevel switch
     {
-        "off" => 0f,
-        "low" => 0.36f,
+        "off" => IsMaxVolumeOverdrive() ? 1.15f : 0f,
+        "low" => IsMaxVolumeOverdrive() ? 1.15f : 0.36f,
         "high" => 1.18f,
-        _ => 0.85f,
+        _ => IsMaxVolumeOverdrive() ? 1.15f : 0.85f,
     };
 
     /// <summary>
     /// Pro VJ Coupled Spring-Chain per-element choreography: Node 0 (Cover) -> Node 1 (Likes) -> Nodes 2..15 (Buttons/Cards).
-    /// Pure continuous math, zero mode branches, pure translation when textSafe=true (0 D2D glyph-atlas cost).
+    /// Pure continuous math, zero mode branches. Text/UI elements (textSafe=true) stay rock-steady unless volume is cranked to 300%!
     /// </summary>
     public static Matrix3x2 Push(R rect, int band, float amp = 1.0f, float rotAmp = 1.0f, bool textSafe = true)
     {
         var prev = Gfx.DC.Transform;
         if (!Active) return prev;
+        bool overdrive = IsMaxVolumeOverdrive();
+        // Text & UI chrome NEVER shake below 300% volume (only shake at 300% overdrive!)
+        if (textSafe && !overdrive) return prev;
         string lvl = Services.AppSettings.Current.MusicShakeLevel;
-        if (lvl == "off") return prev;
-        // Minimal mode: buttons & chrome stay completely still; only the cover art (textSafe=false) moves gently!
-        if (lvl == "low" && textSafe) return prev;
+        if (lvl == "off" && !overdrive) return prev;
         float lvlMul = ShakeLevelMul();
         amp *= lvlMul;
         rotAmp *= lvlMul;
@@ -2808,7 +2811,7 @@ public static class MusicBounce
     {
         var prev = Gfx.DC.Transform;
         energy = 0f;
-        if (!Active) return prev;
+        if (!Active || !IsMaxVolumeOverdrive()) return prev;
         float lvlMul = ShakeLevelMul();
         if (lvlMul <= 0.001f) return prev;
         amp *= lvlMul;

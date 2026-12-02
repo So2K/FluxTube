@@ -451,6 +451,7 @@ public sealed class PlaybackTracker
 
     public event Action<string, bool>? LosslessNotice;
     private CancellationTokenSource? _losslessCts;
+    private static bool _shownOfflineFlacNotice;
 
     private void StartLosslessUpgrade(VideoItem v, double durationSec, bool manual)
     {
@@ -509,11 +510,22 @@ public sealed class PlaybackTracker
                         _p.LosslessDownloadPercent = -1;
                         if (manual)
                         {
-                            var msg = LosslessResolver.LastAllSourcesOffline
-                                ? L.T("Публичные FLAC-серверы сейчас недоступны — укажите свой HiFi API в Настройках", "Public FLAC servers are currently offline — set custom HiFi API in Settings")
-                                : L.T("FLAC для этого трека не найден", "No Lossless FLAC found for this track");
-                            _p.ShowText(msg, 3000);
-                            LosslessNotice?.Invoke(msg, false);
+                            if (LosslessResolver.LastAllSourcesOffline)
+                            {
+                                if (!_shownOfflineFlacNotice)
+                                {
+                                    _shownOfflineFlacNotice = true;
+                                    var msg = L.T("Публичные FLAC-серверы сейчас недоступны — укажите свой HiFi API в Настройках", "Public FLAC servers are currently offline — set custom HiFi API in Settings");
+                                    _p.ShowText(msg, 2500);
+                                    LosslessNotice?.Invoke(msg, false);
+                                }
+                            }
+                            else
+                            {
+                                var msg = L.T("FLAC для этого трека не найден", "No Lossless FLAC found for this track");
+                                _p.ShowText(msg, 2200);
+                                LosslessNotice?.Invoke(msg, false);
+                            }
                         }
                         CurrentChanged?.Invoke();
                     });
