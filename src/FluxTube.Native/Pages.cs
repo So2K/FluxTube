@@ -275,20 +275,26 @@ public static class Cards
         return page;
     }
 
-    /// <summary>Hover &amp; mouse-down express prefetcher: resolves stream + watch page ahead of LBUTTONUP click!</summary>
+    /// <summary>Hover &amp; mouse-down express prefetcher: warms mpv at once, debounces transient mouse sweeps (&lt;65ms), and fires instantly on LBUTTONDOWN!</summary>
     public sealed class HoverPrefetch
     {
         private string? _id;
         private long _since;
-        private bool _done, _link;
+        private bool _done, _link, _warmed;
 
         public void Over(VideoItem v)
         {
             if (_id != v.VideoId) { _id = v.VideoId; _since = UI.Now; _done = false; _link = false; }
+            if (!_warmed) { _warmed = true; _ = Shell.WarmPlayer(); }
             if (_done) return;
-            if (!_link) { _link = true; QuickStream.Prefetch(v.VideoId, urgent: true); _ = Shell.WarmPlayer(); }
-            // On LBUTTONDOWN (`UI.Down`) or >=90ms hover, prefetch Watch metadata immediately (~80ms free head start before mouse-up!)
-            if (UI.Down || UI.Now - _since >= 90)
+            long dwell = UI.Now - _since;
+            if (!_link && (UI.Down || dwell >= 65))
+            {
+                _link = true;
+                QuickStream.Prefetch(v.VideoId, urgent: true);
+            }
+            // On LBUTTONDOWN (`UI.Down`) or >=110ms hover, prefetch Watch metadata too (~80ms free head start before mouse-up!)
+            if (UI.Down || dwell >= 110)
             {
                 _done = true;
                 QuickStream.Prefetch(v.VideoId, urgent: true);

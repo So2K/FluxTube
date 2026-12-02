@@ -90,7 +90,9 @@ public sealed class StreamProxy
         public byte[]? Head;       // only for streams that are not cached on disk
         public Task? HeadTask;
         public TaskCompletionSource<bool>? FirstChunkTcs;
+        public CancellationTokenSource? PrefillCts;
         public volatile int FirstChunkReady;
+        public volatile bool IsForeground;
         public long Chunk = 4 * 1024 * 1024;
         public bool Fragile;       // no retries on refusal
         public bool External;      // non-YouTube stream (e.g. Monochrome / hifi-api FLAC): never refresh via QuickStream
@@ -114,32 +116,135 @@ public sealed class StreamProxy
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
     private readonly ConcurrentDictionary<string, LiveDvrEntry> _dvr = new();
     private volatile HttpClient _http;
+    private volatile HttpClient _hedgeDirectHttp;
+    private volatile HttpClient? _hedgeSlicerHttp;
+    private int _hedgeSlicerPort;
+    private readonly object _hedgeLock = new();
     private TcpListener? _listener;
     private int _port;
 
+    private static async ValueTask<Stream> ConnectIpv4FirstAsync(SocketsHttpConnectionContext ctx, CancellationToken token)
+    {
+        IPAddress[] addrs = await Dns.GetHostAddressesAsync(ctx.DnsEndPoint.Host, token).ConfigureAwait(false);
+        Exception? last = null;
+        // Try IPv4 first, then IPv6, so broken/unrouted ISP IPv6 never stalls GGC handshakes for 2-4s
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var wantFamily = pass == 0 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
+            foreach (var ip in addrs)
+            {
+                if (ip.AddressFamily != wantFamily) continue;
+                var sock = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await sock.ConnectAsync(new IPEndPoint(ip, ctx.DnsEndPoint.Port), token).ConfigureAwait(false);
+                    return new NetworkStream(sock, ownsSocket: true);
+                }
+                catch (Exception ex)
+                {
+                    sock.Dispose();
+                    last = ex;
+                }
+            }
+        }
+        throw last ?? new SocketException((int)SocketError.HostNotFound);
+    }
+
     private static HttpClient MakeStreamHttpClient()
     {
+        var prx = DpiBypass.GetEffectiveProxyForApp();
         var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.None,
             MaxConnectionsPerServer = 24,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(3),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
-            ConnectTimeout = TimeSpan.FromSeconds(10),
-            KeepAlivePingDelay = TimeSpan.FromSeconds(20),
-            KeepAlivePingTimeout = TimeSpan.FromSeconds(8),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+            ConnectTimeout = TimeSpan.FromSeconds(4),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(15),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(5),
             KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
         };
-        var prx = DpiBypass.GetEffectiveProxyForApp();
-        if (!string.IsNullOrWhiteSpace(prx)) { handler.Proxy = new WebProxy(prx); handler.UseProxy = true; }
+        if (!string.IsNullOrWhiteSpace(prx))
+        {
+            handler.Proxy = new WebProxy(prx);
+            handler.UseProxy = true;
+        }
+        else
+        {
+            handler.ConnectCallback = ConnectIpv4FirstAsync;
+        }
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+    }
+
+    private static HttpClient MakeHedgeDirectClient()
+    {
+        var prx = DpiBypass.GetEffectiveProxyForApp();
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None,
+            MaxConnectionsPerServer = 16,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            ConnectTimeout = TimeSpan.FromSeconds(3),
+        };
+        if (!string.IsNullOrWhiteSpace(prx))
+        {
+            handler.Proxy = new WebProxy(prx);
+            handler.UseProxy = true;
+        }
+        else
+        {
+            handler.ConnectCallback = ConnectIpv4FirstAsync;
+        }
+        return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version11, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+    }
+
+    private HttpClient GetHedgeClient()
+    {
+        // When DpiBypassMode is off and DpiAutoHeal is on, hedge stalled googlevideo handshakes through the
+        // built-in zero-admin local DoH + Multi-Record TLS SNI Slicer so TSPU-blackholed GGC nodes recover in ~700ms!
+        if (AppSettings.Current.DpiAutoHeal && string.IsNullOrWhiteSpace(DpiBypass.GetEffectiveProxyForApp()))
+        {
+            try
+            {
+                int port = DpiBypass.EnsureLocalProxyStartedForTest();
+                if (port > 0)
+                {
+                    if (_hedgeSlicerHttp != null && _hedgeSlicerPort == port) return _hedgeSlicerHttp;
+                    lock (_hedgeLock)
+                    {
+                        if (_hedgeSlicerHttp != null && _hedgeSlicerPort == port) return _hedgeSlicerHttp;
+                        var h = new SocketsHttpHandler
+                        {
+                            AutomaticDecompression = DecompressionMethods.None,
+                            MaxConnectionsPerServer = 16,
+                            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+                            ConnectTimeout = TimeSpan.FromSeconds(3),
+                            Proxy = new WebProxy($"http://127.0.0.1:{port}"),
+                            UseProxy = true,
+                        };
+                        _hedgeSlicerPort = port;
+                        return _hedgeSlicerHttp = new HttpClient(h) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version11, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+                    }
+                }
+            }
+            catch { }
+        }
+        return _hedgeDirectHttp;
     }
 
     private StreamProxy()
     {
         _http = MakeStreamHttpClient();
-        DpiBypass.RouteChanged += () => _http = MakeStreamHttpClient();
+        _hedgeDirectHttp = MakeHedgeDirectClient();
+        DpiBypass.RouteChanged += () =>
+        {
+            _http = MakeStreamHttpClient();
+            _hedgeDirectHttp = MakeHedgeDirectClient();
+            lock (_hedgeLock) { _hedgeSlicerHttp = null; _hedgeSlicerPort = 0; }
+        };
     }
 
     public void Start()
@@ -567,10 +672,35 @@ public sealed class StreamProxy
         return Local(key);
     }
 
+    /// <summary>
+    /// Aborts any in-flight speculative hover/viewport prefill downloads for other videos the instant the user clicks,
+    /// freeing 100% of ISP downstream bandwidth and GGC sockets for the clicked video's Frame #1.
+    /// </summary>
+    public void CancelBackgroundPrefills(string keepVideoId)
+    {
+        foreach (var (key, val) in _entries)
+        {
+            if (val.External) continue;
+            var dot = key.IndexOf('.');
+            var vid = dot > 0 ? key[..dot] : key;
+            if (vid == keepVideoId)
+            {
+                val.IsForeground = true;
+                continue;
+            }
+            if (MediaCache.Pinned == vid || (MediaCache.IsActive?.Invoke(vid) ?? false)) continue;
+            val.IsForeground = false;
+            if (val.HeadTask is { IsCompleted: false })
+            {
+                try { val.PrefillCts?.Cancel(); } catch { }
+            }
+        }
+    }
+
     /// <summary>Downloads the first bytes ahead of the click (streaming progressively into MediaCache so mpv can cut through on byte 16KB!).</summary>
     public Task PrefillAsync(string localUrl)
     {
-        StartPrefillCore(localUrl, out var ht, out _);
+        StartPrefillCore(localUrl, foreground: false, out var ht, out _);
         return ht;
     }
 
@@ -578,16 +708,17 @@ public sealed class StreamProxy
     /// Cut-through fast start for foreground clicks: returns true as soon as HTTP 206 + the first 16 KB container header
     /// (`ftyp`/`EBML`/`OggS`) lands (~25-40 ms), while the background worker continues streaming the full initial GOP into cache!
     /// </summary>
-    public async Task<bool> PrefillFirstPacketAsync(string localUrl)
+    public async Task<bool> PrefillFirstPacketAsync(string localUrl, bool foreground = true)
     {
         var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
         if (!_entries.TryGetValue(key, out var e)) return false;
+        if (foreground) e.IsForeground = true;
         if (HeadReady(localUrl) || e.FirstChunkReady != 0) return true;
-        StartPrefillCore(localUrl, out _, out var firstTcs);
+        StartPrefillCore(localUrl, foreground, out _, out var firstTcs);
         return firstTcs != null && await firstTcs.Task.ConfigureAwait(false);
     }
 
-    private void StartPrefillCore(string localUrl, out Task headTask, out TaskCompletionSource<bool>? firstChunkTcs)
+    private void StartPrefillCore(string localUrl, bool foreground, out Task headTask, out TaskCompletionSource<bool>? firstChunkTcs)
     {
         var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
         if (!_entries.TryGetValue(key, out var e))
@@ -598,6 +729,13 @@ public sealed class StreamProxy
         }
         lock (e)
         {
+            if (foreground) e.IsForeground = true;
+            // If a prior background prefill was cancelled before getting 16KB, allow a clean fresh start
+            if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e) && e.FirstChunkReady == 0)
+            {
+                e.HeadTask = null;
+                e.FirstChunkTcs = null;
+            }
             if (e.FirstChunkTcs == null)
             {
                 e.FirstChunkTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -608,6 +746,7 @@ public sealed class StreamProxy
             headTask = e.HeadTask ??= Task.Run(async () =>
             {
                 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                lock (e) e.PrefillCts = limit;
                 var rbuf = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
                 var hdrBuf = new byte[16];
                 try
@@ -623,7 +762,7 @@ public sealed class StreamProxy
                             tcs.TrySetResult(true);
                             return;
                         }
-                        using var resp = await FetchAsync(e, have, want - 1, limit.Token, starterOnly: e.Url == null).ConfigureAwait(false);
+                        using var resp = await FetchAsync(e, have, want - 1, limit.Token, starterOnly: e.Url == null, fastHedge: true).ConfigureAwait(false);
                         if (resp.StatusCode != HttpStatusCode.PartialContent && have > 0)
                         {
                             tcs.TrySetResult(have >= 16);
@@ -650,7 +789,7 @@ public sealed class StreamProxy
                     }
                     else
                     {
-                        using var resp = await FetchAsync(e, 0, want - 1, limit.Token, starterOnly: e.Url == null).ConfigureAwait(false);
+                        using var resp = await FetchAsync(e, 0, want - 1, limit.Token, starterOnly: e.Url == null, fastHedge: true).ConfigureAwait(false);
                         if (resp.StatusCode != HttpStatusCode.PartialContent) { tcs.TrySetResult(false); return; }
                         var bytes = await resp.Content.ReadAsByteArrayAsync(limit.Token).ConfigureAwait(false);
                         if (bytes.Length <= want + 4096)
@@ -663,6 +802,18 @@ public sealed class StreamProxy
                         else tcs.TrySetResult(false);
                     }
                 }
+                catch (OperationCanceledException) when (limit.IsCancellationRequested)
+                {
+                    lock (e)
+                    {
+                        if (!HeadReadyLocked(e) && e.FirstChunkReady == 0)
+                        {
+                            e.HeadTask = null;
+                            e.FirstChunkTcs = null;
+                        }
+                    }
+                    tcs.TrySetResult(e.FirstChunkReady != 0);
+                }
                 catch (Exception ex)
                 {
                     tcs.TrySetResult(false);
@@ -670,6 +821,7 @@ public sealed class StreamProxy
                 }
                 finally
                 {
+                    lock (e) { if (ReferenceEquals(e.PrefillCts, limit)) e.PrefillCts = null; }
                     System.Buffers.ArrayPool<byte>.Shared.Return(rbuf);
                 }
             });
@@ -713,8 +865,8 @@ public sealed class StreamProxy
 
     private async Task ProbeLengthAsync(Entry e, CancellationToken ct = default)
     {
-        using var own = ct.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var resp = await FetchAsync(e, 0, 0, own?.Token ?? ct);
+        using var own = ct.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var resp = await FetchAsync(e, 0, 0, own?.Token ?? ct, fastHedge: !e.External);
         long len = resp.Content.Headers.ContentRange?.Length ?? resp.Content.Headers.ContentLength ?? 0;
         if (len > 0)
         {
@@ -728,13 +880,87 @@ public sealed class StreamProxy
         }
     }
 
-    /// <summary>Sends and waits for the response headers (snappy 5.5s timeout on normal networks so dropped DPI handshakes retry immediately on a fresh socket).</summary>
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    /// <summary>Sends and waits for response headers (tight timeout so dropped GGC sockets fail over fast instead of hanging 5.5s).</summary>
+    private async Task<HttpResponseMessage> SendAsync(HttpClient client, HttpRequestMessage req, int timeoutMs, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(AppSettings.Current.SlowNetMode ? 10_000 : 5_500);
-        try { return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token); }
+        limit.CancelAfter(timeoutMs);
+        try { return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new HttpRequestException("googlevideo did not answer"); }
+    }
+
+    private static HttpRequestMessage BuildRangeRequest(string url, Dictionary<string, string> headers, long from, long to, bool http11, bool closeConn = false)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        foreach (var (k, v) in headers) req.Headers.TryAddWithoutValidation(k, v);
+        req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
+        if (http11 || closeConn)
+        {
+            if (closeConn) req.Headers.ConnectionClose = true;
+            req.Version = HttpVersion.Version11;
+            req.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+        }
+        return req;
+    }
+
+    /// <summary>
+    /// Happy-Eyeballs hedged GGC sender for initial chunks: sends on the fast pooled HTTP/2 client immediately,
+    /// and if a GGC node / TSPU flow stays silent past 600ms, races a fresh parallel HTTP/1.1 / TLS-sliced socket
+    /// so blackholed GGC nodes recover in ~700ms instead of stalling 5.5-7.2 seconds!
+    /// </summary>
+    private async Task<HttpResponseMessage> SendHedgedAsync(string url, Dictionary<string, string> headers, long from, long to, bool allowHedge, bool forceNewConnection, CancellationToken ct)
+    {
+        bool slow = AppSettings.Current.SlowNetMode;
+        if (!allowHedge || forceNewConnection)
+        {
+            int tmo = slow ? 9_000 : 3_600;
+            return await SendAsync(forceNewConnection ? GetHedgeClient() : _http, BuildRangeRequest(url, headers, from, to, http11: forceNewConnection, closeConn: forceNewConnection), tmo, ct).ConfigureAwait(false);
+        }
+
+        using var leg1Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var leg1 = SendAsync(_http, BuildRangeRequest(url, headers, from, to, http11: false), slow ? 6_500 : 2_600, leg1Cts.Token);
+        int hedgeDelayMs = slow ? 1_300 : 600;
+
+        var firstOrDelay = await Task.WhenAny(leg1, Task.Delay(hedgeDelayMs, ct)).ConfigureAwait(false);
+        if (firstOrDelay == leg1 && leg1.IsCompletedSuccessfully)
+            return leg1.Result;
+
+        // Primary GGC socket stalled >600ms or faulted -> launch parallel hedge on fresh HTTP/1.1 / local TLS-slicer!
+        using var leg2Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var leg2 = SendAsync(GetHedgeClient(), BuildRangeRequest(url, headers, from, to, http11: true), slow ? 7_500 : 3_200, leg2Cts.Token);
+
+        static void DisposeLater(Task<HttpResponseMessage> loser)
+            => _ = loser.ContinueWith(static t => { if (t.IsCompletedSuccessfully) try { t.Result.Dispose(); } catch { } }, TaskContinuationOptions.ExecuteSynchronously);
+
+        if (leg1.IsCompleted) // leg1 already faulted before 600ms
+        {
+            _ = leg1.Exception;
+            return await leg2.ConfigureAwait(false);
+        }
+
+        var winner = await Task.WhenAny(leg1, leg2).ConfigureAwait(false);
+        var other = winner == leg1 ? leg2 : leg1;
+        var otherCts = winner == leg1 ? leg2Cts : leg1Cts;
+        if (winner.IsCompletedSuccessfully && winner.Result.IsSuccessStatusCode)
+        {
+            otherCts.Cancel();
+            DisposeLater(other);
+            return winner.Result;
+        }
+        if (winner.IsCompletedSuccessfully)
+        {
+            // e.g. HTTP 403/503 on leg1: wait for the other leg, and if that fails return winner's response code
+            try
+            {
+                var alt = await other.ConfigureAwait(false);
+                if (alt.IsSuccessStatusCode) { winner.Result.Dispose(); return alt; }
+                alt.Dispose();
+            }
+            catch { }
+            return winner.Result;
+        }
+        _ = winner.Exception;
+        return await other.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -775,15 +1001,13 @@ public sealed class StreamProxy
         catch (Exception ex) { Paths.Log($"proxy {e.Key}: link refresh failed: {ex.Message}"); return false; }
     }
 
-    private async Task<HttpResponseMessage> FetchAsync(Entry e, long from, long to, CancellationToken ct, bool starterOnly = false, bool mayRefresh = false, bool forceNewConnection = false)
+    private async Task<HttpResponseMessage> FetchAsync(Entry e, long from, long to, CancellationToken ct, bool starterOnly = false, bool mayRefresh = false, bool forceNewConnection = false, bool fastHedge = false)
     {
+        bool hedge = !e.External && (fastHedge || from == 0 || (e.Length > 0 && from >= e.Length - 131_072));
         // until the proper link exists and is allowed to be used, the quick link serves the beginning
         if ((e.Url == null || DateTime.UtcNow < e.AvailableAt) && e.StarterUrl != null && !e.StarterDead)
         {
-            var sreq = new HttpRequestMessage(HttpMethod.Get, e.StarterUrl);
-            foreach (var (k, v) in e.StarterHeaders) sreq.Headers.TryAddWithoutValidation(k, v);
-            sreq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
-            var sresp = await SendAsync(sreq, ct);
+            var sresp = await SendHedgedAsync(e.StarterUrl, e.StarterHeaders, from, to, allowHedge: hedge, forceNewConnection: false, ct).ConfigureAwait(false);
             if (sresp.IsSuccessStatusCode) return sresp;
             sresp.Dispose();
             e.StarterDead = true; // past the free beginning: from here on only the proper link works
@@ -795,16 +1019,7 @@ public sealed class StreamProxy
         if (wait > TimeSpan.Zero) await Task.Delay(wait + TimeSpan.FromMilliseconds(40), ct);
         for (int attempt = 0; ; attempt++)
         {
-            var req = new HttpRequestMessage(HttpMethod.Get, e.Url);
-            foreach (var (k, v) in e.Headers) req.Headers.TryAddWithoutValidation(k, v);
-            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
-            if (forceNewConnection || attempt > 0)
-            {
-                req.Headers.ConnectionClose = true;
-                req.Version = HttpVersion.Version11;
-                req.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
-            }
-            var resp = await SendAsync(req, ct);
+            var resp = await SendHedgedAsync(e.Url!, e.Headers, from, to, allowHedge: hedge && attempt == 0, forceNewConnection: forceNewConnection || attempt > 0, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode) { e.AuthFails = 0; return resp; }
             var code = (int)resp.StatusCode;
             resp.Dispose();
@@ -815,7 +1030,7 @@ public sealed class StreamProxy
                 throw new HttpRequestException($"googlevideo {code}");
             }
             if (code is (401 or 403 or 410) && mayRefresh && !e.Fragile && (code is 401 or 403 || attempt == 1) && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: code is 401 or 403)) { attempt = -1; continue; }
-            await Task.Delay(300 * (attempt + 1), ct);
+            await Task.Delay(180 * (attempt + 1), ct);
         }
     }
 
@@ -906,7 +1121,7 @@ public sealed class StreamProxy
             var first = true;
             var stalls = 0;
             var upstreamErrors = 0;
-            long adaptiveChunk = AppSettings.Current.SlowNetMode ? 256 * 1024 : Math.Min(e.Chunk, 512 * 1024);
+            long adaptiveChunk = AppSettings.Current.SlowNetMode ? 256 * 1024 : Math.Min(e.Chunk, 1536 * 1024);
             while (pos <= end)
             {
                 // 0. If PrefillAsync is actively streaming into cache right at `pos`, follow behind its write cursor instead of opening a duplicate socket!
@@ -914,7 +1129,7 @@ public sealed class StreamProxy
                 {
                     int spins = 0;
                     while (cache.Covered(pos) == 0 && !htDisk.IsCompleted && spins++ < 250)
-                        await Task.WhenAny(htDisk, Task.Delay(8, cts.Token));
+                        await Task.WhenAny(htDisk, Task.Delay(6, cts.Token));
                 }
                 // 1. whatever the disk has
                 var have = cache?.Covered(pos) ?? 0;
@@ -927,9 +1142,9 @@ public sealed class StreamProxy
                     pos += n;
                     continue;
                 }
-                // 2. adaptive chunk sizing: tiny 256 KB first chunk on seeks & starts for instant keyframe TTFB, then dynamically ramps up to 4 MB on fast links
+                // 2. adaptive chunk sizing: tiny 256 KB first chunk on mid-stream seeks for instant keyframe TTFB, full 1.5 MB stream on start=0 so 4K60 keyframes never pay 4 sequential RTTs!
                 long maxChunk = AppSettings.Current.SlowNetMode ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
-                var size = first ? Math.Min(maxChunk, (start > 0 || AppSettings.Current.SlowNetMode) ? 256 * 1024 : 512 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
+                var size = first ? Math.Min(maxChunk, (start > 0 || AppSettings.Current.SlowNetMode) ? 256 * 1024 : 1536 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);

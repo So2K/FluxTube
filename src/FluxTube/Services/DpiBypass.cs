@@ -922,6 +922,12 @@ public static class DpiBypass
         return _proxyPort;
     }
 
+    public static string GetFallbackLocalSlicerUrl()
+    {
+        EnsureLocalProxyStarted();
+        return $"http://127.0.0.1:{_proxyPort}";
+    }
+
     private static void EnsureLocalProxyStarted()
     {
         lock (_lock)
@@ -1236,14 +1242,8 @@ public static class DpiBypass
                         if (target > prev)
                         {
                             await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, target - prev, ct).ConfigureAwait(false);
-                            // Inject 1-byte TCP Out-Of-Band urgent marker right after the first SNI byte (same technique as ByeDPI --oob 1):
-                            // TSPU DPI includes the OOB byte in its stream signature (breaking SNI match on googlevideo.com), while Linux GGC drops it cleanly!
-                            if (sliceIndex == 2)
-                            {
-                                try { upstreamStream.Socket.Send(new byte[] { 0x61 }, SocketFlags.OutOfBand); } catch { }
-                            }
                             prev = target;
-                            if (sliceIndex++ < 3) await Task.Delay(2, ct).ConfigureAwait(false);
+                            if (sliceIndex++ < 2) await Task.Delay(1, ct).ConfigureAwait(false);
                         }
                     }
 

@@ -194,7 +194,7 @@ public sealed class PlaybackTracker
 
         _clickAt = System.Diagnostics.Stopwatch.GetTimestamp();
         _frameLogged = false;
-        QuickStream.NotifyForegroundStarting(1500);
+        QuickStream.NotifyForegroundStarting(v.VideoId, 1600);
         if (Downloader.Instance.IsDownloaded(v.VideoId, out var local))
         {
             IsLocal = true;

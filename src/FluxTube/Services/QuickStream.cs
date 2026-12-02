@@ -50,9 +50,16 @@ public static class QuickStream
     private static int _diskLoaded;
     private static string QuickLinkCachePath => Path.Combine(Paths.Data, "quick_links.json");
 
-    /// <summary>Pauses background card prefetches while a clicked foreground video is opening so 100% of bandwidth goes to Frame #1.</summary>
+    /// <summary>Pauses background card prefetches and aborts competing speculative downloads so 100% of bandwidth goes to Frame #1.</summary>
     public static void NotifyForegroundStarting(int holdMs = 1500)
         => Interlocked.Exchange(ref _fgPriorityUntilTick, Environment.TickCount64 + holdMs);
+
+    public static void NotifyForegroundStarting(string videoId, int holdMs = 1600)
+    {
+        Interlocked.Exchange(ref _fgPriorityUntilTick, Environment.TickCount64 + holdMs);
+        _latestUrgentId = null;
+        StreamProxy.Instance.CancelBackgroundPrefills(videoId);
+    }
 
     public static void ClearForegroundStarting()
         => Interlocked.Exchange(ref _fgPriorityUntilTick, 0);
@@ -233,10 +240,19 @@ public static class QuickStream
         return null;
     }
 
+    private sealed class InFlight
+    {
+        public volatile int Started;
+        public volatile int Stolen;
+        public readonly TaskCompletionSource<StreamInfo?> CutThrough = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     private static readonly SemaphoreSlim Gate = new(2, 2);
     private static readonly SemaphoreSlim UrgentGate = new(2, 2);
     private static readonly ConcurrentDictionary<string, byte> Waiting = new();
     private static readonly ConcurrentDictionary<string, byte> UrgentRunning = new();
+    private static readonly ConcurrentDictionary<string, InFlight> _inflight = new();
+    private static volatile string? _latestUrgentId;
 
     private static void TrimCache<T>(ConcurrentDictionary<string, T> dict, int cap)
     {
@@ -262,22 +278,40 @@ public static class QuickStream
         if (TryGet(videoId) != null) return;
         if (urgent)
         {
-            // Express lane for hovered / LBUTTONDOWN card: NEVER dropped by background scroll queue!
-            if (_cache.TryGetValue(videoId, out var ut) && Good(ut) && !Waiting.ContainsKey(videoId)) return;
+            // Express lane for settled hover / LBUTTONDOWN card: keeps only the LATEST hovered target queued so mouse sweeps never backlog UrgentGate!
+            _latestUrgentId = videoId;
+            if (_inflight.TryGetValue(videoId, out var activeInf) && activeInf.Started != 0) return;
             if (!UrgentRunning.TryAdd(videoId, 0)) return;
+            var inf = new InFlight();
+            _inflight[videoId] = inf;
             TrimCache(_cache, 240);
             _cache[videoId] = Task.Run(async () =>
             {
                 await UrgentGate.WaitAsync().ConfigureAwait(false);
                 try
                 {
+                    if (inf.Stolen != 0)
+                    {
+                        inf.CutThrough.TrySetResult(null);
+                        return _cache.TryGetValue(videoId, out var stolenT) ? await stolenT.ConfigureAwait(false) : null;
+                    }
+                    // Drop superseded mouse-sweep hovers or defer while a foreground clicked video is opening Frame #1
+                    if (_latestUrgentId != videoId || Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick))
+                    {
+                        _cache.TryRemove(videoId, out _);
+                        inf.CutThrough.TrySetResult(null);
+                        return null;
+                    }
+                    Interlocked.Exchange(ref inf.Started, 1);
                     Waiting.TryRemove(videoId, out _);
-                    var s = await ResolveAsync(videoId, 0, 0, fastClick: false).ConfigureAwait(false);
+                    var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: inf.CutThrough).ConfigureAwait(false);
+                    inf.CutThrough.TrySetResult(s);
                     if (s == null) Resolver.Instance.Prefetch(videoId, urgent: true);
                     return s;
                 }
                 finally
                 {
+                    _inflight.TryRemove(new KeyValuePair<string, InFlight>(videoId, inf));
                     UrgentRunning.TryRemove(videoId, out _);
                     UrgentGate.Release();
                 }
@@ -288,6 +322,8 @@ public static class QuickStream
         if (_cache.TryGetValue(videoId, out var t) && Good(t)) return;
         TrimCache(_cache, 240);
         if (!Waiting.TryAdd(videoId, 0)) return;
+        var bgInf = new InFlight();
+        _inflight[videoId] = bgInf;
         _cache[videoId] = Task.Run(async () =>
         {
             await Gate.WaitAsync().ConfigureAwait(false);
@@ -297,16 +333,22 @@ public static class QuickStream
                 int yields = 0;
                 while (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick) && yields++ < 18)
                     await Task.Delay(100).ConfigureAwait(false);
-                if (!Waiting.TryRemove(videoId, out _))
+                if (bgInf.Stolen != 0 || !Waiting.TryRemove(videoId, out _))
                 {
-                    // Stolen by UrgentGate or GetAsync!
+                    bgInf.CutThrough.TrySetResult(null);
                     return _cache.TryGetValue(videoId, out var curT) ? await curT.ConfigureAwait(false) : null;
                 }
-                var s = await ResolveAsync(videoId, 0, 0, fastClick: false).ConfigureAwait(false);
+                Interlocked.Exchange(ref bgInf.Started, 1);
+                var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: bgInf.CutThrough).ConfigureAwait(false);
+                bgInf.CutThrough.TrySetResult(s);
                 if (s == null) Resolver.Instance.Prefetch(videoId, urgent: false);
                 return s;
             }
-            finally { Gate.Release(); }
+            finally
+            {
+                _inflight.TryRemove(new KeyValuePair<string, InFlight>(videoId, bgInf));
+                Gate.Release();
+            }
         });
     }
 
@@ -1123,16 +1165,40 @@ public static class QuickStream
     /// <summary>Known to have no previews (asked and answered), as opposed to not asked yet.</summary>
     public static bool SpecKnown(string videoId) => _specs.ContainsKey(videoId);
 
-    /// <summary>The user clicked: answered at once with cut-through streaming, never queued behind background hints.</summary>
+    /// <summary>
+    /// The user clicked: NEVER waits behind Gate or UrgentGate, cancels competing background prefills immediately,
+    /// and promotes any already-started hover request straight to 16 KB cut-through!
+    /// </summary>
     public static Task<StreamInfo?> GetAsync(string videoId)
     {
+        NotifyForegroundStarting(videoId, 1600);
         if (TryGet(videoId) is { } hit) return Task.FromResult<StreamInfo?>(hit);
         if (IsBlocked) return Task.FromResult<StreamInfo?>(null);
-        // If an urgent hover/mousedown task is ALREADY running (not stuck in background Waiting), join it!
-        if (_cache.TryGetValue(videoId, out var t) && Good(t) && !Waiting.ContainsKey(videoId)) return t;
+
+        // Only join an in-flight prefetch if it has ALREADY acquired its gate and started resolving —
+        // and await its 16 KB CutThrough signal instead of waiting for a 1.5 MB background prefill!
+        if (_inflight.TryGetValue(videoId, out var inf))
+        {
+            if (inf.Started != 0 && inf.Stolen == 0)
+            {
+                return JoinOrFallbackAsync(videoId, inf);
+            }
+            Interlocked.Exchange(ref inf.Stolen, 1);
+        }
+
         Waiting.TryRemove(videoId, out _);
         TrimCache(_cache, 240);
         return _cache[videoId] = Task.Run(() => ResolveAsync(videoId, 0, 0, fastClick: true));
+    }
+
+    private static async Task<StreamInfo?> JoinOrFallbackAsync(string videoId, InFlight inf)
+    {
+        var cut = await inf.CutThrough.Task.ConfigureAwait(false);
+        if (cut != null) return cut;
+        if (TryGet(videoId) is { } hit) return hit;
+        var fresh = await ResolveAsync(videoId, 0, 0, fastClick: true).ConfigureAwait(false);
+        if (fresh != null) _cache[videoId] = Task.FromResult<StreamInfo?>(fresh);
+        return fresh;
     }
 
     /// <summary>
@@ -1212,7 +1278,7 @@ public static class QuickStream
         return JsonNode.Parse(await resp.Content.ReadAsStringAsync());
     }
 
-    private static async Task<StreamInfo?> ResolveAsync(string id, int wantV, int wantA, bool fastClick = false)
+    private static async Task<StreamInfo?> ResolveAsync(string id, int wantV, int wantA, bool fastClick = false, TaskCompletionSource<StreamInfo?>? cutThroughTcs = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
@@ -1230,7 +1296,7 @@ public static class QuickStream
                 try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); } catch (Exception e) { Paths.Log($"quick {id} {client.Name}: {e.Message}"); continue; }
                 if (n == null) continue;
                 var apiMs = sw.ElapsedMilliseconds;
-                var s = await FromResponse(client, id, n, wantV, wantA, previewMaxHeight: 0, fastClick: fastClick);
+                var s = await FromResponse(client, id, n, wantV, wantA, previewMaxHeight: 0, fastClick: fastClick, cutThroughTcs: cutThroughTcs);
                 if (s != null)
                 {
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");
@@ -1273,7 +1339,7 @@ public static class QuickStream
         return null;
     }
 
-    private static async Task<StreamInfo?> FromResponse(Client c, string id, JsonNode n, int wantV, int wantA, int previewMaxHeight = 0, bool fastClick = false)
+    private static async Task<StreamInfo?> FromResponse(Client c, string id, JsonNode n, int wantV, int wantA, int previewMaxHeight = 0, bool fastClick = false, TaskCompletionSource<StreamInfo?>? cutThroughTcs = null)
     {
         if (n.S("playabilityStatus", "status") != "OK")
         {
@@ -1429,39 +1495,65 @@ public static class QuickStream
         }
 
         var proxy = StreamProxy.Instance;
-        // Cut-through on foreground click (`fastClick: true`): verify HTTP 206 + first 16 KB header (~25ms) so mpv starts decoding in parallel!
-        // On background prefetch (`fastClick: false`): pre-download 512..768 KB to SSD ahead of the click so future clicks have 0ms network I/O!
-        async Task<(string Local, string RawUrl, int Itag, double? LoudnessDb)?> Start(List<JsonNode?> candidates, int head)
+        // Cut-through on foreground click (`fastClick: true`): verify HTTP 206 + first 16 KB header (~25ms) so mpv starts decoding in parallel,
+        // and race candidate[1] at 700ms if candidate[0]'s GGC shard stalls!
+        // On background prefetch (`fastClick: false`): also publish `cutThroughTcs` at 16 KB so a mid-hover click starts in 0ms while full GOP finishes caching!
+        async Task<(string Local, string RawUrl, int Itag, double? LoudnessDb)?> TryCandidateAsync(JsonNode? f, int head)
         {
-            foreach (var f in candidates)
+            if (f == null) return null;
+            var url = f.S("url")!;
+            var itag = (int)Num(f, "itag");
+            long clen = Num(f, "contentLength");
+            if (clen > 0 && proxy.LengthOf(id, itag) is > 0 and var have && have != clen)
             {
-                var url = f.S("url")!;
-                var itag = (int)Num(f, "itag");
-                long clen = Num(f, "contentLength");
-                // If YouTube re-encoded this itag with a new byte length, drop stale cache cleanly instead of deadlocking playback!
-                if (clen > 0 && proxy.LengthOf(id, itag) is > 0 and var have && have != clen)
-                {
-                    if (wantV > 0) continue; // exact continuation must match bytes
-                    proxy.InvalidateItag(id, itag);
-                }
-                var local = c.WholeStream ? proxy.Register(url, 0, headers, head, id, unproven: true) : proxy.RegisterStarter(url, headers, head, id);
-                bool ok;
-                if (fastClick)
-                {
-                    ok = await proxy.PrefillFirstPacketAsync(local).ConfigureAwait(false);
-                }
-                else
-                {
-                    await proxy.PrefillAsync(local).ConfigureAwait(false);
-                    ok = proxy.HeadReady(local);
-                }
-                if (ok) { proxy.Confirm(local); return (local, url, itag, ExtractLoudnessDb(f, n)); }
+                if (wantV > 0) return null; // exact continuation must match bytes
+                proxy.InvalidateItag(id, itag);
+            }
+            var local = c.WholeStream ? proxy.Register(url, 0, headers, head, id, unproven: true) : proxy.RegisterStarter(url, headers, head, id);
+            bool ok = await proxy.PrefillFirstPacketAsync(local, foreground: fastClick).ConfigureAwait(false);
+            if (!ok) return null;
+            proxy.Confirm(local);
+            return (local, url, itag, ExtractLoudnessDb(f, n));
+        }
+
+        async Task<(string Local, string RawUrl, int Itag, double? LoudnessDb)?> StartFirstPacketAsync(List<JsonNode?> candidates, int head)
+        {
+            if (candidates.Count == 0) return null;
+            var t0 = TryCandidateAsync(candidates[0], head);
+            if (candidates.Count == 1) return await t0.ConfigureAwait(false);
+
+            // Happy-Eyeballs candidate hedge: if candidate[0] hasn't delivered 16 KB within 700ms, race candidate[1] in parallel!
+            int hedgeMs = AppSettings.Current.SlowNetMode ? 1400 : 700;
+            var firstOrTimer = await Task.WhenAny(t0, Task.Delay(hedgeMs)).ConfigureAwait(false);
+            if (firstOrTimer == t0 && t0.IsCompletedSuccessfully && t0.Result != null)
+                return t0.Result;
+
+            var t1 = TryCandidateAsync(candidates[1], head);
+            if (t0.IsCompleted)
+            {
+                var r1 = await t1.ConfigureAwait(false);
+                if (r1 != null) return r1;
+            }
+            else
+            {
+                var won = await Task.WhenAny(t0, t1).ConfigureAwait(false);
+                var other = won == t0 ? t1 : t0;
+                if (won.IsCompletedSuccessfully && won.Result != null) return won.Result;
+                var alt = await other.ConfigureAwait(false);
+                if (alt != null) return alt;
+            }
+
+            for (int i = 2; i < candidates.Count; i++)
+            {
+                var ri = await TryCandidateAsync(candidates[i], head).ConfigureAwait(false);
+                if (ri != null) return ri;
             }
             return null;
         }
-        int vHead = cap >= 1440 ? 768 * 1024 : 512 * 1024;
-        var audioTask = Start(audios, 128 * 1024);
-        var videoTask = audioOnly ? Task.FromResult<(string Local, string RawUrl, int Itag, double? LoudnessDb)?>(null) : Start(videos, vHead);
+
+        int vHead = cap >= 1440 ? 1536 * 1024 : 1024 * 1024;
+        var audioTask = StartFirstPacketAsync(audios, 192 * 1024);
+        var videoTask = audioOnly ? Task.FromResult<(string Local, string RawUrl, int Itag, double? LoudnessDb)?>(null) : StartFirstPacketAsync(videos, vHead);
         await Task.WhenAll(audioTask, videoTask).ConfigureAwait(false);
         var a = audioTask.Result;
         var v = videoTask.Result;
@@ -1486,7 +1578,25 @@ public static class QuickStream
         {
             SaveDiskLink(id, new DiskQuickLink(v?.RawUrl ?? a.Value.RawUrl, v != null ? a.Value.RawUrl : null, vitag, aitag, chosenLoudness, title, dur, c.UA, nowUtc));
         }
-        return new StreamInfo(id, v?.Local ?? a.Value.Local, v != null ? a.Value.Local : null, headers, title, dur, nowUtc)
+        var streamInfo = new StreamInfo(id, v?.Local ?? a.Value.Local, v != null ? a.Value.Local : null, headers, title, dur, nowUtc)
             { Vitag = vitag, Aitag = aitag, Preview = !c.WholeStream, LoudnessDb = chosenLoudness };
+
+        // Signal 16 KB cut-through readiness immediately so any mid-hover click starts in 0ms!
+        cutThroughTcs?.TrySetResult(streamInfo);
+
+        // On background prefetch (`fastClick: false`), finish streaming the initial GOP into MediaCache before releasing the prefetch gate
+        // so hovered/prefetched cards have 100% of their opening GOP on SSD when clicked later.
+        if (!fastClick && Environment.TickCount64 >= Interlocked.Read(ref _fgPriorityUntilTick))
+        {
+            try
+            {
+                if (v != null)
+                    await Task.WhenAll(proxy.PrefillAsync(a.Value.Local), proxy.PrefillAsync(v.Value.Local)).ConfigureAwait(false);
+                else
+                    await proxy.PrefillAsync(a.Value.Local).ConfigureAwait(false);
+            }
+            catch { }
+        }
+        return streamInfo;
     }
 }

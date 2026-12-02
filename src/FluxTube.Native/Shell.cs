@@ -1503,6 +1503,8 @@ public static class Shell
         _ = Task.Run(() => { Db.Warm(); App.Post(App.Invalidate); });
         _ = Task.Run(() => InnerTube.Instance.WarmAsync());
         _ = Task.Run(QuickStream.Warm);
+        // Pre-warm libmpv + D3D11 gpu-next + Lua OSC right after Frame #1 renders so the very first video click pays 0ms init cost!
+        App.After(120, () => _ = WarmPlayer());
         P.FileLoaded += () =>
         {
             BgPlayers.PrewarmStandby();
@@ -1609,6 +1611,56 @@ public static class Shell
                         OpenVideo(new VideoItem { VideoId = bVid, Title = "Bench SSD Cache" }, "bench-cache");
                     });
                     App.After(8300, () => W.PostQuitMessage(0));
+                    break;
+                }
+                case "--bench-rapid" when App.Test:
+                {
+                    // Rapid-click stress benchmark: simulates sweeping 4 unrelated cards (`Prefetch(urgent: true)`) right before clicking
+                    // each of the 4 videos from the user's bug report (`ggZsG7ixR8o,fNzvlQlsg1o,qq8ievhs0FA,1SiRPG0lxgU`),
+                    // followed by a settled-hover click!
+                    var vids = v.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    string[] sweepDecoys = ["wXq0mnIEELk", "YCCfVbmEVHw", "Q8xU1phNRkk", "QS1ySSRSTHQ"];
+                    int stepMs = 700;
+                    foreach (var vid in vids)
+                    {
+                        var targetVid = vid;
+                        int fireAt = stepMs;
+                        App.After(fireAt, () =>
+                        {
+                            MediaCache.Drop(targetVid);
+                            QuickStream.Forget(targetVid);
+                            Resolver.Instance.Forget(targetVid);
+                            StreamProxy.Instance.Forget(targetVid);
+                            // Flood UrgentGate with decoy mouse-sweep cards + targetVid itself 35ms before clicking targetVid!
+                            foreach (var d in sweepDecoys) QuickStream.Prefetch(d, urgent: true);
+                            QuickStream.Prefetch(targetVid, urgent: true);
+                        });
+                        App.After(fireAt + 35, () =>
+                        {
+                            OpenVideo(new VideoItem { VideoId = targetVid, Title = "Rapid " + targetVid }, "bench-rapid");
+                        });
+                        stepMs += 2100;
+                    }
+                    // Final test: 250ms settled hover before click on the last video!
+                    if (vids.Length > 0)
+                    {
+                        var hovVid = vids[0];
+                        App.After(stepMs, () =>
+                        {
+                            T.Stop();
+                            OpenRoot("home");
+                            MediaCache.Drop(hovVid);
+                            QuickStream.Forget(hovVid);
+                            StreamProxy.Instance.Forget(hovVid);
+                            QuickStream.Prefetch(hovVid, urgent: true);
+                        });
+                        App.After(stepMs + 350, () =>
+                        {
+                            OpenVideo(new VideoItem { VideoId = hovVid, Title = "Hovered " + hovVid }, "bench-hover");
+                        });
+                        stepMs += 1700;
+                    }
+                    App.After(stepMs, () => W.PostQuitMessage(0));
                     break;
                 }
             }
@@ -3404,10 +3456,28 @@ public static class Shell
                     }
                 }
             }
-            else if (_hostVisible)
+            else
             {
-                _hostVisible = false;
-                W.ShowWindow(App.VideoHwnd, W.SW_HIDE);
+                // Pre-size App.VideoHwnd to the exact target _videoRect while still hidden so mpv's D3D11 gpu-next swapchain
+                // initializes at full target resolution instead of 16x9 (prevents first-frame ResizeBuffers stall)!
+                if (_videoWanted && vis.W > 1 && vis.H > 1)
+                {
+                    var s = Gfx.Scale;
+                    int vw = Math.Max(1, (int)MathF.Round(_videoRect.W * s));
+                    int vh = Math.Max(1, (int)MathF.Round(_videoRect.H * s));
+                    int pxL = (int)MathF.Round(_videoRect.X * s);
+                    int pxT = (int)MathF.Round(_videoRect.Y * s);
+                    if (vw != (_hostPx.R - _hostPx.L) || vh != (_hostPx.B - _hostPx.T) || pxL != _hostPx.L || pxT != _hostPx.T)
+                    {
+                        _hostPx = new W.RECT { L = pxL, T = pxT, R = pxL + vw, B = pxT + vh };
+                        W.SetWindowPos(App.VideoHwnd, 0, pxL, pxT, vw, vh, W.SWP_NOZORDER | W.SWP_NOACTIVATE | W.SWP_NOCOPYBITS | (_hostVisible ? 0u : 0x0080u /*SWP_HIDEWINDOW*/));
+                    }
+                }
+                if (_hostVisible)
+                {
+                    _hostVisible = false;
+                    W.ShowWindow(App.VideoHwnd, W.SW_HIDE);
+                }
             }
         }
         PreviewPlayer.AfterFrame(_miniVideoRect, _toastRect);

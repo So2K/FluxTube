@@ -17,10 +17,10 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Мгновенный запуск окна и старт видео за ~35 мс",
-            "Окно и превью главной ленты рисуются уже с первого кадра без серых плашек, плеер и TLS-соединение прогреваются заранее в фоне, а потоковый cut-through старт и кэш ссылок включают ролики мгновенно при клике.",
-            "Instant App Launch & ~35 ms Sub-Frame Video Start",
-            "Window and cached Home thumbnails render on Frame #1, the player and TLS socket pre-warm in the background, and cut-through streaming + persistent link caching start videos almost instantaneously on click."),
+            "Мгновенная загрузка видео без зависаний и очередей",
+            "Клик по любому ролику обходит фоновые очереди предзагрузки и отменяет лишние качки, параллельная гонка зеркал YouTube (GGC) мгновенно обходит повисшие узлы вместо ожидания 5–7 секунд, а окно и плеер прогреваются с первого кадра.",
+            "Instant Zero-Queue Video Start & GGC Failover",
+            "Video clicks bypass background prefetch queues and cancel competing downloads immediately, Happy-Eyeballs GGC hedging routes around stalled servers in milliseconds instead of 5–7s timeouts, and the player pre-warms at launch."),
         new(
             "Перехват YouTube из любого браузера (без расширений)",
             "Когда в Chrome, Edge, Яндекс, Opera, Brave, Firefox и др. открывается youtube.com или youtu.be — FluxTube сам выходит на передний план, открывает ссылку у себя и закрывает дублирующую вкладку. Включено по умолчанию, можно выключить в Настройках.",

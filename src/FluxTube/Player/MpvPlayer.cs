@@ -377,8 +377,10 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "idle", "yes");
             Opt(ctx, "input-ipc-server", @"\\.\pipe\fluxtube-mpv-" + Environment.ProcessId);
             Opt(ctx, "force-window", "immediate");
+            var shaderCacheDir = Path.Combine(Paths.Data, "mpv-shaders");
+            try { Directory.CreateDirectory(shaderCacheDir); } catch { }
             Opt(ctx, "gpu-shader-cache", "yes");
-            Opt(ctx, "gpu-shader-cache-dir", Path.Combine(Paths.Data, "mpv-shaders").Replace('\\', '/'));
+            Opt(ctx, "gpu-shader-cache-dir", shaderCacheDir.Replace('\\', '/'));
             Opt(ctx, "keep-open", "yes");
             Opt(ctx, "osc", "no");          // scripts/fluxosc.lua draws the controls
             Opt(ctx, "osd-bar", "no");
