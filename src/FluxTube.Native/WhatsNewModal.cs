@@ -17,20 +17,25 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Встроенный FluxShazam (момент, окно ±2.5 мин, всё видео)",
-            "Кнопка Shazam в шапке и режиме музыки (Ctrl+S): мгновенно распознаёт трек сейчас, ищет все треки в 5-минутном окне (±2.5 мин) или собирает полный треклист микса/видео с таймкодами.",
-            "Built-in FluxShazam (Now, ±2.5m Window, Full Video)",
-            "Click Shazam in the top bar or Music Stage (Ctrl+S) to identify the current song, scan a 5-minute (±2.5m) window, or extract every track across the entire video."),
+            "Моментальный запуск видео",
+            "Ролики теперь открываются почти сразу — без долгого кружочка загрузки. Видео подготавливаются заранее, пока вы листаете ленту или наводите мышку, а первые кадры стартуют мгновенно и плавно переходят в максимальное качество без прерывания звука.",
+            "Instant Video Startup",
+            "Videos now start almost immediately with minimal buffering. Streams prepare ahead as you browse or hover, starting the first frames instantly and smoothly upgrading to full quality without interrupting audio."),
         new(
-            "Ультра-диета по памяти (-70% RAM) и AVX2/Bloom поиск",
-            "Потребление приватной памяти снижено с ~430 МБ до ~125 МБ (DXGI Trim, EcoQoS, авто-выгрузка превью), а поиск работает на регистрах AVX2/SSE2 + 64-битном Bloom-фильтре с безопасным фолбэком.",
-            "Hyper-Diet Memory Engine (-70% RAM) & AVX2/Bloom Search",
-            "Private memory cut from ~430 MB to ~125 MB (DXGI Trim, EcoQoS, idle preview unload) with AVX2/SSE2 + 64-bit Bloom search and universal CPU fallback."),
+            "Починенный и усиленный обход YouTube",
+            "Исправлена загрузка Zapret 1/2, добавлены 3 готовые стратегии на каждый движок, кнопка «Автоподбор» (сама найдёт лучший вариант под вашего провайдера), проверка связи и автовосстановление при обрывах.",
+            "Upgraded YouTube Bypass & Auto-Pick",
+            "Fixed Zapret 1/2 downloads, added 3 ready-to-use presets per engine, 1-click Auto-Pick to find the fastest working mode for your ISP, live connection check, and automatic recovery."),
         new(
-            "Обход блокировок (DPI), Стабильная громкость, Субтитры и Discord",
-            "В Настройках → Сеть и система добавлены Zapret 2, Zapret 1, ByeDPI (без прав админа + DoH) и GoodbyeDPI (по умолчанию выкл) + статус активности в Discord. Починены субтитры и добавлена «Стабильная громкость».",
-            "Selectable DPI Bypass, Stable Volume, Subtitles & Discord RPC",
-            "Added Zapret 2, Zapret 1, zero-admin ByeDPI+DoH, and GoodbyeDPI in Settings (off by default), Discord Rich Presence, YouTube-style Stable Volume, and rock-solid json3 subtitles."),
+            "Режим слабого интернета с умной подсказкой",
+            "Главная, поиск и обложки теперь загружаются в разы быстрее на медленной сети. Если интернет просядет — FluxTube сам предложит включить лёгкий режим, а когда скорость вернётся — выключить обратно.",
+            "Slow Internet Mode with Smart Prompts",
+            "Home, search, and thumbnails now load much faster on slow connections. FluxTube automatically offers to enable Data Saver when your network slows down, and to turn it off when speed returns."),
+        new(
+            "Статистика и очистка кэша в Настройках",
+            "В Настройках появился раздел «Статистика и диагностика»: видно загрузку ЦП и памяти, скорость потока, реальное место на диске (с кнопкой «Очистить кэш») и общее число скачиваний FluxTube.",
+            "Live Stats & 1-Click Cache Cleanup",
+            "Added Statistics & Diagnostics in Settings showing live CPU/RAM usage, stream speed, real disk space with a 1-click Clear Cache button, and FluxTube community download stats."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>
