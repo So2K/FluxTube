@@ -639,11 +639,11 @@ public sealed class StreamProxy
         }
     }
 
-    /// <summary>Sends and waits for the response headers, 10 s at most (the body is read by the caller).</summary>
+    /// <summary>Sends and waits for the response headers (snappy 5.5s timeout on normal networks so dropped DPI handshakes retry immediately on a fresh socket).</summary>
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(10_000);
+        limit.CancelAfter(AppSettings.Current.SlowNetMode ? 10_000 : 5_500);
         try { return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new HttpRequestException("googlevideo did not answer"); }
     }
@@ -722,10 +722,10 @@ public sealed class StreamProxy
             if (code is 401 or 403) e.AuthFails++;
             if (e.Fragile || attempt >= e.Retries || code is not (401 or 403 or 404 or 410 or 429 or 500 or 502 or 503))
             {
-                if (code is (401 or 403 or 404 or 410 or 429 or 503) && mayRefresh && !e.Fragile && await RefreshLinkAsync(e, force: code == 401, preferResolver: code == 401 && e.AuthFails >= 2)) { attempt = -1; continue; }
+                if (code is (401 or 403 or 404 or 410 or 429 or 503) && mayRefresh && !e.Fragile && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: code is 401 or 403)) { attempt = -1; continue; }
                 throw new HttpRequestException($"googlevideo {code}");
             }
-            if (code is (401 or 403 or 410) && mayRefresh && !e.Fragile && (code == 401 || attempt == 1) && await RefreshLinkAsync(e, force: code == 401, preferResolver: code == 401 && e.AuthFails >= 2)) { attempt = -1; continue; }
+            if (code is (401 or 403 or 410) && mayRefresh && !e.Fragile && (code is 401 or 403 || attempt == 1) && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: code is 401 or 403)) { attempt = -1; continue; }
             await Task.Delay(300 * (attempt + 1), ct);
         }
     }
@@ -830,9 +830,9 @@ public sealed class StreamProxy
                     pos += n;
                     continue;
                 }
-                // 2. adaptive chunk sizing: tiny first chunk (256-512 KB) for instant first frame, then dynamically ramps up to 4 MB on fast links or stays 256 KB-1 MB on slow links
+                // 2. adaptive chunk sizing: tiny 256 KB first chunk on seeks & starts for instant keyframe TTFB, then dynamically ramps up to 4 MB on fast links
                 long maxChunk = AppSettings.Current.SlowNetMode ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
-                var size = first ? Math.Min(maxChunk, AppSettings.Current.SlowNetMode ? 256 * 1024 : 512 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
+                var size = first ? Math.Min(maxChunk, (start > 0 || AppSettings.Current.SlowNetMode) ? 256 * 1024 : 512 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);

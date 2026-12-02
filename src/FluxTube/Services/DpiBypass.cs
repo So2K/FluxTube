@@ -448,7 +448,8 @@ public static class DpiBypass
 
     private static string BuildEngineArgs(string mode, string hostList, string gvList, int preset) => (mode, preset % PresetCount) switch
     {
-        // Zapret 2 (winws2): 3 battle-tested presets + dedicated googlevideo anti-throttling rule
+        // Zapret 2 (winws2): 3 battle-tested RU TSPU presets specifically tuned for GGC (googlevideo.com) without poisoning TLS!
+        // Preset #1: badsum fake (always dropped by GGC NIC, never poisons handshake!) + multisplit at 1,midsld
         ("zapret2", 0) =>
             "--wf-tcp-out=80,443 --wf-udp-out=443 " +
             "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
@@ -456,8 +457,9 @@ public static class DpiBypass
             "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=6 --new " +
             $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:tcp_seq=-10000 --lua-desync=multisplit:pos=1,midsld --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_seq=-10000 --lua-desync=multisplit:pos=1,midsld",
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:badsum --lua-desync=multisplit:pos=1,midsld --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:badsum --lua-desync=multisplit:pos=1,midsld",
+        // Preset #2: Pure multidisorder (zero fake packets — works when ISP drops badsum/badseq)
         ("zapret2", 1) =>
             "--wf-tcp-out=80,443 --wf-udp-out=443 " +
             "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
@@ -465,8 +467,9 @@ public static class DpiBypass
             "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=8 --new " +
             $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:tcp_md5 --lua-desync=multidisorder:pos=1,midsld --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_md5 --lua-desync=multidisorder:pos=1,midsld",
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=multidisorder:pos=1,midsld --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=multidisorder:pos=1,midsld",
+        // Preset #3: Aggressive autottl + badsum fake + seqovl=652
         ("zapret2", _) =>
             "--wf-tcp-out=80,443 --wf-udp-out=443 " +
             "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
@@ -474,38 +477,38 @@ public static class DpiBypass
             "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=11 --new " +
             $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=10:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=2:seqovl=652 --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=2:seqovl=652",
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:ip_autottl=-2,3-20:badsum --lua-desync=multisplit:pos=2:seqovl=652 --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:ip_autottl=-2,3-20:badsum --lua-desync=multisplit:pos=2:seqovl=652",
 
-        // Zapret 1 (winws): 3 battle-tested presets + dedicated googlevideo anti-throttling rule
+        // Zapret 1 (winws): 3 battle-tested presets (badsum+multisplit -> pure multidisorder -> seqovl+autottl+badsum)
         ("zapret1", 0) =>
             "--wf-tcp=80,443 --wf-udp=443 " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
-            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=badseq --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=8 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-fooling=badsum --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badsum --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badsum --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
         ("zapret1", 1) =>
             "--wf-tcp=80,443 --wf-udp=443 " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=8 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
-            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,split2 --dpi-desync-fooling=md5sig --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=8 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=multisplit --dpi-desync-split-pos=method+2 --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=multidisorder --dpi-desync-split-pos=1,midsld --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=multidisorder --dpi-desync-split-pos=1,midsld",
         ("zapret1", _) =>
             "--wf-tcp=80,443 --wf-udp=443 " +
             $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
-            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=badseq --new " +
-            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=10 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=8 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=badsum --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=6 --dpi-desync-fooling=badsum,badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=6 --dpi-desync-fooling=badsum,badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
 
         // GoodbyeDPI: 3 presets (FakeGen -> AutoTTL -> Kyber/Max-Split)
         ("goodbyedpi", 0) => $"-9 -e 1 -q --fake-gen 29 --fake-resend 2 --blacklist \"{hostList}\"",
         ("goodbyedpi", 1) => $"-5 -e 1 -q --auto-ttl 1-4-10 --fake-gen 29 --blacklist \"{hostList}\"",
         ("goodbyedpi", _) => $"-9 -e 2 -f 2 -q --wrong-seq --fake-gen 29 --fake-resend 3 --blacklist \"{hostList}\"",
 
-        // ByeDPI (ciadpi.exe): 3 multi-strategy chains with --auto=torst
-        ("byedpi", 0) => $"--ip 127.0.0.1 --port {CiadpiPort} --split 1 --disorder 3+s --tlsrec 1+s --auto=torst --split 1 --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s",
-        ("byedpi", 1) => $"--ip 127.0.0.1 --port {CiadpiPort} --oob 1 --tlsrec 1+s --auto=torst --disorder 1 --tlsrec 3+s --auto=torst --split 2 --fake -1 --ttl 6 --tlsrec 1+s",
-        ("byedpi", _) => $"--ip 127.0.0.1 --port {CiadpiPort} --fake -1 --ttl 5 --disorder 1 --tlsrec 1+s --auto=torst --split 1 --oob 2 --tlsrec 1+s",
+        // ByeDPI (ciadpi.exe): Windows-safe user-space strategies (--split + --oob + --tlsrec first, avoiding broken Windows --fake TTL)
+        ("byedpi", 0) => $"--ip 127.0.0.1 --port {CiadpiPort} --oob 1 --tlsrec 1+s --auto=torst --split 1 --tlsrec 1+s --auto=torst --disorder 1 --tlsrec 3+s",
+        ("byedpi", 1) => $"--ip 127.0.0.1 --port {CiadpiPort} --split 1 --oob 2 --tlsrec 1+s --auto=torst --split 2 --tlsrec 3+s --auto=torst --oob 1 --split 1",
+        ("byedpi", _) => $"--ip 127.0.0.1 --port {CiadpiPort} --disorder 1 --tlsrec 1+s --auto=torst --oob 1 --split 1 --tlsrec 1+s --auto=torst --split 1+s --tlsrec 1+s",
         _ => "",
     };
 
@@ -879,16 +882,22 @@ public static class DpiBypass
             http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
             using var resp = await http.GetAsync("https://www.youtube.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             using var imgResp = await http.GetAsync("https://i.ytimg.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var gvResp = await http.GetAsync("https://redirector.googlevideo.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             sw.Stop();
             int ms = (int)sw.ElapsedMilliseconds;
-            if ((int)resp.StatusCode is >= 200 and < 400 && (int)imgResp.StatusCode is >= 200 and < 400)
+            bool ytOk = (int)resp.StatusCode is >= 200 and < 400;
+            bool imgOk = (int)imgResp.StatusCode is >= 200 and < 400;
+            bool gvOk = (int)gvResp.StatusCode is >= 200 and < 400;
+            if (ytOk && imgOk && gvOk)
             {
                 _lastTestOk = true;
-                _lastTestMsg = L.T($"✓ YouTube + CDN доступны ({ms} мс)", $"✓ YouTube + CDN reachable ({ms} ms)");
+                _lastTestMsg = L.T($"✓ YouTube + Видео (GGC) доступны ({ms} мс)", $"✓ YouTube + Video (GGC) reachable ({ms} ms)");
                 return (true, ms, _lastTestMsg);
             }
             _lastTestOk = false;
-            _lastTestMsg = $"✗ HTTP {(int)resp.StatusCode}/{(int)imgResp.StatusCode} ({ms} ms)";
+            _lastTestMsg = !gvOk
+                ? L.T($"✗ Главная ок, но googlevideo заблокирован ({ms} мс) — смените стратегию/движок", $"✗ Home ok, but googlevideo blocked ({ms} ms) — switch preset/engine")
+                : $"✗ HTTP {(int)resp.StatusCode}/{(int)imgResp.StatusCode}/{(int)gvResp.StatusCode} ({ms} ms)";
             return (false, ms, _lastTestMsg);
         }
         catch (Exception ex)
@@ -1227,8 +1236,14 @@ public static class DpiBypass
                         if (target > prev)
                         {
                             await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, target - prev, ct).ConfigureAwait(false);
+                            // Inject 1-byte TCP Out-Of-Band urgent marker right after the first SNI byte (same technique as ByeDPI --oob 1):
+                            // TSPU DPI includes the OOB byte in its stream signature (breaking SNI match on googlevideo.com), while Linux GGC drops it cleanly!
+                            if (sliceIndex == 2)
+                            {
+                                try { upstreamStream.Socket.Send(new byte[] { 0x61 }, SocketFlags.OutOfBand); } catch { }
+                            }
                             prev = target;
-                            if (sliceIndex++ < 2) await Task.Delay(1, ct).ConfigureAwait(false);
+                            if (sliceIndex++ < 3) await Task.Delay(2, ct).ConfigureAwait(false);
                         }
                     }
 

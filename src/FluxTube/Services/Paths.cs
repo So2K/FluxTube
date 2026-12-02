@@ -124,21 +124,54 @@ public static class Paths
     }
 
     private static readonly object _logLock = new();
+    private static readonly Queue<string> _recentLogs = new(120);
     private static int _logWrites;
+    private static int _logSeq;
 
-    public static void Log(string msg)
+    public static int LogSequence => Volatile.Read(ref _logSeq);
+
+    public static string[] SnapshotRecentLogs()
+    {
+        lock (_logLock) return _recentLogs.ToArray();
+    }
+
+    public static void ClearLogs()
     {
         try
         {
             var path = Path.Combine(Logs, "app.log");
             lock (_logLock)
             {
+                _recentLogs.Clear();
+                Interlocked.Increment(ref _logSeq);
+                if (File.Exists(path)) File.WriteAllText(path, "");
+            }
+        }
+        catch { }
+    }
+
+    public static void LogVerbose(string msg)
+    {
+        if (AppSettings.Current.DevVerboseLog) Log("[DBG] " + msg);
+    }
+
+    public static void Log(string msg)
+    {
+        try
+        {
+            var path = Path.Combine(Logs, "app.log");
+            var line = $"{DateTime.Now:HH:mm:ss} {msg}";
+            lock (_logLock)
+            {
+                if (_recentLogs.Count >= 120) _recentLogs.Dequeue();
+                _recentLogs.Enqueue(line);
+                Interlocked.Increment(ref _logSeq);
                 if ((++_logWrites & 0xFF) == 1 && File.Exists(path) && new FileInfo(path).Length > 5L * 1024 * 1024)
                 {
                     var old = Path.Combine(Logs, "app.old.log");
                     try { File.Move(path, old, overwrite: true); } catch { }
                 }
-                File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {msg}{Environment.NewLine}");
+                File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd} {line}{Environment.NewLine}");
             }
         }
         catch { }

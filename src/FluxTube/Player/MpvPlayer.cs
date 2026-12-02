@@ -385,8 +385,8 @@ public sealed class MpvPlayer : IDisposable
             // StreamProxy already caches chunks on SSD over 127.0.0.1 loopback (>2 GB/s): 28 MiB forward + 8 MiB back saves ~172 MB of duplicate RAM!
             Opt(ctx, "demuxer-max-bytes", "28MiB");
             Opt(ctx, "demuxer-max-back-bytes", "8MiB");
-            // Allow dropping non-reference frames during exact HR-seek so 4K/60 seeks snap to exact A/V sync without multi-second stalls
-            Opt(ctx, "hr-seek", "yes");
+            // Fast keyframe-aligned seeks (like YouTube Web): decodes 1 frame instead of 100-300 intermediate frames for instant ~50-150ms timeline jumps!
+            Opt(ctx, "hr-seek", "no");
             Opt(ctx, "hr-seek-framedrop", "yes");
             Opt(ctx, "cache", "yes");
             Opt(ctx, "cache-pause", "yes");
@@ -849,11 +849,11 @@ public sealed class MpvPlayer : IDisposable
         var t = string.IsNullOrEmpty(title) ? s.Title : title;
         if (!string.IsNullOrEmpty(t)) opts.Add("force-media-title=" + Escaped(t));
 
-        // Seamless ABR Fast Start: if full-quality head isn't buffered yet and a -2 tier starter (<=720p) is available,
-        // open the lightweight starter track immediately for instant first frames, then silently pre-buffer & swap to full quality!
+        // Optional ABR Fast Start (opt-in for slow networks; never used on short videos or when full-quality head is already ready)
         bool useAbr = AppSettings.Current.AbrFastStart
             && VideoEnabled
             && !s.IsLive
+            && s.Duration > 90
             && !string.IsNullOrEmpty(s.AbrStarterVideo)
             && s.AbrStarterVideo != s.Video
             && !StreamProxy.Instance.HeadReady(s.Video);
@@ -898,15 +898,10 @@ public sealed class MpvPlayer : IDisposable
                 await Task.Delay(450).ConfigureAwait(false);
                 if (Volatile.Read(ref _loadGen) != myGen || !IsReady || !VideoEnabled) return;
 
-                // 5. Atomic seamless track switch (audio stays 100% untouched!)
+                // 5. Atomic seamless track switch (audio stays 100% untouched; keep track 1 intact so mpv seeking stays fast!)
                 Set("vid", "2");
                 CurrentUrl = fullVideoUrl;
                 Paths.Log($"abr {videoId}: seamless upgrade {starterHeight}p -> full quality");
-
-                // 6. Cleanly drop starter track once full-quality track is firmly active
-                await Task.Delay(600).ConfigureAwait(false);
-                if (Volatile.Read(ref _loadGen) == myGen && IsReady)
-                    Command("video-remove", "1");
             }
             catch (Exception ex)
             {
@@ -1031,7 +1026,7 @@ public sealed class MpvPlayer : IDisposable
         Command("cycle", "pause");
     }
     public void SetPause(bool p) { Paused = p; Set("pause", p ? "yes" : "no"); }
-    public void SeekAbsolute(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute"); }
+    public void SeekAbsolute(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes"); }
     /// <summary>Keyframe-aligned seek for SponsorBlock auto-skips: instant video+audio lock with zero frozen D3D11VA frames.</summary>
     public void SeekKeyframe(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
     public void ShowText(string text, int ms = 1800) => Command("show-text", text, ms.ToString());
@@ -1097,16 +1092,18 @@ public sealed class MpvPlayer : IDisposable
         var ctx = Volatile.Read(ref _ctx);
         if (ctx == IntPtr.Zero || _disposed || !HasActiveVideo || Buffering || !_voConfigured) return;
         long now = Environment.TickCount64;
-        // Never issue screenshot-raw during load/seek/reconfig settling (prevents GPU readback races with VO init!)
-        if (now - Volatile.Read(ref _lastTransitionAt) < 1200) return;
-        // screenshot-raw converts the FULL decoded frame to RGB on mpv's playback thread: at 1080p+ doing that several
-        // times a second steals 10-50 ms per call and makes playback visibly stutter. Throttle by resolution.
+        // Grab the very first frame quickly (350ms) so the theme adapts immediately on video open,
+        // then throttle screenshot-raw readbacks safely by resolution so mpv's playback thread NEVER stutters!
+        bool needFirst;
+        lock (_sampleLock) needFirst = _latestSample.Gen == 0 || _latestSample.MediaKey != ActiveMediaKey;
+        if (now - Volatile.Read(ref _lastTransitionAt) < (needFirst ? 350 : 1200)) return;
         long pixels = (long)Volatile.Read(ref _videoWidth) * Math.Max(1, Volatile.Read(ref _videoHeight));
-        long minGap = Paused ? 250
+        long minGap = needFirst ? 200
+            : Paused ? 400
             : pixels > 2560L * 1440 ? 3000
-            : pixels > 1920L * 1080 ? 1800
-            : pixels > 1280L * 720 ? 1000
-            : 600;
+            : pixels > 1920L * 1080 ? 2000
+            : pixels > 1280L * 720 ? 1200
+            : 800;
         if (now - Volatile.Read(ref _lastFrameSampleAt) < minGap) return;
         if (Interlocked.CompareExchange(ref _frameSampleInFlight, 1, 0) != 0)
         {
@@ -1207,12 +1204,19 @@ public sealed class MpvPlayer : IDisposable
             default: rOff = 2; gOff = 1; bOff = 0; break;
         }
 
-        // 24 circular hue bins (15° resolution) + 5x3 (15-zone) chroma-weighted spatial grid
+        // 24 circular hue bins (15° resolution):
+        //   - Popularity histogram (hr/hg/hb/hw): finds the TRUE most popular color in the frame for background/atmosphere (dom1)
+        //   - Vibrancy histogram (ar/ag/ab/aw): finds the cleanest, most harmonious vibrant accent color in the frame (dom2)
         Span<double> hr = stackalloc double[24];
         Span<double> hg = stackalloc double[24];
         Span<double> hb = stackalloc double[24];
         Span<double> hw = stackalloc double[24];
-        Span<double> smoothW = stackalloc double[24];
+        Span<double> vr = stackalloc double[24];
+        Span<double> vg = stackalloc double[24];
+        Span<double> vb = stackalloc double[24];
+        Span<double> vw = stackalloc double[24];
+        Span<double> smoothPop = stackalloc double[24];
+        Span<double> smoothAcc = stackalloc double[24];
         Span<double> zR = stackalloc double[15];
         Span<double> zG = stackalloc double[15];
         Span<double> zB = stackalloc double[15];
@@ -1272,8 +1276,12 @@ public sealed class MpvPlayer : IDisposable
                     mx == r ? ((g - b) / d + (g < b ? 6f : 0f)) :
                     mx == g ? ((b - r) / d + 2f) : ((r - g) / d + 4f);
                 int bin = Math.Clamp((int)(hue * 4f) % 24, 0, 23);
-                double weight = sat * Math.Sqrt(sat) * (0.28 + mx * 0.72);
-                hr[bin] += r * weight; hg[bin] += g * weight; hb[bin] += b * weight; hw[bin] += weight;
+                // Popularity weight: pixel area + mild chroma so the truly dominant color wins dom1
+                double popWeight = (0.45 + sat * 0.85) * (0.35 + mx * 0.65);
+                hr[bin] += r * popWeight; hg[bin] += g * popWeight; hb[bin] += b * popWeight; hw[bin] += popWeight;
+                // Vibrant accent weight: sat^3 strongly prefers clean vivid hues (blues/cyans/violets/reds) over muddy brown/gray
+                double accWeight = sat * sat * sat * (0.25 + mx * 0.75);
+                vr[bin] += r * accWeight; vg[bin] += g * accWeight; vb[bin] += b * accWeight; vw[bin] += accWeight;
             }
         }
 
@@ -1297,18 +1305,24 @@ public sealed class MpvPlayer : IDisposable
         br = grid.Cell(4, 2);
         center = grid.Cell(2, 1);
 
-        // 3-bin circular smoothing prevents sudden jumps when scene hue sits right on a bin border
+        // 3-bin circular smoothing: best1 = most popular scene color, best2 = best harmonious vibrant accent color
         int best1 = -1, best2 = -1;
         for (int i = 0; i < 24; i++)
         {
-            smoothW[i] = hw[(i + 23) % 24] * 0.25 + hw[i] * 0.50 + hw[(i + 1) % 24] * 0.25;
-            if (smoothW[i] > 0.0001 && (best1 < 0 || smoothW[i] > smoothW[best1])) best1 = i;
+            smoothPop[i] = hw[(i + 23) % 24] * 0.25 + hw[i] * 0.50 + hw[(i + 1) % 24] * 0.25;
+            smoothAcc[i] = vw[(i + 23) % 24] * 0.25 + vw[i] * 0.50 + vw[(i + 1) % 24] * 0.25;
+            if (smoothPop[i] > 0.0001 && (best1 < 0 || smoothPop[i] > smoothPop[best1])) best1 = i;
         }
+        // Pick the best harmonious vibrant accent from the video:
+        // bonus for complementary/triadic/analogous contrast (>= 3 bins away) while letting a much more vivid hue win!
+        double bestAccScore = 0;
         for (int i = 0; i < 24; i++)
         {
-            if (smoothW[i] <= 0.0001 || i == best1) continue;
-            int dist = Math.Min(Math.Abs(i - best1), 24 - Math.Abs(i - best1));
-            if (dist >= 3 && (best2 < 0 || smoothW[i] > smoothW[best2])) best2 = i;
+            if (smoothAcc[i] <= 0.0001) continue;
+            int dist = best1 >= 0 ? Math.Min(Math.Abs(i - best1), 24 - Math.Abs(i - best1)) : 6;
+            double harmonyBonus = dist is >= 4 and <= 12 ? 1.45 : (dist >= 2 ? 1.15 : 0.85);
+            double score = smoothAcc[i] * harmonyBonus;
+            if (score > bestAccScore) { bestAccScore = score; best2 = i; }
         }
 
         float chromaticFrac = chromaticSamples / (float)Math.Max(1, visibleSamples);
@@ -1353,7 +1367,7 @@ public sealed class MpvPlayer : IDisposable
         dom1 = PackCluster(hr, hg, hb, hw, best1, 0xFFD0D4DCu);
         if (best2 >= 0)
         {
-            dom2 = PackCluster(hr, hg, hb, hw, best2, dom1);
+            dom2 = PackCluster(vr, vg, vb, vw, best2, dom1);
         }
         else
         {

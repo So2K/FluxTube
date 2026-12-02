@@ -92,6 +92,19 @@ public static class Shell
     public static string? ActiveTabKey => _tab >= 0 && _tab < _tabs.Count ? _tabs[_tab].Key : null;
 
     /// <summary>Toggles zero-GPU Audio-Only Music Mode (suspends mpv video decoder immediately while keeping audio & waves).</summary>
+    /// <summary>Completely reopens the currently open/playing video from scratch with fresh links (Ctrl+R / Reload button).</summary>
+    public static void ReopenCurrentVideo()
+    {
+        var v = (_cur as WatchPage)?.Video ?? T.Current;
+        if (v == null || string.IsNullOrEmpty(v.VideoId)) return;
+        double pos = (P.CurrentVideoId == v.VideoId && P.TimePos > 1.0 && (P.Duration <= 0 || P.TimePos < P.Duration - 2.0)) ? P.TimePos : 0;
+        bool wasPaused = P.Paused;
+        QuickStream.Forget(v.VideoId);
+        Resolver.Instance.Forget(v.VideoId);
+        Toast(L.T("Переоткрываю видео…", "Reloading video…"), Th.Brand, 1600);
+        T.Play(v, T.CurrentSource ?? "reload", pos, wasPaused);
+    }
+
     public static void ToggleAudioOnlyMode()
     {
         var s = AppSettings.Current;
@@ -1339,6 +1352,23 @@ public static class Shell
         _args = args;
         ThumbPack.Open();
         if (!App.Test) DpiBypass.InitFromSettings();
+        if (!App.Test)
+        {
+            GameMode.Changed += (on, game) =>
+            {
+                if (on)
+                {
+                    if (!Pip.Active && P.HasMedia && P.VideoEnabled)
+                        P.SetVideoEnabled(false);
+                }
+                else
+                {
+                    if (!AppSettings.Current.AudioOnlyMode && P.HasMedia && !P.VideoEnabled)
+                        P.SetVideoEnabled(true);
+                }
+            };
+            GameMode.Start();
+        }
         ImpulseBank.PrewarmAllAsync();
         MediaCache.IsActive = BgPlayers.HasVideo;
         ThreadPool.SetMinThreads(4, 2);
@@ -1396,6 +1426,11 @@ public static class Shell
         };
         T.PlaybackUnavailable += msg => { ClearPendingHandoff(restoreMute: true); Toast(msg, Th.Brand, 9000); };
         T.LosslessNotice += (msg, ok) => Toast(msg, ok ? 0xFF20F0BEu : Th.Warn, 3800);
+        T.VideoStartMeasured += (vid, ms, via) =>
+        {
+            if (AppSettings.Current.DevPerfOverlay)
+                App.Post(() => Toast(L.T($"Старт видео: {ms} мс ({via})", $"Video start: {ms} ms ({via})"), ms <= 400 ? Th.Good : Th.Brand, 2600));
+        };
         StreamProxy.NetworkSpeedSuggestion += (suggestSlow, mbps) => App.Post(() =>
         {
             if (suggestSlow && !AppSettings.Current.SlowNetMode)
@@ -3811,6 +3846,7 @@ public static class Shell
             VinylEngine.Shutdown();
             Sfx.Shutdown();
             DiscordRpc.Shutdown();
+            GameMode.Stop();
             DpiBypass.Shutdown();
             ShazamEngine.Shutdown();
             BgPlayers.DisposeAll();

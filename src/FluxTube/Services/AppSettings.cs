@@ -59,13 +59,13 @@ public sealed class AppSettings
     public DateTime LastYtDlpUpdate { get; set; }
     public DateTime LastPyUpdate { get; set; }
     /// <summary>Disk cache of played streams, megabytes. 0 turns it off.</summary>
-    public int CacheLimitMb { get; set; } = 1024;
+    public int CacheLimitMb { get; set; } = 2048;
     /// <summary>Start a new video at once in 360p while the full-quality stream is being prepared.</summary>
     public bool QuickStart { get; set; } = true;
     /// <summary>Right-click on the picture pauses (off: it opens the video menu).</summary>
     public bool RightClickPause { get; set; } = true;
     /// <summary>Colour theme by name (see Themes in the native shell) and an optional accent override, "#RRGGBB" or empty.</summary>
-    public string Theme { get; set; } = "FluxTube";
+    public string Theme { get; set; } = "Адаптивная (видео)";
     /// <summary>Search keeps only results whose title or channel really contains the words asked for.</summary>
     public bool SearchStrict { get; set; } = true;
     /// <summary>Channels the user never wants to see in search and recommendations (channel ids).</summary>
@@ -91,7 +91,7 @@ public sealed class AppSettings
     /// <summary>Video player OSC style ("flux" = FluxTube floating glass dock matching app style, "youtube" = classic YouTube edge bar), persisted across restarts.</summary>
     public string PlayerStyle { get; set; } = "youtube";
     /// <summary>Apple iOS ProMotion-style smooth video motion (GPU temporal frame interpolation + VSync display-resample + Retina scaling).</summary>
-    public bool AppleSmoothMotion { get; set; } = false;
+    public bool AppleSmoothMotion { get; set; } = true;
     /// <summary>Enables the detailed Video &amp; Channel Analytics studio button with animated charts on WatchPage and ChannelPage.</summary>
     public bool AnalyticsEnabled { get; set; } = true;
     /// <summary>Seasonal overlay effect that can be applied on top of ANY theme: "none", "newyear" (snowflakes), or "halloween" (pumpkins).</summary>
@@ -157,7 +157,7 @@ public sealed class AppSettings
     /// <summary>When enabled, copying any YouTube link in Telegram/Discord/outside FluxTube automatically opens it in FluxTube (zero browser change needed).</summary>
     public bool AutoOpenCopiedYouTubeLinks { get; set; } = false;
     /// <summary>Automatically suspends mpv video decoding (vid=no) whenever FluxTube is minimized or viewing another tab.</summary>
-    public bool AutoSuspendVideoWhenHidden { get; set; } = false;
+    public bool AutoSuspendVideoWhenHidden { get; set; } = true;
     /// <summary>Live audio visualizer style ("bars_wave", "cyber", "bars", "orbit", "matrix", "pulse", "ribbon", "off").</summary>
     public string VisualizerStyle { get; set; } = "bars_wave";
     /// <summary>Disable the 0.82 soft-knee auto-limiter ceiling on the frequency visualizer so peaks can shoot as high as boosted.</summary>
@@ -165,9 +165,9 @@ public sealed class AppSettings
     /// <summary>Frequency visualizer sensitivity / height multiplier (0.6..3.0, default 1.0).</summary>
     public float VisualizerBoost { get; set; } = 1.0f;
     /// <summary>Backdrop &amp; frosted glass style ("off", "soft", "matte", "mesh", "kawaii", "neon").</summary>
-    public string FrostedGlass { get; set; } = "matte";
+    public string FrostedGlass { get; set; } = "soft";
     /// <summary>Hardware Direct2D GPU stencil glass &amp; stylization shader ("acrylic", "liquid", "toon", "poster", "sketch", "off").</summary>
-    public string UiGlassShader { get; set; } = "acrylic";
+    public string UiGlassShader { get; set; } = "off";
     /// <summary>Seamless GPU background pattern overlay ("none", "paws", "lines", "grid", "dots", "waves", "hex", "hearts", "stars", "circuit", "sakura").</summary>
     public string BgPattern { get; set; } = "none";
     /// <summary>Background pattern opacity (0.04..0.55).</summary>
@@ -197,7 +197,7 @@ public sealed class AppSettings
     /// <summary>Application UI language ("ru" or "en"). Separate from YouTube content language (Hl).</summary>
     public string UiLanguage { get; set; } = "ru";
     /// <summary>Hardware-accelerated GPU DirectionalBlur motion blur on UI scrolling, transitions, and Shorts swipes.</summary>
-    public bool UiMotionBlur { get; set; } = true;
+    public bool UiMotionBlur { get; set; } = false;
     /// <summary>UI motion blur shutter strength ("soft", "medium", "cinema").</summary>
     public string UiMotionBlurStrength { get; set; } = "medium";
     /// <summary>YouTube Shorts ad &amp; sponsored video auto-blocker ("off", "standard", "max").</summary>
@@ -222,7 +222,9 @@ public sealed class AppSettings
     /// <summary>Shake intensity preset in Music Mode ("off", "low", "med", "high").</summary>
     public string MusicShakeLevel { get; set; } = "med";
     public bool MusicImpactEffects { get; set; } = true;
-    public bool VideoBeatShake { get; set; } = true;
+    public bool VideoBeatShake { get; set; } = false;
+    /// <summary>Automatically detects running PC games (fullscreen, borderless, Steam/Epic/Riot/etc.) and switches FluxTube to 0% GPU Game Mode (audio keeps playing).</summary>
+    public bool AutoGameMode { get; set; } = true;
     /// <summary>Automatically upgrade music playback to Lossless FLAC via Monochrome / HiFi-API / local cache without delaying start.</summary>
     public bool LosslessAutoUpgrade { get; set; } = true;
     /// <summary>Optional private self-hosted hifi-api base URL (highest priority over public pool).</summary>
@@ -253,8 +255,12 @@ public sealed class AppSettings
     public bool DpiBlockQuic { get; set; } = true;
     /// <summary>Slow internet / data-saver mode: lighter thumbnails, fewer parallel requests, adaptive small initial chunks, pauses speculative prefetch.</summary>
     public bool SlowNetMode { get; set; } = false;
-    /// <summary>Seamless ABR fast start (ON by default): loads first frames 2 tiers lower (&lt;=720p) for instant first frame, then seamlessly upgrades video track in background without audio interruption.</summary>
+    /// <summary>Seamless ABR fast start (ON by default): loads first frames 2 tiers lower (&lt;=720p) on uncached videos (&gt;90s), then upgrades video track in background without audio interruption.</summary>
     public bool AbrFastStart { get; set; } = true;
+    /// <summary>Developer option: enables verbose diagnostic logging for video loading, DPI bypass, subtitles, and errors.</summary>
+    public bool DevVerboseLog { get; set; } = false;
+    /// <summary>Developer option: shows a live timing toast (ms to first frame &amp; source) whenever a video starts.</summary>
+    public bool DevPerfOverlay { get; set; } = false;
     /// <summary>User-saved custom DSP Studio presets.</summary>
     public List<SavedAudioPreset> CustomAudioPresets { get; set; } = [];
     /// <summary>Optional custom sound display names per UI sound slot (normalized WAV copies stored in .fluxtube/sfx).</summary>
@@ -285,6 +291,16 @@ public sealed class AppSettings
             if (gen != Volatile.Read(ref _saveGen)) return;
             Save();
         });
+    }
+
+    /// <summary>Resets all settings to fast, clean defaults while preserving LastSeenVersion and login cookies.</summary>
+    public static AppSettings ResetToDefaults()
+    {
+        var seen = Current.LastSeenVersion;
+        var fresh = new AppSettings { LastSeenVersion = seen };
+        Current = fresh;
+        fresh.Save();
+        return fresh;
     }
 
     public void Save()

@@ -17,25 +17,25 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Моментальный запуск видео",
-            "Ролики теперь открываются почти сразу — без долгого кружочка загрузки. Видео подготавливаются заранее, пока вы листаете ленту или наводите мышку, а первые кадры стартуют мгновенно и плавно переходят в максимальное качество без прерывания звука.",
-            "Instant Video Startup",
-            "Videos now start almost immediately with minimal buffering. Streams prepare ahead as you browse or hover, starting the first frames instantly and smoothly upgrading to full quality without interrupting audio."),
+            "Игровой режим (0% GPU в играх) и быстрые настройки",
+            "FluxTube сам замечает, когда вы зашли в игру (Steam, Epic, Riot, Roblox, Minecraft и любые полноэкранные игры), снижает нагрузку на видеокарту до ~0% и оставляет чистый звук. Тема «Адаптивная (видео)» с глубоким чёрным и iOS-сглаживание теперь включены по умолчанию.",
+            "Auto Game Mode (0% GPU) & Fast Defaults",
+            "FluxTube automatically detects running games (Steam, Epic, Riot, Roblox, Minecraft, fullscreen/borderless), drops GPU usage to ~0% while keeping audio playing. Deep-black Adaptive (Video) theme and iOS Smooth Motion are now on by default."),
         new(
-            "Починенный и усиленный обход YouTube",
-            "Исправлена загрузка Zapret 1/2, добавлены 3 готовые стратегии на каждый движок, кнопка «Автоподбор» (сама найдёт лучший вариант под вашего провайдера), проверка связи и автовосстановление при обрывах.",
-            "Upgraded YouTube Bypass & Auto-Pick",
-            "Fixed Zapret 1/2 downloads, added 3 ready-to-use presets per engine, 1-click Auto-Pick to find the fastest working mode for your ISP, live connection check, and automatic recovery."),
+            "Моментальная перемотка, Shorts и перезагрузка (Ctrl+R)",
+            "Перемотка по таймлайну и свайпы в Shorts стали в разы быстрее, починено зависание картинки перед скипом рекламы SponsorBlock, а по Ctrl+R (или кнопке ↻ под видео) можно полностью переоткрыть ролик с текущей секунды.",
+            "Instant Seeking, Faster Shorts & Ctrl+R Reload",
+            "Timeline seeks and Shorts swipes are much faster, SponsorBlock startup video freezes are fixed, and Ctrl+R (or the ↻ button) reloads the current video cleanly from its timestamp."),
         new(
-            "Режим слабого интернета с умной подсказкой",
-            "Главная, поиск и обложки теперь загружаются в разы быстрее на медленной сети. Если интернет просядет — FluxTube сам предложит включить лёгкий режим, а когда скорость вернётся — выключить обратно.",
-            "Slow Internet Mode with Smart Prompts",
-            "Home, search, and thumbnails now load much faster on slow connections. FluxTube automatically offers to enable Data Saver when your network slows down, and to turn it off when speed returns."),
+            "Починенные субтитры и стабильный обход YouTube",
+            "Субтитры снова загружаются на всех видео (с автопереводом и резервным движком). Обход блокировок получил аккуратный интерфейс, улучшенные стратегии для видео-серверов (GGC), кнопку «Автоподбор» и проверку связи.",
+            "Fixed Subtitles & Stable YouTube Bypass",
+            "Subtitles now load reliably on all videos with auto-translation fallback. The DPI bypass card has a clean layout, upgraded video-server (GGC) strategies, 1-click Auto-Pick, and live connection testing."),
         new(
-            "Статистика и очистка кэша в Настройках",
-            "В Настройках появился раздел «Статистика и диагностика»: видно загрузку ЦП и памяти, скорость потока, реальное место на диске (с кнопкой «Очистить кэш») и общее число скачиваний FluxTube.",
-            "Live Stats & 1-Click Cache Cleanup",
-            "Added Statistics & Diagnostics in Settings showing live CPU/RAM usage, stream speed, real disk space with a 1-click Clear Cache button, and FluxTube community download stats."),
+            "Вкладка «Разработчикам» и сброс настроек",
+            "В Настройках появились вкладка «Разработчикам» (живой журнал app.log с фильтрами, тайминг старта видео и инструменты кэша), статистика с очисткой кэша и кнопка «Сбросить все настройки».",
+            "Developer Tab & Reset to Defaults",
+            "Added a Developer tab in Settings (live app.log viewer with filters, video start timing toast, cache tools), live resource stats with Clear Cache, and a 2-click Reset All Settings button."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

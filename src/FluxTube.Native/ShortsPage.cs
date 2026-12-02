@@ -361,8 +361,8 @@ public sealed class ShortsPage : IPage
         if (_showComments) { if (_commentsFor != v.VideoId) StartComments(v.VideoId); }
         else if (_commentsFor != null && _commentsFor != v.VideoId) ResetComments();
 
-        for (int k = 3; k >= 1; k--)
-            if (_i + k < _items.Count) PrefetchShort(_items[_i + k], resolverBackup: k <= 2);
+        for (int k = 4; k >= 1; k--)
+            if (_i + k < _items.Count) PrefetchShort(_items[_i + k], resolverBackup: true);
         if (_i - 1 >= 0) PrefetchShort(_items[_i - 1], resolverBackup: false);
         if (_feed && _i >= _items.Count - 5 && _next != null) LoadMore();
     }

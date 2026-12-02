@@ -433,6 +433,42 @@ public static class QuickStream
         await EnsureSpecAsync(videoId);
         if (_extras.TryGetValue(videoId, out existing) && (existing.Captions.Count > 0 || existing.WebChecked)) return;
 
+        // 1. Try authenticated TVHTML5 first: its timedtext URLs work directly without WEB PO-tokens!
+        if (CookieStore.IsLoggedIn)
+        {
+            try
+            {
+                var visitor = await VisitorAsync();
+                if (visitor != null)
+                {
+                    var tvNode = await PlayerAsync(Tv, videoId, visitor, withCookies: true);
+                    if (tvNode != null && tvNode.P("captions", "playerCaptionsTracklistRenderer", "captionTracks") is JsonArray tvCaps && tvCaps.Count > 0)
+                    {
+                        var x = _extras.TryGetValue(videoId, out var prev) ? prev : new Extras { UA = Tv.UA };
+                        x.UA = Tv.UA;
+                        foreach (var t in tvCaps)
+                        {
+                            if (t.S("baseUrl") is { } url)
+                            {
+                                var lang = t.S("languageCode") ?? "";
+                                bool isAuto = t.S("kind") == "asr";
+                                if (!x.Captions.Any(c => c.Lang == lang && c.Auto == isAuto))
+                                    x.Captions.Add(new CaptionTrack(lang, t.P("name").Text() ?? lang, isAuto, url));
+                            }
+                        }
+                        if (x.Captions.Count > 0)
+                        {
+                            x.WebChecked = true;
+                            _extras[videoId] = x;
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (Exception e) { Paths.Log($"captions tv fallback {videoId}: {e.Message}"); }
+        }
+
+        // 2. Fallback to WEB player captions
         try
         {
             var webNode = await InnerTube.Instance.FetchWebPlayerAsync(videoId);
@@ -492,6 +528,8 @@ public static class QuickStream
                     using var req = new HttpRequestMessage(HttpMethod.Get, url);
                     req.Headers.TryAddWithoutValidation("User-Agent", attempt == 0 ? x.UA : InnerTube.UserAgent);
                     req.Headers.TryAddWithoutValidation("Accept-Language", "ru,en;q=0.9");
+                    req.Headers.TryAddWithoutValidation("Referer", $"https://www.youtube.com/watch?v={videoId}");
+                    req.Headers.TryAddWithoutValidation("Origin", "https://www.youtube.com");
                     var cookie = CookieStore.HeaderFor("www.youtube.com");
                     if (!string.IsNullOrEmpty(cookie)) req.Headers.TryAddWithoutValidation("Cookie", cookie);
                     using var resp = await Http.SendAsync(req);
@@ -530,8 +568,13 @@ public static class QuickStream
                 cues = ParseJson3Cues(j3);
             if (cues == null || cues.Count == 0)
             {
-                var xml = await Get(WithFmt(t.Url, "srv1")) ?? await Get(WithFmt(t.Url, "srv3"));
+                var xml = await Get(WithFmt(t.Url, "srv1")) ?? await Get(WithFmt(t.Url, "srv3")) ?? await Get(t.Url);
                 if (xml != null) cues = ParseCues(xml);
+            }
+            // 3. Bulletproof yt-dlp subtitle fallback (handles YouTube PO-token gated timedtext URLs 100%!)
+            if (cues == null || cues.Count == 0)
+            {
+                cues = await FetchCuesViaYtDlpAsync(videoId, t.Lang, t.Auto, dir).ConfigureAwait(false);
             }
             if (cues == null || cues.Count == 0)
             {
@@ -549,6 +592,113 @@ public static class QuickStream
         await File.WriteAllTextAsync(file, WriteSrt(cues), Encoding.UTF8);
         try { foreach (var old in new DirectoryInfo(dir).GetFiles("*.srt").OrderByDescending(f => f.LastWriteTimeUtc).Skip(80)) old.Delete(); } catch { }
         return file;
+    }
+
+    private static async Task<List<(double Start, double End, string Text)>?> FetchCuesViaYtDlpAsync(string videoId, string lang, bool auto, string dir)
+    {
+        try
+        {
+            if (!File.Exists(Paths.YtDlp)) return null;
+            Directory.CreateDirectory(dir);
+            string stem = Path.Combine(dir, $"_tmp_{videoId}_{Environment.TickCount64}");
+            var psi = new System.Diagnostics.ProcessStartInfo(Paths.YtDlp)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("--no-warnings");
+            psi.ArgumentList.Add("--no-playlist");
+            psi.ArgumentList.Add("--skip-download");
+            psi.ArgumentList.Add(auto ? "--write-auto-subs" : "--write-subs");
+            psi.ArgumentList.Add("--write-auto-subs");
+            psi.ArgumentList.Add("--sub-langs");
+            psi.ArgumentList.Add($"{lang},en");
+            psi.ArgumentList.Add("--sub-format");
+            psi.ArgumentList.Add("json3/srv1/vtt/best");
+            psi.ArgumentList.Add("-o");
+            psi.ArgumentList.Add(stem + ".%(ext)s");
+            foreach (var a in YtDlp.CommonArgs(forPlayer: false).Where(a => a != "--impersonate" && a != "chrome"))
+                psi.ArgumentList.Add(a);
+            psi.ArgumentList.Add("https://www.youtube.com/watch?v=" + videoId);
+
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p == null) return null;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            try { await p.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
+            catch { try { p.Kill(true); } catch { } return null; }
+
+            var prefix = Path.GetFileName(stem);
+            var files = Directory.GetFiles(dir, prefix + ".*");
+            List<(double Start, double End, string Text)>? parsed = null;
+            try
+            {
+                var preferred = files.OrderByDescending(f => f.Contains($".{lang}.", StringComparison.OrdinalIgnoreCase))
+                    .ThenByDescending(f => f.EndsWith(".json3", StringComparison.OrdinalIgnoreCase))
+                    .FirstOrDefault();
+                if (preferred != null && new FileInfo(preferred).Length > 0)
+                {
+                    var text = await File.ReadAllTextAsync(preferred, Encoding.UTF8).ConfigureAwait(false);
+                    if (preferred.EndsWith(".json3", StringComparison.OrdinalIgnoreCase))
+                        parsed = ParseJson3Cues(text);
+                    else if (preferred.EndsWith(".vtt", StringComparison.OrdinalIgnoreCase))
+                        parsed = ParseVttCues(text);
+                    else
+                        parsed = ParseCues(text);
+                    Paths.Log($"captions {videoId}: yt-dlp fallback ok ({parsed?.Count ?? 0} cues from {Path.GetFileName(preferred)})");
+                }
+            }
+            finally
+            {
+                foreach (var f in files) { try { File.Delete(f); } catch { } }
+            }
+            return parsed;
+        }
+        catch (Exception ex)
+        {
+            Paths.Log($"captions {videoId}: yt-dlp fallback error: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static List<(double Start, double End, string Text)> ParseVttCues(string vtt)
+    {
+        var cues = new List<(double Start, double End, string Text)>();
+        static double ParseTs(string raw)
+        {
+            var p = raw.Trim().Replace(',', '.').Split(':');
+            if (p.Length == 3 && double.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var h)
+                && double.TryParse(p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m)
+                && double.TryParse(p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s))
+                return h * 3600 + m * 60 + s;
+            if (p.Length == 2 && double.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m2)
+                && double.TryParse(p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s2))
+                return m2 * 60 + s2;
+            return -1;
+        }
+        var lines = vtt.Replace("\r", "").Split('\n');
+        int i = 0;
+        while (i < lines.Length)
+        {
+            var line = lines[i++];
+            int arrow = line.IndexOf("-->", StringComparison.Ordinal);
+            if (arrow < 0) continue;
+            double st = ParseTs(line[..arrow]);
+            var rest = line[(arrow + 3)..].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            double en = rest.Length > 0 ? ParseTs(rest[0]) : -1;
+            if (st < 0 || en <= st) continue;
+            var sb = new StringBuilder();
+            while (i < lines.Length && !string.IsNullOrWhiteSpace(lines[i]))
+            {
+                var clean = System.Text.RegularExpressions.Regex.Replace(lines[i++], "<[^>]+>", "").Trim();
+                if (clean.Length > 0)
+                {
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append(WebUtility.HtmlDecode(clean));
+                }
+            }
+            if (sb.Length > 0) cues.Add((st, en, sb.ToString()));
+        }
+        return cues;
     }
 
     internal static List<(double Start, double End, string Text)> ParseJson3Cues(string json)

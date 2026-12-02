@@ -71,9 +71,13 @@ public sealed class PlaybackTracker
             if (Current == null || _p.CurrentVideoId != Current.VideoId) return;
             if (_frameLogged || _clickAt2 == 0) return;
             _frameLogged = true;
-            Paths.Log($"frame {Current.VideoId}: picture on screen {System.Diagnostics.Stopwatch.GetElapsedTime(_clickAt2).TotalMilliseconds:0} ms after click");
+            int ms = (int)Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(_clickAt2).TotalMilliseconds);
+            Paths.Log($"frame {Current.VideoId}: picture on screen {ms} ms after click");
+            try { VideoStartMeasured?.Invoke(Current.VideoId, ms, _lastPlayVia); } catch { }
         };
     }
+
+    public event Action<string, int, string>? VideoStartMeasured;
 
     /// <summary>The last failure is being retried, so the shell leaves the message to us.</summary>
     public bool Retrying { get; private set; }
@@ -652,7 +656,10 @@ public sealed class PlaybackTracker
     {
         if (!_fileLoaded) return; // still the previous video's clock
         _timeValid = true;
-        if (_segments.Count > 0 && !_p.IsLiveStream && Environment.TickCount64 - _lastSkipTick > 350)
+        // Wait until at least one real video frame has rendered (in video mode) before auto-skipping SponsorBlock segments:
+        // seeking while D3D11VA is still initializing frame 0 causes a frozen picture while audio jumps ahead!
+        bool videoReadyForSkip = !_p.VideoEnabled || (_p.HasActiveVideo && _frameLogged);
+        if (videoReadyForSkip && _segments.Count > 0 && !_p.IsLiveStream && Environment.TickCount64 - _lastSkipTick > 350)
         {
             for (int i = 0; i < _segments.Count; i++)
             {

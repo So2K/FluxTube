@@ -1560,6 +1560,7 @@ public sealed class WatchPage : IPage
         _scMarkerComments = _scMarkerDurSec = _scPushedComments = _scPushedDurSec = -1;
         _scMarkers = [];
         LoadInfo(bypassCache: true);
+        Shell.ReopenCurrentVideo();
     }
 
     private string RelSource => $"related:{Video.VideoId}|{Title}";
@@ -3074,6 +3075,11 @@ public sealed class WatchPage : IPage
             MusicBounce.Pop(tfAo);
         }
         // Analytics lives in the top bar next to EQ now (Shell.DrawTopBar -> OpenAnalytics); its place here went to the audio-only toggle.
+        var relW = UI.PillWidth(Th.Refresh, null);
+        bx -= relW + 8;
+        var tfRel = MusicBounce.Push(new R(bx, by, relW, ph), 12, amp: 0.95f);
+        if (UI.Pill(UI.Id("reload", _infoScroll), bx, by, ph, Th.Refresh, null, out _)) Refresh();
+        MusicBounce.Pop(tfRel);
         var shareLbl = L.T("Поделиться", "Share");
         var shW = UI.PillWidth(Th.Share, shareLbl);
         bx -= shW + 8;

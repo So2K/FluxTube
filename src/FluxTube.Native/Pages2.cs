@@ -544,8 +544,13 @@ public sealed class SettingsPage : IPage
         ("downloads",  Th.Download,   "Загрузки и кэш",  "Downloads & Cache", "Папка, кэш, быстрый старт",       "Folder, cache, quick-start"),
         ("account",    Th.Account,    "Аккаунт",         "Account",           "Вход YouTube, cookies",           "YouTube sign-in, cookies"),
         ("system",     Th.Globe,      "Сеть и система",  "Network & System",  "Прокси, регион, обновления",      "Proxy, region, updates"),
+        ("dev",        "\uE943",      "Разработчикам",   "Developer",         "Логи загрузки, отладка, тайминги", "Load logs, debug, timings"),
     ];
     private string _cat = "player";
+    private int _devLogFilter; // 0=all, 1=errors, 2=video, 3=dpi/net
+    private int _devLogSeq = -1;
+    private string[] _devLogSnap = [];
+    private long _resetConfirmUntil;
 
     private long _cacheAt, _cacheBytes, _statsAt;
     private string _stats = "";
@@ -899,6 +904,7 @@ public sealed class SettingsPage : IPage
                     case "downloads": DrawCatDownloads(s); break;
                     case "account": DrawCatAccount(s); break;
                     case "system": DrawCatSystem(s); break;
+                    case "dev": DrawCatDev(s); break;
                 }
             }
             _pendingCat = null;
@@ -940,6 +946,7 @@ public sealed class SettingsPage : IPage
                 case "downloads": DrawCatDownloads(s); break;
                 case "account": DrawCatAccount(s); break;
                 case "system": DrawCatSystem(s); break;
+                case "dev": DrawCatDev(s); break;
                 default: DrawCatPlayer(s); break;
             }
         }
@@ -1851,31 +1858,67 @@ public sealed class SettingsPage : IPage
         if (MatchesPillGrid(dpiTitle, dpiHint, dpiModes, "обход блокировок dpi zapret winws winws2 byedpi goodbyedpi ютуб не открывается"))
         {
             EnsureCatHeader();
-            var dpiRow = Row(dpiTitle, dpiHint, 92, 16);
+            var curMode = s.DpiBypassMode ?? "off";
+            bool hasActive = curMode is "zapret2" or "zapret1" or "goodbyedpi" or "byedpi";
+            var dpiRow = Row(dpiTitle, dpiHint, hasActive ? 138 : 94, 16);
             if (Visible(dpiRow.Y, dpiRow.H))
             {
+                // Row 2: Engine selector pills (cleanly below title + full-width status line — zero overlap!)
                 float px = dpiRow.X + 14f;
-                float py = dpiRow.Bottom - 40f;
+                float py = dpiRow.Y + 54f;
                 for (int i = 0; i < dpiModes.Length; i++)
                 {
                     var m = dpiModes[i];
                     var lbl = L.En ? m.En : m.Ru;
-                    bool on = (s.DpiBypassMode ?? "off") == m.Key;
+                    bool on = curMode == m.Key;
                     float pw = UI.PillWidth(null, lbl);
                     if (UI.Pill(UI.Id("set:dpi:" + m.Key), px, py, 30f, null, lbl, out _,
                         on ? Gfx.Fade(Th.Brand, 0.88f) : Th.A(0.08f), on ? Th.OnBrand : Th.Sub))
                     {
-                        DpiBypass.ApplyMode(m.Key, interactiveElevation: false);
+                        DpiBypass.ApplyMode(m.Key, interactiveElevation: m.Key is "zapret2" or "zapret1" or "goodbyedpi");
                         Saved();
                         App.Invalidate();
                     }
                     px += pw + 6f;
                 }
 
-                // Optional driver / ciadpi launch & stop button on the top-right when an active DPI mode is selected
-                var curMode = s.DpiBypassMode ?? "off";
-                if (curMode is "zapret2" or "zapret1" or "goodbyedpi" or "byedpi")
+                // Row 3: Clean dedicated action bar (Auto-pick, Strategy #N, Test on left; Start/Stop on right)
+                if (hasActive)
                 {
+                    float sepY = dpiRow.Y + 92f;
+                    Gfx.Fill(new R(dpiRow.X + 14f, sepY, dpiRow.W - 28f, 1f), Th.A(0.08f));
+
+                    float ay = sepY + 9f;
+                    float lx = dpiRow.X + 14f;
+
+                    string autoLbl = DpiBypass.IsAutoPicking ? L.T("Подбираю…", "Picking…") : L.T("Автоподбор", "Auto-pick");
+                    float auw = UI.PillWidth(null, autoLbl);
+                    if (UI.Pill(UI.Id("set:dpi:auto"), lx, ay, 28f, null, autoLbl, out _,
+                        Gfx.Fade(Th.Brand, 0.18f), Th.Text) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.AutoSelectBestPresetAsync(); App.Post(App.Invalidate); });
+                    }
+                    lx += auw + 6f;
+
+                    string preLbl = L.T($"Стратегия #{DpiBypass.PresetIndex + 1}", $"Preset #{DpiBypass.PresetIndex + 1}");
+                    float prw = UI.PillWidth(null, preLbl);
+                    if (UI.Pill(UI.Id("set:dpi:preset"), lx, ay, 28f, null, preLbl, out _,
+                        Th.A(0.09f), Th.Sub) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.CyclePresetAsync(); App.Post(App.Invalidate); });
+                    }
+                    lx += prw + 6f;
+
+                    string testLbl = DpiBypass.IsTesting ? L.T("Проверка…", "Testing…") : L.T("Проверить", "Test");
+                    uint testBg = DpiBypass.LastTestOk == true ? Gfx.Fade(Th.Good, 0.22f)
+                        : DpiBypass.LastTestOk == false ? Gfx.Fade(Th.Warn, 0.22f)
+                        : Th.A(0.09f);
+                    if (UI.Pill(UI.Id("set:dpi:test"), lx, ay, 28f, null, testLbl, out _,
+                        testBg, Th.Text) && !DpiBypass.IsTesting)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.TestConnectivityAsync(); App.Post(App.Invalidate); });
+                    }
+
                     bool extRun = DpiBypass.IsExternalRunning();
                     bool hasBin = File.Exists(DpiBypass.GetExternalExePath(curMode));
                     bool isBye = curMode == "byedpi";
@@ -1884,41 +1927,11 @@ public sealed class SettingsPage : IPage
                         : hasBin ? (isBye ? L.T("Запустить ciadpi", "Start ciadpi") : L.T("Запустить драйвер (UAC)", "Start driver (UAC)"))
                         : (isBye ? L.T("Скачать ciadpi (опц.)", "Get ciadpi (opt.)") : L.T("Скачать и запустить", "Download & Start"));
                     float aw = UI.PillWidth(null, actLbl);
-                    float actX = dpiRow.Right - aw - 14f;
-                    if (UI.Pill(UI.Id("set:dpi:act"), actX, dpiRow.Y + 10f, 30f, null, actLbl, out _,
+                    if (UI.Pill(UI.Id("set:dpi:act"), dpiRow.Right - aw - 14f, ay, 28f, null, actLbl, out _,
                         extRun ? Gfx.Fade(Th.Warn, 0.22f) : Th.A(0.11f), extRun ? Th.Warn : Th.Text) && !DpiBypass.IsInstalling)
                     {
                         if (extRun) { DpiBypass.StopExternalEngine(); App.Invalidate(); }
                         else _ = Task.Run(async () => { await DpiBypass.LaunchOrInstallExternalAsync(curMode); App.Post(App.Invalidate); });
-                    }
-
-                    string testLbl = DpiBypass.IsTesting ? L.T("Проверка…", "Testing…") : L.T("Проверить", "Test");
-                    float tw = UI.PillWidth(null, testLbl);
-                    float testX = actX - tw - 6f;
-                    uint testBg = DpiBypass.LastTestOk == true ? Gfx.Fade(Th.Brand, 0.22f)
-                        : DpiBypass.LastTestOk == false ? Gfx.Fade(Th.Warn, 0.22f)
-                        : Th.A(0.08f);
-                    if (UI.Pill(UI.Id("set:dpi:test"), testX, dpiRow.Y + 10f, 30f, null, testLbl, out _,
-                        testBg, Th.Text) && !DpiBypass.IsTesting)
-                    {
-                        _ = Task.Run(async () => { await DpiBypass.TestConnectivityAsync(); App.Post(App.Invalidate); });
-                    }
-
-                    string preLbl = L.T($"Стратегия #{DpiBypass.PresetIndex + 1}", $"Preset #{DpiBypass.PresetIndex + 1}");
-                    float prw = UI.PillWidth(null, preLbl);
-                    float preX = testX - prw - 6f;
-                    if (UI.Pill(UI.Id("set:dpi:preset"), preX, dpiRow.Y + 10f, 30f, null, preLbl, out _,
-                        Th.A(0.08f), Th.Sub) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
-                    {
-                        _ = Task.Run(async () => { await DpiBypass.CyclePresetAsync(); App.Post(App.Invalidate); });
-                    }
-
-                    string autoLbl = DpiBypass.IsAutoPicking ? L.T("Подбираю…", "Picking…") : L.T("Автоподбор", "Auto-pick");
-                    float auw = UI.PillWidth(null, autoLbl);
-                    if (UI.Pill(UI.Id("set:dpi:auto"), preX - auw - 6f, dpiRow.Y + 10f, 30f, null, autoLbl, out _,
-                        Gfx.Fade(Th.Brand, 0.16f), Th.Text) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
-                    {
-                        _ = Task.Run(async () => { await DpiBypass.AutoSelectBestPresetAsync(); App.Post(App.Invalidate); });
                     }
                 }
             }
@@ -1928,6 +1941,11 @@ public sealed class SettingsPage : IPage
         ToggleRow("dpq", L.T("Отключать QUIC (HTTP/3) при обходе", "Disable QUIC (HTTP/3) during DPI bypass"), s.DpiBlockQuic, v => s.DpiBlockQuic = v, L.T("Направлять трафик строго по TCP-туннелю обхода без обрывов UDP", "Keep traffic on TCP circumvention tunnel instead of blocked UDP QUIC"), "quic http3 udp dpi обход");
         ToggleRow("slownet", L.T("Режим слабого интернета", "Slow internet / Data saver mode"), s.SlowNetMode, v => s.SlowNetMode = v, L.T("Лёгкие превью, меньше фоновых запросов, быстрый старт видео маленькими чанками", "Lighter thumbnails, pauses background prefetch, smaller initial video chunks"), "медленный слабый интернет экономия трафика скорость загрузка slow network");
         ToggleRow("abr", L.T("Быстрый старт ABR (бесшовный апгрейд качества)", "ABR fast start (seamless quality upgrade)"), s.AbrFastStart, v => s.AbrFastStart = v, L.T("Первые кадры грузятся на 2 ступени ниже (≤720p), затем видео бесшовно переключается на полное качество без прерывания звука", "Starts first frames 2 tiers lower (<=720p) for instant start, then seamlessly upgrades video track without audio interruption"), "abr быстрый старт качество бесшовный апгрейд 720p 480p fast start");
+        ToggleRow("gamemode", L.T("Автоматический игровой режим (0% GPU в играх)", "Auto Game Mode (0% GPU while gaming)"), s.AutoGameMode, v => s.AutoGameMode = v,
+            GameMode.Active
+                ? L.T($"Активен для игры: {GameMode.ActiveGameName} (видео приостановлено, звук играет)", $"Active for game: {GameMode.ActiveGameName} (video suspended, audio playing)")
+                : L.T("Сам определяет любые игры (Steam, Epic, Riot, Roblox, Minecraft, полноэкранные/без рамок) и снижает нагрузку на GPU до ~0%, оставляя звук", "Auto-detects any game (Steam, Epic, Riot, Roblox, Minecraft, fullscreen/borderless) and drops GPU usage to ~0% while keeping audio playing"),
+            "игровой режим игра игры fps gpu фпс game mode auto steam");
 
         Section(L.T("Сеть и прокси", "Network & Proxy"));
         ToggleRow("imp", L.T("Отпечаток Chrome при загрузке с других сайтов", "Chrome fingerprint for external sites"), s.Impersonate, v => s.Impersonate = v, L.T("TLS и HTTP/2 как у настоящего браузера (curl_cffi)", "Browser-like TLS and HTTP/2 via curl_cffi"), "chrome отпечаток curl tls http impersonate");
@@ -2096,6 +2114,45 @@ public sealed class SettingsPage : IPage
             }
         }
 
+        var rstTitle = L.T("Сбросить все настройки", "Reset all settings");
+        var rstHint = L.T("Вернуть быстрые стандартные настройки и тему «Адаптивная (видео)» (вход в аккаунт и история сохранятся)",
+                          "Restore fast defaults and Adaptive (Video) theme (keeps your sign-in and watch history)");
+        if (Matches(rstTitle, rstHint, "сброс сбросить настройки дефолт стандартные reset default factory"))
+        {
+            EnsureCatHeader();
+            var rr = Row(rstTitle, rstHint, 58, 220);
+            if (Visible(rr.Y, rr.H))
+            {
+                bool armed = UI.Now < _resetConfirmUntil;
+                var rLbl = armed ? L.T("Точно сбросить?", "Confirm reset?") : L.T("Сбросить всё", "Reset all");
+                var rw = UI.PillWidth(null, rLbl);
+                if (UI.Pill(UI.Id("set:resetall"), rr.Right - rw - 14, rr.Y + 12, 34, null, rLbl, out _,
+                    armed ? Gfx.Fade(Th.Warn, 0.85f) : Gfx.Fade(Th.Warn, 0.16f), armed ? Th.OnBrand : Th.Warn))
+                {
+                    if (!armed)
+                    {
+                        _resetConfirmUntil = UI.Now + 4500;
+                        UI.Animate();
+                    }
+                    else
+                    {
+                        _resetConfirmUntil = 0;
+                        var fresh = AppSettings.ResetToDefaults();
+                        DpiBypass.ApplyMode(fresh.DpiBypassMode, interactiveElevation: false);
+                        Themes.Apply(fresh.Theme, fresh.Accent);
+                        MpvPlayer.Instance.ApplySettings();
+                        Resolver.Instance.Invalidate();
+                        QuickStream.Invalidate();
+                        if (_proxy != null) _proxy.Text = fresh.Proxy;
+                        if (_hl != null) _hl.Text = fresh.Hl;
+                        if (_gl != null) _gl.Text = fresh.Gl;
+                        Shell.Toast(L.T("Все настройки сброшены на быстрые стандартные", "All settings reset to fast defaults"), Th.Good, 2600);
+                        App.Invalidate();
+                    }
+                }
+            }
+        }
+
         if (!_searching)
         {
             if (UI.Now - _statsAt > 1000)
@@ -2107,6 +2164,166 @@ public sealed class SettingsPage : IPage
                     $"Frame {App.LastFrameMs:0.00} ms · RAM {proc.WorkingSet64 >> 20} MB · GPU thumbs {Images.GpuBytes >> 20} MB · search {SimdSearch.ActiveBackend}");
             }
             if (Visible(_y + 10, 20)) Gfx.Draw(_stats, _x, _y + 10, 12, Th.Dim);
+        }
+    }
+
+    private void DrawCatDev(AppSettings s)
+    {
+        Section(L.T("Логирование и отладка", "Logging & Debugging"));
+        ToggleRow("devlog", L.T("Подробное логирование (видео, сеть, DPI, ошибки)", "Verbose logging (video load, network, DPI, errors)"),
+            s.DevVerboseLog, v => s.DevVerboseLog = v,
+            L.T("Писать расширенную отладку в app.log и живую консоль ниже", "Write extended debug traces into app.log and live console below"),
+            "разработчикам отладка логирование лог debug verbose log error");
+        ToggleRow("devttff", L.T("Показывать время старта видео (TTFF)", "Show video start timing toast (TTFF)"),
+            s.DevPerfOverlay, v => s.DevPerfOverlay = v,
+            L.T("После открытия каждого видео показывает точное время в мс и источник (QuickStream / Resolver / Cache)", "Shows exact ms to first frame and source (QuickStream / Resolver / Cache) on each video open"),
+            "разработчикам тайминг скорость старт видео ttff ms perf overlay");
+
+        var toolsTitle = L.T("Инструменты кэша и резолвера", "Cache & Resolver tools");
+        var toolsHint = L.T("Быстрый сброс ссылок, прогрев воркеров yt-dlp и очистка дискового кэша", "Flush resolved links, warm yt-dlp workers, or clear disk cache");
+        if (Matches(toolsTitle, toolsHint, "разработчикам сброс кэш резолвер прогреть cache resolver flush"))
+        {
+            EnsureCatHeader();
+            var tr = Row(toolsTitle, toolsHint, 90, 16);
+            if (Visible(tr.Y, tr.H))
+            {
+                float px = tr.X + 14f;
+                float py = tr.Bottom - 40f;
+                string b1 = L.T("Сбросить ссылки", "Flush links");
+                float w1 = UI.PillWidth(null, b1);
+                if (UI.Pill(UI.Id("dev:flush"), px, py, 30f, null, b1, out _, Th.A(0.09f), Th.Text))
+                {
+                    Resolver.Instance.Invalidate();
+                    QuickStream.Invalidate();
+                    Paths.Log("dev: flushed Resolver + QuickStream link caches");
+                    Shell.Toast(L.T("Кэш ссылок сброшен", "Link cache flushed"), Th.Good, 1800);
+                }
+                px += w1 + 8f;
+
+                string b2 = L.T("Прогреть Resolver", "Warm Resolver");
+                float w2 = UI.PillWidth(null, b2);
+                if (UI.Pill(UI.Id("dev:warm"), px, py, 30f, null, b2, out _, Th.A(0.09f), Th.Text))
+                {
+                    Resolver.Instance.Warm();
+                    Paths.Log("dev: warmed 4x Resolver workers");
+                    Shell.Toast(L.T("Воркеры Resolver прогреты", "Resolver workers warmed"), Th.Good, 1800);
+                }
+                px += w2 + 8f;
+
+                string b3 = AppStats.IsClearing ? L.T("Очищаю…", "Clearing…") : L.T("Очистить кэш диска", "Clear disk cache");
+                if (UI.Pill(UI.Id("dev:clearcache"), px, py, 30f, null, b3, out _, Gfx.Fade(Th.Warn, 0.16f), Th.Warn) && !AppStats.IsClearing)
+                    AppStats.ClearCache();
+            }
+        }
+
+        Section(L.T("Живой журнал (app.log)", "Live Log Viewer (app.log)"));
+        var logTitle = L.T("Фильтр и действия", "Filter & actions");
+        if (Matches(logTitle, "app.log", "журнал лог ошибки видео dpi сеть log console errors"))
+        {
+            EnsureCatHeader();
+            var lr = Row(logTitle, L.T("Последние события в реальном времени", "Real-time recent events"), 90, 16);
+            if (Visible(lr.Y, lr.H))
+            {
+                (string Ru, string En)[] filters =
+                [
+                    ("Всё", "All"),
+                    ("Ошибки", "Errors"),
+                    ("Загрузка видео", "Video load"),
+                    ("DPI / Сеть", "DPI / Net"),
+                ];
+                float px = lr.X + 14f;
+                float py = lr.Bottom - 40f;
+                for (int i = 0; i < filters.Length; i++)
+                {
+                    var lbl = L.En ? filters[i].En : filters[i].Ru;
+                    bool on = _devLogFilter == i;
+                    float pw = UI.PillWidth(null, lbl);
+                    if (UI.Pill(UI.Id("dev:lf:" + i), px, py, 28f, null, lbl, out _,
+                        on ? Gfx.Fade(Th.Brand, 0.85f) : Th.A(0.08f), on ? Th.OnBrand : Th.Sub))
+                        _devLogFilter = i;
+                    px += pw + 6f;
+                }
+
+                float bx = lr.Right - 14f;
+                string cLbl = L.T("Очистить", "Clear");
+                float cw = UI.PillWidth(null, cLbl); bx -= cw;
+                if (UI.Pill(UI.Id("dev:lclr"), bx, lr.Y + 10f, 28f, null, cLbl, out _, Gfx.Fade(Th.Warn, 0.16f), Th.Warn))
+                {
+                    Paths.ClearLogs();
+                    _devLogSeq = -1;
+                }
+                string cpLbl = L.T("Копировать", "Copy");
+                float cpw = UI.PillWidth(null, cpLbl); bx -= cpw + 6f;
+                if (UI.Pill(UI.Id("dev:lcopy"), bx, lr.Y + 10f, 28f, null, cpLbl, out _, Th.A(0.09f), Th.Text))
+                {
+                    W.SetClipboardText(App.Hwnd, string.Join(Environment.NewLine, Paths.SnapshotRecentLogs()));
+                    Shell.Toast(L.T("Лог скопирован в буфер", "Log copied to clipboard"), Th.Good, 1600);
+                }
+                string opLbl = L.T("Открыть файл", "Open file");
+                float opw = UI.PillWidth(null, opLbl); bx -= opw + 6f;
+                if (UI.Pill(UI.Id("dev:lopen"), bx, lr.Y + 10f, 28f, null, opLbl, out _, Th.A(0.09f), Th.Text))
+                    W.Open(Path.Combine(Paths.Logs, "app.log"));
+            }
+
+            int curSeq = Paths.LogSequence;
+            if (curSeq != _devLogSeq)
+            {
+                _devLogSeq = curSeq;
+                _devLogSnap = Paths.SnapshotRecentLogs();
+            }
+
+            var filtered = new List<string>(24);
+            for (int i = _devLogSnap.Length - 1; i >= 0 && filtered.Count < 24; i--)
+            {
+                var line = _devLogSnap[i];
+                bool keep = _devLogFilter switch
+                {
+                    1 => line.Contains("error", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("fail", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("empty", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("died", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase),
+                    2 => line.Contains("resolve ", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("play ", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("ttff ", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("frame ", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("abr ", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("quick ", StringComparison.OrdinalIgnoreCase),
+                    3 => line.Contains("dpi", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("proxy", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("captions", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("innertube", StringComparison.OrdinalIgnoreCase),
+                    _ => true,
+                };
+                if (keep) filtered.Add(line);
+            }
+
+            float lineH = 18f;
+            float boxH = Math.Max(80f, filtered.Count * lineH + 20f);
+            var box = new R(_x, _y, _w, boxH);
+            if (Visible(box.Y, box.H))
+            {
+                Gfx.FillFrosted(box, Th.Card, 12, opacity: 0.56f, border: true);
+                if (filtered.Count == 0)
+                {
+                    Gfx.Draw(L.T("Нет записей по выбранному фильтру", "No log entries for this filter"), box.X + 14f, box.Y + 28f, 12f, Th.Dim);
+                }
+                else
+                {
+                    float ly = box.Y + 10f;
+                    foreach (var line in filtered)
+                    {
+                        uint col = (line.Contains("error", StringComparison.OrdinalIgnoreCase) || line.Contains("fail", StringComparison.OrdinalIgnoreCase) || line.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase))
+                            ? Th.Warn
+                            : (line.Contains("frame ", StringComparison.OrdinalIgnoreCase) || line.Contains("ttff ", StringComparison.OrdinalIgnoreCase) || line.Contains("abr ", StringComparison.OrdinalIgnoreCase))
+                                ? Th.Good
+                                : Th.Sub;
+                        Gfx.Draw(line, box.X + 12f, ly, 11.5f, col, 400, box.W - 24f, 1);
+                        ly += lineH;
+                    }
+                }
+            }
+            _y += boxH + 10f;
         }
     }
 }
