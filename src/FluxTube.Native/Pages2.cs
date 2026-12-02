@@ -1845,7 +1845,9 @@ public sealed class SettingsPage : IPage
             ("goodbyedpi", "GoodbyeDPI", "GoodbyeDPI"),
         ];
         var dpiTitle = L.T("Движок обхода блокировок", "DPI circumvention engine");
-        var dpiHint = DpiBypass.StatusSummary;
+        var dpiHint = string.IsNullOrEmpty(DpiBypass.LastTestMsg)
+            ? DpiBypass.StatusSummary
+            : $"{DpiBypass.StatusSummary} · {DpiBypass.LastTestMsg}";
         if (MatchesPillGrid(dpiTitle, dpiHint, dpiModes, "обход блокировок dpi zapret winws winws2 byedpi goodbyedpi ютуб не открывается"))
         {
             EnsureCatHeader();
@@ -1882,15 +1884,50 @@ public sealed class SettingsPage : IPage
                         : hasBin ? (isBye ? L.T("Запустить ciadpi", "Start ciadpi") : L.T("Запустить драйвер (UAC)", "Start driver (UAC)"))
                         : (isBye ? L.T("Скачать ciadpi (опц.)", "Get ciadpi (opt.)") : L.T("Скачать и запустить", "Download & Start"));
                     float aw = UI.PillWidth(null, actLbl);
-                    if (UI.Pill(UI.Id("set:dpi:act"), dpiRow.Right - aw - 14f, dpiRow.Y + 10f, 30f, null, actLbl, out _,
+                    float actX = dpiRow.Right - aw - 14f;
+                    if (UI.Pill(UI.Id("set:dpi:act"), actX, dpiRow.Y + 10f, 30f, null, actLbl, out _,
                         extRun ? Gfx.Fade(Th.Warn, 0.22f) : Th.A(0.11f), extRun ? Th.Warn : Th.Text) && !DpiBypass.IsInstalling)
                     {
                         if (extRun) { DpiBypass.StopExternalEngine(); App.Invalidate(); }
                         else _ = Task.Run(async () => { await DpiBypass.LaunchOrInstallExternalAsync(curMode); App.Post(App.Invalidate); });
                     }
+
+                    string testLbl = DpiBypass.IsTesting ? L.T("Проверка…", "Testing…") : L.T("Проверить", "Test");
+                    float tw = UI.PillWidth(null, testLbl);
+                    float testX = actX - tw - 6f;
+                    uint testBg = DpiBypass.LastTestOk == true ? Gfx.Fade(Th.Brand, 0.22f)
+                        : DpiBypass.LastTestOk == false ? Gfx.Fade(Th.Warn, 0.22f)
+                        : Th.A(0.08f);
+                    if (UI.Pill(UI.Id("set:dpi:test"), testX, dpiRow.Y + 10f, 30f, null, testLbl, out _,
+                        testBg, Th.Text) && !DpiBypass.IsTesting)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.TestConnectivityAsync(); App.Post(App.Invalidate); });
+                    }
+
+                    string preLbl = L.T($"Стратегия #{DpiBypass.PresetIndex + 1}", $"Preset #{DpiBypass.PresetIndex + 1}");
+                    float prw = UI.PillWidth(null, preLbl);
+                    float preX = testX - prw - 6f;
+                    if (UI.Pill(UI.Id("set:dpi:preset"), preX, dpiRow.Y + 10f, 30f, null, preLbl, out _,
+                        Th.A(0.08f), Th.Sub) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.CyclePresetAsync(); App.Post(App.Invalidate); });
+                    }
+
+                    string autoLbl = DpiBypass.IsAutoPicking ? L.T("Подбираю…", "Picking…") : L.T("Автоподбор", "Auto-pick");
+                    float auw = UI.PillWidth(null, autoLbl);
+                    if (UI.Pill(UI.Id("set:dpi:auto"), preX - auw - 6f, dpiRow.Y + 10f, 30f, null, autoLbl, out _,
+                        Gfx.Fade(Th.Brand, 0.16f), Th.Text) && !DpiBypass.IsInstalling && !DpiBypass.IsAutoPicking)
+                    {
+                        _ = Task.Run(async () => { await DpiBypass.AutoSelectBestPresetAsync(); App.Post(App.Invalidate); });
+                    }
                 }
             }
         }
+
+        ToggleRow("dpih", L.T("Автовосстановление обхода (Self-Heal)", "Auto-heal DPI bypass"), s.DpiAutoHeal, v => s.DpiAutoHeal = v, L.T("Автоматически сбрасывать DoH-кэш и перезапускать ciadpi при обрывах", "Automatically refresh DoH cache and restart ciadpi on stalls"), "автовосстановление self heal dpi обход byedpi");
+        ToggleRow("dpq", L.T("Отключать QUIC (HTTP/3) при обходе", "Disable QUIC (HTTP/3) during DPI bypass"), s.DpiBlockQuic, v => s.DpiBlockQuic = v, L.T("Направлять трафик строго по TCP-туннелю обхода без обрывов UDP", "Keep traffic on TCP circumvention tunnel instead of blocked UDP QUIC"), "quic http3 udp dpi обход");
+        ToggleRow("slownet", L.T("Режим слабого интернета", "Slow internet / Data saver mode"), s.SlowNetMode, v => s.SlowNetMode = v, L.T("Лёгкие превью, меньше фоновых запросов, быстрый старт видео маленькими чанками", "Lighter thumbnails, pauses background prefetch, smaller initial video chunks"), "медленный слабый интернет экономия трафика скорость загрузка slow network");
+        ToggleRow("abr", L.T("Быстрый старт ABR (бесшовный апгрейд качества)", "ABR fast start (seamless quality upgrade)"), s.AbrFastStart, v => s.AbrFastStart = v, L.T("Первые кадры грузятся на 2 ступени ниже (≤720p), затем видео бесшовно переключается на полное качество без прерывания звука", "Starts first frames 2 tiers lower (<=720p) for instant start, then seamlessly upgrades video track without audio interruption"), "abr быстрый старт качество бесшовный апгрейд 720p 480p fast start");
 
         Section(L.T("Сеть и прокси", "Network & Proxy"));
         ToggleRow("imp", L.T("Отпечаток Chrome при загрузке с других сайтов", "Chrome fingerprint for external sites"), s.Impersonate, v => s.Impersonate = v, L.T("TLS и HTTP/2 как у настоящего браузера (curl_cffi)", "Browser-like TLS and HTTP/2 via curl_cffi"), "chrome отпечаток curl tls http impersonate");
@@ -1965,6 +2002,51 @@ public sealed class SettingsPage : IPage
                     });
                 }
             }
+        }
+
+        Section(L.T("Статистика и диагностика", "Statistics & Diagnostics"));
+        var stResTitle = L.T("Потребление FluxTube", "FluxTube resource usage");
+        var stResVal = AppStats.ResourcesSummary();
+        if (Matches(stResTitle, stResVal, "статистика потребление цп озу память cpu ram threads uptime аптайм"))
+        {
+            EnsureCatHeader();
+            var sr = Row(stResTitle, stResVal, 54, 140);
+            if (Visible(sr.Y, sr.H))
+            {
+                var rfLbl = AppStats.IsRefreshing ? L.T("Обновляю…", "Refreshing…") : L.T("Обновить", "Refresh");
+                var rw = UI.PillWidth(Th.Refresh, rfLbl);
+                if (UI.Pill(UI.Id("set:stats:ref"), sr.Right - rw - 14, sr.Y + 10, 34, Th.Refresh, rfLbl, out _) && !AppStats.IsRefreshing)
+                    AppStats.RefreshAll();
+            }
+        }
+        var stNetTitle = L.T("Сеть, видеопоток и GPU", "Network, stream & GPU");
+        var stNetVal = AppStats.NetworkSummary();
+        if (Matches(stNetTitle, stNetVal, "статистика сеть скорость трафик gpu видеопамять поток network speed mbps"))
+        {
+            EnsureCatHeader();
+            Row(stNetTitle, stNetVal, 50, 16);
+        }
+        var stDiskTitle = L.T("Место на диске", "Disk usage");
+        var stDiskVal = AppStats.DiskSummary();
+        if (Matches(stDiskTitle, stDiskVal, "статистика диск кэш место размер очистить cache disk data clear"))
+        {
+            EnsureCatHeader();
+            var dr = Row(stDiskTitle, stDiskVal, 54, 160);
+            if (Visible(dr.Y, dr.H))
+            {
+                var clrLbl = AppStats.IsClearing ? L.T("Очищаю…", "Clearing…") : L.T("Очистить кэш", "Clear cache");
+                var clw = UI.PillWidth(null, clrLbl);
+                if (UI.Pill(UI.Id("set:stats:clear"), dr.Right - clw - 14, dr.Y + 10, 34, null, clrLbl, out _,
+                    Gfx.Fade(Th.Warn, 0.16f), Th.Warn) && !AppStats.IsClearing)
+                    AppStats.ClearCache();
+            }
+        }
+        var stComTitle = L.T("Пользователи FluxTube (GitHub)", "FluxTube community (GitHub)");
+        var stComVal = AppStats.CommunitySummary();
+        if (Matches(stComTitle, stComVal, "статистика пользователи люди скачивания github stars community downloads"))
+        {
+            EnsureCatHeader();
+            Row(stComTitle, stComVal, 50, 16);
         }
 
         Section(L.T("Обновления", "Updates"));

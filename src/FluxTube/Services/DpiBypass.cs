@@ -91,7 +91,19 @@ public static class DpiBypass
     private static string _extRunningMode = "";
     private static int _watchdogSeq;
     private static volatile bool _installing;
+    private static volatile bool _testing;
+    private static volatile bool _autoPicking;
+    private static bool? _lastTestOk;
+    private static string _lastTestMsg = "";
     private static string _statusMsg = "";
+    private static int _presetIndex;
+    private static long _lastHealTick;
+    private static int _healCount;
+    private static volatile bool _intentionalStop;
+
+    public const int PresetCount = 3;
+    public static int PresetIndex => Math.Clamp(AppSettings.Current.DpiPresetIndex, 0, PresetCount - 1);
+    public static bool IsAutoPicking => _autoPicking;
 
     private const int CiadpiPort = 10809;
 
@@ -99,6 +111,9 @@ public static class DpiBypass
     private static readonly HttpClient _dohHttp = MakeDohClient();
 
     public static bool IsInstalling => _installing;
+    public static bool IsTesting => _testing;
+    public static bool? LastTestOk => _lastTestOk;
+    public static string LastTestMsg => _lastTestMsg;
     public static int LocalProxyPort => _proxyPort;
     public static event Action? RouteChanged;
 
@@ -109,6 +124,7 @@ public static class DpiBypass
         "https://9.9.9.9/dns-query",
         "https://94.140.14.14/dns-query",
         "https://8.8.8.8/dns-query",
+        "https://1.1.1.1/dns-query",
     ];
 
     private static readonly string[] YouTubeDomains =
@@ -118,6 +134,7 @@ public static class DpiBypass
         "m.youtube.com",
         "music.youtube.com",
         "youtu.be",
+        "yt.be",
         "googlevideo.com",
         "ytimg.com",
         "i.ytimg.com",
@@ -128,7 +145,10 @@ public static class DpiBypass
         "yt3.googleusercontent.com",
         "jnn-pa.googleapis.com",
         "gstatic.com",
+        "gvt1.com",
         "widevine.com",
+        "withyoutube.com",
+        "youtube-nocookie.com",
     ];
 
     private static readonly string[] ZapretBundleFiles =
@@ -139,9 +159,9 @@ public static class DpiBypass
         "WinDivert.dll",
         "WinDivert64.sys",
         "files/quic_initial_www_google_com.bin",
-        "files/tls_clienthello_www_google_com.bin",
         "lua/zapret-lib.lua",
         "lua/zapret-antidpi.lua",
+        "lua/zapret-auto.lua",
     ];
 
     public static string ModeLabel(string mode) => mode switch
@@ -205,6 +225,7 @@ public static class DpiBypass
 
     public static void InitFromSettings()
     {
+        _presetIndex = Math.Clamp(AppSettings.Current.DpiPresetIndex, 0, PresetCount - 1);
         var mode = AppSettings.Current.DpiBypassMode;
         if (string.IsNullOrEmpty(mode) || mode == "off") return;
         ApplyMode(mode, interactiveElevation: false);
@@ -216,6 +237,8 @@ public static class DpiBypass
         if (!Modes.Contains(mode)) mode = "off";
         AppSettings.Current.DpiBypassMode = mode;
         _statusMsg = "";
+        _lastTestOk = null;
+        _lastTestMsg = "";
 
         if (mode == "off")
         {
@@ -235,10 +258,10 @@ public static class DpiBypass
         {
             _ = LaunchOrInstallExternalAsync(mode);
         }
-        else if (mode == "byedpi" && File.Exists(GetExternalExePath("byedpi")))
+        else if (mode == "byedpi")
         {
-            // ciadpi.exe needs zero admin rights — auto-start it seamlessly if installed!
-            if (!IsExternalRunning())
+            // ciadpi.exe needs zero admin rights — auto-start (and auto-download on first use) seamlessly!
+            if (!IsExternalRunning() && !_installing)
                 _ = LaunchOrInstallExternalAsync("byedpi");
         }
 
@@ -280,6 +303,7 @@ public static class DpiBypass
 
     public static void StopExternalEngine()
     {
+        _intentionalStop = true;
         Process? p;
         EventWaitHandle? ev;
         lock (_lock)
@@ -308,6 +332,182 @@ public static class DpiBypass
         try { ev?.Dispose(); } catch { }
         NotifyRouteChanged();
     }
+
+    public static async Task<bool> CyclePresetAsync()
+    {
+        _presetIndex = (PresetIndex + 1) % PresetCount;
+        AppSettings.Current.DpiPresetIndex = _presetIndex;
+        try { AppSettings.Current.Save(); } catch { }
+        _lastTestOk = null;
+        _lastTestMsg = "";
+        var mode = AppSettings.Current.DpiBypassMode ?? "off";
+        if (mode != "off" && IsExternalRunning())
+            return await LaunchOrInstallExternalAsync(mode).ConfigureAwait(false);
+        NotifyRouteChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// Auto-wizard: probes all 3 presets for the active DPI engine (starting from ByeDPI if off) and picks the fastest working one.
+    /// Never spams UAC if the user is in ByeDPI mode; for WinDivert drivers, restarts cleanly with the best working preset.
+    /// </summary>
+    public static async Task<bool> AutoSelectBestPresetAsync(CancellationToken ct = default)
+    {
+        if (_autoPicking || _installing) return false;
+        _autoPicking = true;
+        try
+        {
+            var mode = AppSettings.Current.DpiBypassMode;
+            if (string.IsNullOrEmpty(mode) || mode == "off")
+            {
+                ApplyMode("byedpi", interactiveElevation: false);
+                mode = "byedpi";
+                try { AppSettings.Current.Save(); } catch { }
+            }
+
+            int bestPreset = -1;
+            int bestMs = int.MaxValue;
+            int startPreset = PresetIndex;
+
+            for (int i = 0; i < PresetCount && !ct.IsCancellationRequested; i++)
+            {
+                int p = (startPreset + i) % PresetCount;
+                _presetIndex = p;
+                AppSettings.Current.DpiPresetIndex = p;
+                _lastTestMsg = L.T($"Автоподбор: проверяю стратегию #{p + 1}/{PresetCount}…", $"Auto-pick: testing preset #{p + 1}/{PresetCount}…");
+                NotifyRouteChanged();
+
+                if (mode == "byedpi" || IsExternalRunning())
+                {
+                    await LaunchOrInstallExternalAsync(mode).ConfigureAwait(false);
+                    await Task.Delay(650, ct).ConfigureAwait(false);
+                }
+
+                var (ok, ms, _) = await TestConnectivityAsync(ct).ConfigureAwait(false);
+                if (ok && ms < bestMs)
+                {
+                    bestMs = ms;
+                    bestPreset = p;
+                    // Fast path: if under 900 ms, we already found a snappy working preset!
+                    if (ms <= 900) break;
+                }
+            }
+
+            if (bestPreset >= 0)
+            {
+                if (_presetIndex != bestPreset)
+                {
+                    _presetIndex = bestPreset;
+                    AppSettings.Current.DpiPresetIndex = bestPreset;
+                    if (mode == "byedpi" || IsExternalRunning())
+                        await LaunchOrInstallExternalAsync(mode).ConfigureAwait(false);
+                }
+                try { AppSettings.Current.Save(); } catch { }
+                _lastTestOk = true;
+                _lastTestMsg = L.T($"✓ Автоподбор: стратегия #{bestPreset + 1} ({bestMs} мс)", $"✓ Auto-pick: preset #{bestPreset + 1} ({bestMs} ms)");
+                NotifyRouteChanged();
+                return true;
+            }
+
+            _lastTestOk = false;
+            _lastTestMsg = L.T("✗ Автоподбор: попробуйте другой движок (Zapret 2 / ByeDPI)", "✗ Auto-pick: try another engine (Zapret 2 / ByeDPI)");
+            NotifyRouteChanged();
+            return false;
+        }
+        catch (OperationCanceledException) { return false; }
+        finally
+        {
+            _autoPicking = false;
+            NotifyRouteChanged();
+        }
+    }
+
+    /// <summary>
+    /// Self-healing hook called by StreamProxy / InnerTube on repeated upstream stalls:
+    /// evicts stale DoH cache entries and restarts zero-admin ciadpi.exe if it exited unexpectedly (rate-limited).
+    /// </summary>
+    public static void ReportNetworkFailure()
+    {
+        if (!AppSettings.Current.DpiAutoHeal) return;
+        var mode = AppSettings.Current.DpiBypassMode;
+        if (string.IsNullOrEmpty(mode) || mode == "off") return;
+
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastHealTick) < 15_000) return;
+        Interlocked.Exchange(ref _lastHealTick, now);
+
+        _dnsCache.Clear();
+        Paths.Log("dpi self-heal: cleared DoH cache");
+
+        if (mode == "byedpi" && !IsExternalRunning() && !_installing && File.Exists(GetExternalExePath("byedpi")) && Interlocked.Increment(ref _healCount) <= 5)
+        {
+            Paths.Log("dpi self-heal: restarting ciadpi.exe");
+            _ = LaunchOrInstallExternalAsync("byedpi");
+        }
+    }
+
+    private static string BuildEngineArgs(string mode, string hostList, string gvList, int preset) => (mode, preset % PresetCount) switch
+    {
+        // Zapret 2 (winws2): 3 battle-tested presets + dedicated googlevideo anti-throttling rule
+        ("zapret2", 0) =>
+            "--wf-tcp-out=80,443 --wf-udp-out=443 " +
+            "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
+            "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\" " +
+            "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=6 --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:tcp_seq=-10000 --lua-desync=multisplit:pos=1,midsld --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_seq=-10000 --lua-desync=multisplit:pos=1,midsld",
+        ("zapret2", 1) =>
+            "--wf-tcp-out=80,443 --wf-udp-out=443 " +
+            "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
+            "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\" " +
+            "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=8 --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:tcp_md5 --lua-desync=multidisorder:pos=1,midsld --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_md5 --lua-desync=multidisorder:pos=1,midsld",
+        ("zapret2", _) =>
+            "--wf-tcp-out=80,443 --wf-udp-out=443 " +
+            "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" --lua-init=@\"lua\\zapret-auto.lua\" " +
+            "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\" " +
+            "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=11 --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --lua-desync=fake:blob=fake_default_tls:repeats=10:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=2:seqovl=652 --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=8:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=2:seqovl=652",
+
+        // Zapret 1 (winws): 3 battle-tested presets + dedicated googlevideo anti-throttling rule
+        ("zapret1", 0) =>
+            "--wf-tcp=80,443 --wf-udp=443 " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=badseq --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=8 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+        ("zapret1", 1) =>
+            "--wf-tcp=80,443 --wf-udp=443 " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=8 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,split2 --dpi-desync-fooling=md5sig --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=8 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+        ("zapret1", _) =>
+            "--wf-tcp=80,443 --wf-udp=443 " +
+            $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
+            $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-autottl=2 --dpi-desync-fooling=badseq --new " +
+            $"--filter-tcp=443 --hostlist=\"{gvList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=10 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
+            $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=2 --dpi-desync-autottl=2 --dpi-desync-repeats=8 --dpi-desync-fooling=badseq --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+
+        // GoodbyeDPI: 3 presets (FakeGen -> AutoTTL -> Kyber/Max-Split)
+        ("goodbyedpi", 0) => $"-9 -e 1 -q --fake-gen 29 --fake-resend 2 --blacklist \"{hostList}\"",
+        ("goodbyedpi", 1) => $"-5 -e 1 -q --auto-ttl 1-4-10 --fake-gen 29 --blacklist \"{hostList}\"",
+        ("goodbyedpi", _) => $"-9 -e 2 -f 2 -q --wrong-seq --fake-gen 29 --fake-resend 3 --blacklist \"{hostList}\"",
+
+        // ByeDPI (ciadpi.exe): 3 multi-strategy chains with --auto=torst
+        ("byedpi", 0) => $"--ip 127.0.0.1 --port {CiadpiPort} --split 1 --disorder 3+s --tlsrec 1+s --auto=torst --split 1 --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s",
+        ("byedpi", 1) => $"--ip 127.0.0.1 --port {CiadpiPort} --oob 1 --tlsrec 1+s --auto=torst --disorder 1 --tlsrec 3+s --auto=torst --split 2 --fake -1 --ttl 6 --tlsrec 1+s",
+        ("byedpi", _) => $"--ip 127.0.0.1 --port {CiadpiPort} --fake -1 --ttl 5 --disorder 1 --tlsrec 1+s --auto=torst --split 1 --oob 2 --tlsrec 1+s",
+        _ => "",
+    };
 
     public static async Task<bool> LaunchOrInstallExternalAsync(string mode)
     {
@@ -338,33 +538,14 @@ public static class DpiBypass
         try
         {
             StopExternalEngine();
+            _intentionalStop = false;
             var workDir = Path.GetDirectoryName(exe)!;
             var hostList = Path.Combine(workDir, "list-youtube.txt");
+            var gvList = Path.Combine(workDir, "list-googlevideo.txt");
             await File.WriteAllLinesAsync(hostList, YouTubeDomains).ConfigureAwait(false);
+            await File.WriteAllLinesAsync(gvList, new[] { "googlevideo.com", "gvt1.com" }).ConfigureAwait(false);
 
-            string args = mode switch
-            {
-                // Official bol-van/zapret2 preset2 architecture with required Lua bootstrap + QUIC blob
-                "zapret2" =>
-                    "--wf-tcp-out=80,443 --wf-udp-out=443 " +
-                    "--lua-init=@\"lua\\zapret-lib.lua\" --lua-init=@\"lua\\zapret-antidpi.lua\" " +
-                    "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\" " +
-                    "--blob=quic_google:@\"files\\quic_initial_www_google_com.bin\" " +
-                    $"--filter-udp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=quic_google:repeats=6 --new " +
-                    $"--filter-tcp=80 --hostlist=\"{hostList}\" --lua-desync=multisplit:pos=method+2 --new " +
-                    $"--filter-tcp=443 --hostlist=\"{hostList}\" --lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_md5 --lua-desync=multisplit:pos=1,midsld",
-
-                // Official bol-van/zapret1 winws architecture with QUIC & TLS fake payloads
-                "zapret1" =>
-                    "--wf-tcp=80,443 --wf-udp=443 " +
-                    $"--filter-udp=443 --hostlist=\"{hostList}\" --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fake-quic=\"files\\quic_initial_www_google_com.bin\" --new " +
-                    $"--filter-tcp=80 --hostlist=\"{hostList}\" --dpi-desync=fake,split2 --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --new " +
-                    $"--filter-tcp=443 --hostlist=\"{hostList}\" --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig --dpi-desync-fake-tls=\"files\\tls_clienthello_www_google_com.bin\"",
-
-                "goodbyedpi" => $"-9 --blacklist \"{hostList}\"",
-                "byedpi" => $"--ip 127.0.0.1 --port {CiadpiPort} --disorder 1 --tlsrec 1+s",
-                _ => "",
-            };
+            string args = BuildEngineArgs(mode, hostList, gvList, PresetIndex);
 
             bool needsAdmin = mode is "zapret2" or "zapret1" or "goodbyedpi";
             Process? proc;
@@ -400,7 +581,12 @@ public static class DpiBypass
             if (proc != null)
             {
                 proc.EnableRaisingEvents = true;
-                proc.Exited += (_, _) => NotifyRouteChanged();
+                proc.Exited += (_, _) =>
+                {
+                    NotifyRouteChanged();
+                    if (!_intentionalStop && mode == "byedpi" && AppSettings.Current.DpiAutoHeal && AppSettings.Current.DpiBypassMode == "byedpi")
+                        ReportNetworkFailure();
+                };
                 lock (_lock)
                 {
                     _extProc = proc;
@@ -559,13 +745,13 @@ public static class DpiBypass
             {
                 string destDir = Path.Combine(DpiRoot, "zapret");
                 Directory.CreateDirectory(destDir);
-                const string rawBase = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/";
                 foreach (var rel in ZapretBundleFiles)
                 {
                     string outPath = Path.Combine(destDir, rel.Replace('/', Path.DirectorySeparatorChar));
                     Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
                     if (File.Exists(outPath) && new FileInfo(outPath).Length > 0) continue;
-                    var data = await http.GetByteArrayAsync(rawBase + rel).ConfigureAwait(false);
+                    var data = await DownloadZapretFileAsync(http, rel).ConfigureAwait(false);
+                    if (data == null || data.Length == 0) return false;
                     var tmp = outPath + ".tmp";
                     await File.WriteAllBytesAsync(tmp, data).ConfigureAwait(false);
                     File.Move(tmp, outPath, overwrite: true);
@@ -619,7 +805,10 @@ public static class DpiBypass
                     string ext = Path.GetExtension(entry.Name).ToLowerInvariant();
                     if (ext is ".exe" or ".dll" or ".sys" or ".lua")
                     {
-                        var outPath = Path.Combine(dest, entry.Name);
+                        string targetName = entry.Name;
+                        if (mode == "byedpi" && ext == ".exe" && entry.Name.StartsWith("ciadpi", StringComparison.OrdinalIgnoreCase))
+                            targetName = "ciadpi.exe";
+                        var outPath = Path.Combine(dest, targetName);
                         entry.ExtractToFile(outPath, overwrite: true);
                     }
                 }
@@ -631,6 +820,88 @@ public static class DpiBypass
         {
             Paths.Log($"dpi provision {mode}: {ex.Message}");
             return false;
+        }
+    }
+
+    private static async Task<byte[]?> DownloadZapretFileAsync(HttpClient http, string rel)
+    {
+        // Try multiple official GitHub endpoints: raw.githubusercontent.com is often throttled in RU,
+        // while github.com/raw and api.github.com (Accept: application/vnd.github.v3.raw) stay fast!
+        var candidates = new (string Url, string? Accept)[]
+        {
+            ($"https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/{rel}", null),
+            ($"https://github.com/bol-van/zapret-win-bundle/raw/master/zapret-winws/{rel}", null),
+            ($"https://api.github.com/repos/bol-van/zapret-win-bundle/contents/zapret-winws/{rel}", "application/vnd.github.v3.raw"),
+        };
+        foreach (var (url, accept) in candidates)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                if (accept != null) req.Headers.TryAddWithoutValidation("Accept", accept);
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+                    if (bytes.Length > 0) return bytes;
+                }
+            }
+            catch (Exception ex)
+            {
+                Paths.Log($"dpi zapret mirror {url}: {ex.Message}");
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Tests live YouTube connectivity through the currently active DPI bypass route.
+    /// Returns (Ok, LatencyMs, ErrorMessage).
+    /// </summary>
+    public static async Task<(bool Ok, int LatencyMs, string Message)> TestConnectivityAsync(CancellationToken ct = default)
+    {
+        if (_testing) return (_lastTestOk ?? false, 0, _lastTestMsg);
+        _testing = true;
+        _lastTestMsg = L.T("Проверка YouTube…", "Testing YouTube…");
+        NotifyRouteChanged();
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using var h = new SocketsHttpHandler
+            {
+                Proxy = DynamicProxy,
+                UseProxy = true,
+                ConnectTimeout = TimeSpan.FromSeconds(5),
+                PooledConnectionLifetime = TimeSpan.Zero,
+            };
+            using var http = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(7) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+            using var resp = await http.GetAsync("https://www.youtube.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var imgResp = await http.GetAsync("https://i.ytimg.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            sw.Stop();
+            int ms = (int)sw.ElapsedMilliseconds;
+            if ((int)resp.StatusCode is >= 200 and < 400 && (int)imgResp.StatusCode is >= 200 and < 400)
+            {
+                _lastTestOk = true;
+                _lastTestMsg = L.T($"✓ YouTube + CDN доступны ({ms} мс)", $"✓ YouTube + CDN reachable ({ms} ms)");
+                return (true, ms, _lastTestMsg);
+            }
+            _lastTestOk = false;
+            _lastTestMsg = $"✗ HTTP {(int)resp.StatusCode}/{(int)imgResp.StatusCode} ({ms} ms)";
+            return (false, ms, _lastTestMsg);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            _lastTestOk = false;
+            _lastTestMsg = "✗ " + (ex.InnerException?.Message ?? ex.Message);
+            return (false, (int)sw.ElapsedMilliseconds, _lastTestMsg);
+        }
+        finally
+        {
+            _testing = false;
+            NotifyRouteChanged();
         }
     }
 
@@ -935,25 +1206,29 @@ public static class DpiBypass
                     var body = firstBuf.AsSpan(5, recLen);
                     var (sniStart, sniMid) = FindSniSplitOffsets(body);
 
-                    // Build sorted cut offsets inside [0 .. recLen]
-                    var cuts = new List<int>(12) { 2 };
+                    // Build sorted cut offsets inside [0 .. recLen] — fine-grained SNI slicing defeats stateless & shallow-reassembly DPI
+                    var cuts = new List<int>(16) { 1, 2 };
                     if (sniStart > 2 && sniStart < recLen - 1) cuts.Add(sniStart);
+                    if (sniStart > 2 && sniStart + 2 < recLen - 1 && sniStart + 2 != sniMid) cuts.Add(sniStart + 2);
                     if (sniMid > 2 && sniMid < recLen - 1 && sniMid != sniStart) cuts.Add(sniMid);
                     cuts.Add(recLen);
                     cuts.Sort();
 
                     int prev = 0;
+                    int sliceIndex = 0;
                     foreach (int target in cuts)
                     {
                         while (target - prev > MaxRecordSlice)
                         {
                             await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, MaxRecordSlice, ct).ConfigureAwait(false);
                             prev += MaxRecordSlice;
+                            if (sliceIndex++ < 2) await Task.Delay(1, ct).ConfigureAwait(false);
                         }
                         if (target > prev)
                         {
                             await WriteTlsRecordSliceAsync(upstreamStream, vMaj, vMin, firstBuf, 5 + prev, target - prev, ct).ConfigureAwait(false);
                             prev = target;
+                            if (sliceIndex++ < 2) await Task.Delay(1, ct).ConfigureAwait(false);
                         }
                     }
 
@@ -1142,10 +1417,16 @@ public static class DpiBypass
         }
 
         // If external ciadpi.exe is active in ByeDPI mode, chain into 127.0.0.1:10809 SOCKS5 with pre-resolved DoH IP!
+        // Try IPv4 candidates first (up to 3) so IPv6-only/stale entries never break ciadpi chaining.
         if (_extRunningMode == "byedpi" && IsExternalRunning() && ips.Length > 0)
         {
-            var via = await TryConnectViaCiadpiSocks5Async(ips[0], port, ct).ConfigureAwait(false);
-            if (via != null) return (via, true);
+            int tried = 0;
+            foreach (var ip in ips)
+            {
+                if (tried++ >= 3) break;
+                var via = await TryConnectViaCiadpiSocks5Async(ip, port, ct).ConfigureAwait(false);
+                if (via != null) return (via, true);
+            }
         }
 
         if (ips.Length == 0) return (null, false);
@@ -1288,18 +1569,14 @@ public static class DpiBypass
         var (v4, ttl4) = tV4.Result;
         var (v6, ttl6) = tV6.Result;
 
-        // Interleave IPv4 and IPv6 for Happy Eyeballs (v4[0], v6[0], v4[1], v6[1]...)
-        var interleaved = new List<IPAddress>(v4.Count + v6.Count);
-        int max = Math.Max(v4.Count, v6.Count);
-        for (int i = 0; i < max; i++)
-        {
-            if (i < v4.Count && !interleaved.Contains(v4[i])) interleaved.Add(v4[i]);
-            if (i < v6.Count && !interleaved.Contains(v6[i])) interleaved.Add(v6[i]);
-        }
+        // Prefer IPv4 candidates first, then IPv6, so IPv4-only ISPs never waste Happy Eyeballs slots on unreachable IPv6
+        var ordered = new List<IPAddress>(v4.Count + v6.Count);
+        foreach (var ip in v4) if (!ordered.Contains(ip)) ordered.Add(ip);
+        foreach (var ip in v6) if (!ordered.Contains(ip)) ordered.Add(ip);
 
-        if (interleaved.Count > 0)
+        if (ordered.Count > 0)
         {
-            var arr = interleaved.ToArray();
+            var arr = ordered.ToArray();
             int ttlSec = Math.Clamp(Math.Min(ttl4 > 0 ? ttl4 : 300, ttl6 > 0 ? ttl6 : 300), 60, 900);
             if (_dnsCache.Count > 512) _dnsCache.Clear();
             _dnsCache[host] = (arr, now + ttlSec * 1000L);

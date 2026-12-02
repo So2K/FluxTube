@@ -26,20 +26,26 @@ public static class QuickStream
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         "Oculus", "Quest 3", "Android", "12L", 32, WholeStream: false);
 
-    private static readonly HttpClient Http = Make();
+    private static readonly Client Tv = new("TVHTML5", 7, "7.20260114.12.00",
+        "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        "Cobalt", "SmartTV", "Linux", "6.1", null, WholeStream: true);
+
+    private static volatile HttpClient Http = Make();
     private static readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();
     private static long _visionBlockedUntil;
     private static long _questBlockedUntil;
+    private static long _tvBlockedUntil;
     private static bool IsVisionBlocked => Environment.TickCount64 < Interlocked.Read(ref _visionBlockedUntil);
     private static bool IsQuestBlocked => Environment.TickCount64 < Interlocked.Read(ref _questBlockedUntil);
-    public static bool IsBlocked => IsVisionBlocked && IsQuestBlocked;
+    private static bool IsTvBlocked => !CookieStore.IsLoggedIn || Environment.TickCount64 < Interlocked.Read(ref _tvBlockedUntil);
+    public static bool IsBlocked => IsVisionBlocked && IsQuestBlocked && IsTvBlocked;
     private static readonly object _visitorLock = new();
     private static Task<string?>? _visitor;
     private static DateTime _visitorAt;
 
     static QuickStream()
     {
-        DpiBypass.RouteChanged += () => { lock (_visitorLock) _visitor = null; Invalidate(); };
+        DpiBypass.RouteChanged += () => { Http = Make(); lock (_visitorLock) _visitor = null; Invalidate(); };
     }
 
     private static HttpClient Make()
@@ -48,11 +54,14 @@ public static class QuickStream
         {
             AutomaticDecompression = DecompressionMethods.All, UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10), PooledConnectionIdleTimeout = TimeSpan.FromMinutes(4), EnableMultipleHttp2Connections = true,
-            ConnectTimeout = TimeSpan.FromSeconds(4),
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(25),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(8),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
             Proxy = DpiBypass.DynamicProxy,
             UseProxy = true,
         };
-        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(8), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
+        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(15), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
 
     /// <summary>Gets the anonymous visitor id and opens the connection ahead of the first click.</summary>
@@ -60,6 +69,9 @@ public static class QuickStream
 
     private static Task<string?> VisitorAsync()
     {
+        // Reuse InnerTube's already-bootstrapped VisitorData to avoid downloading a second ~1.5 MB youtube.com HTML on slow connections
+        if (InnerTube.Instance.CachedVisitorData is { Length: > 0 } sharedVisitor)
+            return Task.FromResult<string?>(sharedVisitor);
         lock (_visitorLock)
         {
             if (_visitor != null && (DateTime.UtcNow - _visitorAt).TotalHours < 5 && !_visitor.IsFaulted && !(_visitor.IsCompleted && _visitor.Result == null))
@@ -106,10 +118,16 @@ public static class QuickStream
         }
     }
 
-    /// <summary>Background hint (a card in view, a card under the pointer). Bounded concurrency so scrolling never storms.</summary>
-    public static void Prefetch(string videoId)
+    /// <summary>Background hint (a card in view, a card under the pointer). Automatically hands off to warm yt-dlp Resolver when anonymous QuickStream is blocked (e.g. LOGIN_REQUIRED).</summary>
+    public static void Prefetch(string videoId, bool urgent = false)
     {
-        if (!AppSettings.Current.QuickStart || videoId.Length != 11 || IsBlocked) return;
+        if (videoId.Length != 11) return;
+        if (!urgent && AppSettings.Current.SlowNetMode) return;
+        if (!AppSettings.Current.QuickStart || IsBlocked)
+        {
+            Resolver.Instance.Prefetch(videoId, urgent: urgent);
+            return;
+        }
         if (Waiting.Count >= 6) return;
         if (_cache.TryGetValue(videoId, out var t) && Good(t)) return;
         TrimCache(_cache, 240);
@@ -120,13 +138,15 @@ public static class QuickStream
             try
             {
                 Waiting.TryRemove(videoId, out _);
-                return await ResolveAsync(videoId, 0, 0);
+                var s = await ResolveAsync(videoId, 0, 0);
+                if (s == null) Resolver.Instance.Prefetch(videoId, urgent: urgent);
+                return s;
             }
             finally { Gate.Release(); }
         });
     }
 
-    public static void Invalidate() { _cache.Clear(); Interlocked.Exchange(ref _visionBlockedUntil, 0); Interlocked.Exchange(ref _questBlockedUntil, 0); } // quality or account changed
+    public static void Invalidate() { _cache.Clear(); Interlocked.Exchange(ref _visionBlockedUntil, 0); Interlocked.Exchange(ref _questBlockedUntil, 0); Interlocked.Exchange(ref _tvBlockedUntil, 0); } // quality or account changed
 
     // ---- subtitles, dubbed audio & real available video qualities: listed in the player answer we already have ----
     public sealed record CaptionTrack(string Lang, string Name, bool Auto, string Url);
@@ -835,7 +855,7 @@ public static class QuickStream
 
     private static bool IsAudio(JsonNode? f) => f.S("mimeType")?.StartsWith("audio/") == true;
 
-    private static async Task<JsonNode?> PlayerAsync(Client c, string id, string visitor)
+    private static async Task<JsonNode?> PlayerAsync(Client c, string id, string visitor, bool withCookies = false)
     {
         var client = new JsonObject
         {
@@ -851,6 +871,17 @@ public static class QuickStream
         req.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", c.Version);
         req.Headers.TryAddWithoutValidation("X-Goog-Visitor-Id", visitor);
         req.Headers.TryAddWithoutValidation("Origin", "https://www.youtube.com");
+        if (withCookies && CookieStore.IsLoggedIn)
+        {
+            var cookie = CookieStore.HeaderFor("www.youtube.com");
+            if (!string.IsNullOrEmpty(cookie)) req.Headers.TryAddWithoutValidation("Cookie", cookie);
+            var auth = CookieStore.AuthorizationHeader("https://www.youtube.com");
+            if (!string.IsNullOrEmpty(auth))
+            {
+                req.Headers.TryAddWithoutValidation("Authorization", auth);
+                req.Headers.TryAddWithoutValidation("X-Goog-AuthUser", "0");
+            }
+        }
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         using var resp = await Http.SendAsync(req);
         return JsonNode.Parse(await resp.Content.ReadAsStringAsync());
@@ -863,13 +894,15 @@ public static class QuickStream
         {
             var visitor = await VisitorAsync();
             if (visitor == null) { Paths.Log($"quick {id}: no visitor id"); return null; }
-            // Try whole-stream Vision first (if not bot-blocked), then immediately fall back to Quest (ANDROID_VR) for instant 300ms start!
-            foreach (var client in wantV == 0 ? new[] { Vision, Quest } : [Vision])
+            // Try whole-stream Vision -> Quest (anonymous) -> authenticated TVHTML5 (bypasses LOGIN_REQUIRED in ~200ms!)
+            var clients = wantV == 0 ? new[] { Vision, Quest, Tv } : new[] { Vision, Tv };
+            foreach (var client in clients)
             {
                 if (client == Vision && IsVisionBlocked) continue;
                 if (client == Quest && IsQuestBlocked) continue;
+                if (client == Tv && IsTvBlocked) continue;
                 JsonNode? n;
-                try { n = await PlayerAsync(client, id, visitor); } catch (Exception e) { Paths.Log($"quick {id} {client.Name}: {e.Message}"); continue; }
+                try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); } catch (Exception e) { Paths.Log($"quick {id} {client.Name}: {e.Message}"); continue; }
                 if (n == null) continue;
                 var apiMs = sw.ElapsedMilliseconds;
                 var s = await FromResponse(client, id, n, wantV, wantA);
@@ -878,6 +911,7 @@ public static class QuickStream
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")})");
                     return s;
                 }
+                if (client == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 180_000);
             }
             Paths.Log($"quick {id}: no client gave a playable stream ({sw.ElapsedMilliseconds} ms)");
             return null;

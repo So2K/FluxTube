@@ -245,6 +245,16 @@ public sealed class AppSettings
     public bool DiscordRichPresence { get; set; } = true;
     /// <summary>Optional YouTube/network DPI circumvention engine ("off", "zapret2", "zapret1", "byedpi", "goodbyedpi"). Off by default.</summary>
     public string DpiBypassMode { get; set; } = "off";
+    /// <summary>Persisted DPI strategy preset index (0..2) for the active circumvention engine.</summary>
+    public int DpiPresetIndex { get; set; } = 0;
+    /// <summary>Automatically recover DPI engine (restart ciadpi / refresh DoH cache) on repeated network failures.</summary>
+    public bool DpiAutoHeal { get; set; } = true;
+    /// <summary>Disable HTTP/3 QUIC when DPI circumvention is active so traffic stays on TCP TLS-slicer/driver rules.</summary>
+    public bool DpiBlockQuic { get; set; } = true;
+    /// <summary>Slow internet / data-saver mode: lighter thumbnails, fewer parallel requests, adaptive small initial chunks, pauses speculative prefetch.</summary>
+    public bool SlowNetMode { get; set; } = false;
+    /// <summary>Seamless ABR fast start (ON by default): loads first frames 2 tiers lower (&lt;=720p) for instant first frame, then seamlessly upgrades video track in background without audio interruption.</summary>
+    public bool AbrFastStart { get; set; } = true;
     /// <summary>User-saved custom DSP Studio presets.</summary>
     public List<SavedAudioPreset> CustomAudioPresets { get; set; } = [];
     /// <summary>Optional custom sound display names per UI sound slot (normalized WAV copies stored in .fluxtube/sfx).</summary>

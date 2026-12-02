@@ -22,11 +22,15 @@ public sealed class InnerTube
     private volatile SessionState? _session;
     private JsonNode? _bootInitialData;
     private readonly SemaphoreSlim _bootLock = new(1, 1);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (FeedPage Page, long ExpireTick)> _searchCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string SessionCachePath => Path.Combine(Paths.Data, "innertube_session.json");
 
     public static int ChromeMajor { get; set; } = 142;
     public static string UserAgent => $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ChromeMajor}.0.0.0 Safari/537.36";
 
     public bool LoggedIn => _session?.LoggedIn ?? false;
+    public string? CachedVisitorData => _session?.VisitorData;
 
     private static HttpClient CreateHttpClient()
     {
@@ -34,7 +38,13 @@ public sealed class InnerTube
         {
             AutomaticDecompression = DecompressionMethods.All,
             UseCookies = false, // cookies.txt is the source of truth, see CookieStore
+            MaxConnectionsPerServer = 8,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(25),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(8),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
             EnableMultipleHttp2Connections = true,
         };
         var prx = DpiBypass.GetEffectiveProxyForApp();
@@ -111,10 +121,62 @@ public sealed class InnerTube
         {
             cur = _session;
             if (cur != null && (DateTime.UtcNow - cur.BootAt).TotalMinutes < 30) return cur;
+            // Fast path: restore persisted InnerTube session (<6h old, same hl/gl & login state) to skip downloading ~1.5 MB youtube.com HTML on startup!
+            if (TryLoadCachedSession() is { } cached)
+            {
+                _session = cached;
+                return cached;
+            }
             var html = await GetHtmlAsync(Origin + "/", ct);
             return ParseBoot(html);
         }
         finally { _bootLock.Release(); }
+    }
+
+    private SessionState? TryLoadCachedSession()
+    {
+        try
+        {
+            var path = SessionCachePath;
+            if (!File.Exists(path)) return null;
+            var root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+            if (root == null) return null;
+            var bootAt = DateTime.FromBinary(root["bootAt"]?.GetValue<long>() ?? 0);
+            if ((DateTime.UtcNow - bootAt).TotalHours >= 6) return null;
+            bool hasCookies = !string.IsNullOrEmpty(CookieStore.AuthorizationHeader(Origin));
+            bool cachedLogged = root["loggedIn"]?.GetValue<bool>() ?? false;
+            if (hasCookies != cachedLogged) return null;
+            if ((root.S("hl") ?? "") != (AppSettings.Current.Hl ?? "")) return null;
+            if ((root.S("gl") ?? "") != (AppSettings.Current.Gl ?? "")) return null;
+            if (root["context"]?.DeepClone() is not JsonObject ctx) return null;
+            var ver = root.S("clientVersion") ?? "2.20261112.00.00";
+            var visitor = root.S("visitorData");
+            var sessIdx = root.S("sessionIndex") ?? "0";
+            var delSess = root.S("delegatedSessionId");
+            return new SessionState(ctx, ver, visitor, sessIdx, delSess, cachedLogged, DateTime.UtcNow);
+        }
+        catch { return null; }
+    }
+
+    private static void SaveCachedSession(SessionState s)
+    {
+        try
+        {
+            var obj = new JsonObject
+            {
+                ["bootAt"] = DateTime.UtcNow.ToBinary(),
+                ["hl"] = AppSettings.Current.Hl ?? "",
+                ["gl"] = AppSettings.Current.Gl ?? "",
+                ["loggedIn"] = s.LoggedIn,
+                ["clientVersion"] = s.ClientVersion,
+                ["visitorData"] = s.VisitorData,
+                ["sessionIndex"] = s.SessionIndex,
+                ["delegatedSessionId"] = s.DelegatedSessionId,
+                ["context"] = s.Context.DeepClone(),
+            };
+            File.WriteAllText(SessionCachePath, obj.ToJsonString());
+        }
+        catch { }
     }
 
     private SessionState ParseBoot(string html)
@@ -154,6 +216,7 @@ public sealed class InnerTube
         Volatile.Write(ref _bootInitialData, dataText != null ? JsonNode.Parse(dataText) : null);
         var state = new SessionState(ctx, clientVer, visitor, sessIdx, delSess, logged, DateTime.UtcNow);
         _session = state;
+        SaveCachedSession(state);
         return state;
     }
 
@@ -191,14 +254,22 @@ public sealed class InnerTube
         }
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8);
         req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        using var resp = await _http.SendAsync(req, ct);
-        var text = await resp.Content.ReadAsStringAsync(ct);
-        if (!resp.IsSuccessStatusCode)
+        try
         {
-            Paths.Log($"innertube {endpoint} {(int)resp.StatusCode}: {text[..Math.Min(300, text.Length)]}");
-            resp.EnsureSuccessStatusCode();
+            using var resp = await _http.SendAsync(req, ct);
+            var text = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Paths.Log($"innertube {endpoint} {(int)resp.StatusCode}: {text[..Math.Min(300, text.Length)]}");
+                resp.EnsureSuccessStatusCode();
+            }
+            return JsonNode.Parse(text)!;
         }
-        return JsonNode.Parse(text)!;
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            DpiBypass.ReportNetworkFailure();
+            throw;
+        }
     }
 
     /// <summary>Forget the session and watch cache (account/language changed): the next request boots cleanly.</summary>
@@ -207,6 +278,8 @@ public sealed class InnerTube
         _session = null;
         Volatile.Write(ref _bootInitialData, null);
         _watch.Clear();
+        _searchCache.Clear();
+        try { if (File.Exists(SessionCachePath)) File.Delete(SessionCachePath); } catch { }
     }
 
     /// <summary>Opens the TLS/HTTP2 connection and reads ytcfg before the first page needs it.</summary>
@@ -244,7 +317,8 @@ public sealed class InnerTube
         await EnsureBootAsync(ct);
         // Use the exact 1-to-1 ytInitialData from https://www.youtube.com/ (identical ranking, personalization, and chips as desktop YouTube!)
         JsonNode? d = Interlocked.Exchange(ref _bootInitialData, null);
-        if (d == null)
+        // On slow networks, skip downloading the heavy ~1.5 MB HTML homepage and go straight to the compact ~40 KB browse JSON API!
+        if (d == null && !AppSettings.Current.SlowNetMode)
         {
             await _bootLock.WaitAsync(ct);
             try
@@ -1053,11 +1127,17 @@ public sealed class InnerTube
     public async Task<FeedPage> SearchAsync(string query, string? filter = null, CancellationToken ct = default)
     {
         var sp = filter ?? SearchParams(0, 0, 1, 0);
+        string cacheKey = $"{query}\0{sp}";
+        long now = Environment.TickCount64;
+        if (_searchCache.TryGetValue(cacheKey, out var hit) && now < hit.ExpireTick)
+            return hit.Page;
+
         var body = new JsonObject { ["query"] = query, ["params"] = sp };
         var resultsUrl = $"{Origin}/results?search_query={Uri.EscapeDataString(query)}";
+        FeedPage page;
         try
         {
-            return ParseFeed(await PostAsync("search", body, resultsUrl, ct), playlists: true);
+            page = ParseFeed(await PostAsync("search", body, resultsUrl, ct), playlists: true);
         }
         catch (HttpRequestException e) when (e.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)
         {
@@ -1067,8 +1147,14 @@ public sealed class InnerTube
             var html = await GetHtmlAsync(resultsUrl + "&sp=" + Uri.EscapeDataString(sp), ct);
             var dataText = J.ExtractObject(html, "var ytInitialData = ") ?? J.ExtractObject(html, "ytInitialData\"] = ");
             if (dataText == null) throw;
-            return ParseFeed(JsonNode.Parse(dataText)!, playlists: true);
+            page = ParseFeed(JsonNode.Parse(dataText)!, playlists: true);
         }
+        if (page.Items.Count > 0)
+        {
+            if (_searchCache.Count >= 32) _searchCache.Clear();
+            _searchCache[cacheKey] = (page, now + 120_000L);
+        }
+        return page;
     }
 
     public async Task<FeedPage> ContinueAsync(string endpoint, string token, CancellationToken ct = default, bool shorts = false)

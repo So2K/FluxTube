@@ -21,6 +21,57 @@ public sealed class StreamProxy
     /// <summary>Fired when a proxied YouTube video/audio stream aborts fatally after retries so PlaybackTracker can immediately recover instead of leaving frozen video while audio plays.</summary>
     public event Action<string, string>? StreamDied;
 
+    /// <summary>Fired when sustained slow (&lt;4.4 Mbps) or fast (&gt;20 Mbps) throughput is detected, suggesting to toggle SlowNetMode (bool suggestSlow, double mbps).</summary>
+    public static event Action<bool, double>? NetworkSpeedSuggestion;
+
+    private static int _slowStreak;
+    private static int _fastStreak;
+    private static long _lastSlowSuggestTick;
+    private static long _lastFastSuggestTick;
+    private static long _sessionBytes;
+    private static double _lastMbps;
+
+    public static long SessionBytes => Interlocked.Read(ref _sessionBytes);
+    public static double LastMbps => Volatile.Read(ref _lastMbps);
+
+    private static void ObserveThroughput(long bytes, long elapsedMs)
+    {
+        if (bytes < 128 * 1024 || elapsedMs < 40) return;
+        long bps = bytes * 1000L / elapsedMs;
+        double mbps = bps * 8.0 / 1_000_000.0;
+        Volatile.Write(ref _lastMbps, mbps);
+        long now = Environment.TickCount64;
+
+        if (!AppSettings.Current.SlowNetMode)
+        {
+            _fastStreak = 0;
+            if (bps < 550_000) // < ~4.4 Mbps
+            {
+                if (Interlocked.Increment(ref _slowStreak) >= 3 && now - Interlocked.Read(ref _lastSlowSuggestTick) > 300_000)
+                {
+                    Interlocked.Exchange(ref _slowStreak, 0);
+                    Interlocked.Exchange(ref _lastSlowSuggestTick, now);
+                    try { NetworkSpeedSuggestion?.Invoke(true, mbps); } catch { }
+                }
+            }
+            else Interlocked.Exchange(ref _slowStreak, 0);
+        }
+        else
+        {
+            _slowStreak = 0;
+            if (bps > 2_500_000) // > ~20 Mbps
+            {
+                if (Interlocked.Increment(ref _fastStreak) >= 3 && now - Interlocked.Read(ref _lastFastSuggestTick) > 300_000)
+                {
+                    Interlocked.Exchange(ref _fastStreak, 0);
+                    Interlocked.Exchange(ref _lastFastSuggestTick, now);
+                    try { NetworkSpeedSuggestion?.Invoke(false, mbps); } catch { }
+                }
+            }
+            else Interlocked.Exchange(ref _fastStreak, 0);
+        }
+    }
+
     // an entry is a link and a few fields; prepared starts (QuickStream keeps up to 300 videos) point at them,
     // so the table must hold at least as many, or a click lands on a forgotten address
     private const int MaxEntries = 700;
@@ -72,8 +123,11 @@ public sealed class StreamProxy
             MaxConnectionsPerServer = 24,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(3),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
-            ConnectTimeout = TimeSpan.FromSeconds(4),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(20),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(8),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
         };
         var prx = DpiBypass.GetEffectiveProxyForApp();
         if (!string.IsNullOrWhiteSpace(prx)) { handler.Proxy = new WebProxy(prx); handler.UseProxy = true; }
@@ -762,6 +816,7 @@ public sealed class StreamProxy
             var first = true;
             var stalls = 0;
             var upstreamErrors = 0;
+            long adaptiveChunk = AppSettings.Current.SlowNetMode ? 256 * 1024 : Math.Min(e.Chunk, 512 * 1024);
             while (pos <= end)
             {
                 // 1. whatever the disk has
@@ -775,13 +830,15 @@ public sealed class StreamProxy
                     pos += n;
                     continue;
                 }
-                // 2. the network, in fast 512 KB first chunk (instant TTFB on start, index probes, and seeks) then 4 MB chunks (30+ MB/s sustained); stored as it passes through
-                var size = first ? Math.Min(e.Chunk, 512 * 1024) : e.Chunk;
+                // 2. adaptive chunk sizing: tiny first chunk (256-512 KB) for instant first frame, then dynamically ramps up to 4 MB on fast links or stays 256 KB-1 MB on slow links
+                long maxChunk = AppSettings.Current.SlowNetMode ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
+                var size = first ? Math.Min(maxChunk, AppSettings.Current.SlowNetMode ? 256 * 1024 : 512 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);
 
                 var before = pos;
+                long chunkStartTick = Environment.TickCount64;
                 bool upstreamFailed = false;
                 try
                 {
@@ -790,10 +847,11 @@ public sealed class StreamProxy
                     if (resp.StatusCode != HttpStatusCode.PartialContent && pos != 0) throw new HttpRequestException($"range ignored ({(int)resp.StatusCode})");
                     await using var body = await resp.Content.ReadAsStreamAsync(cts.Token);
                     using var idle = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                    int idleTimeoutMs = e.External ? 14_000 : (AppSettings.Current.SlowNetMode ? 10_000 : 6_000);
                     while (pos <= to)
                     {
                         int n;
-                        idle.CancelAfter(e.External ? 14_000 : 6_000); // generous timeout for Hi-Res FLAC CDNs, snappy for googlevideo
+                        idle.CancelAfter(idleTimeoutMs);
                         try { n = await body.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, to - pos + 1)), idle.Token); }
                         catch (OperationCanceledException) when (!cts.IsCancellationRequested) { upstreamFailed = true; break; }
                         catch (Exception ex) when (ex is IOException or SocketException or HttpRequestException)
@@ -824,6 +882,13 @@ public sealed class StreamProxy
 
                 if (pos > before)
                 {
+                    long elapsedMs = Math.Max(1, Environment.TickCount64 - chunkStartTick);
+                    long gotBytes = pos - before;
+                    Interlocked.Add(ref _sessionBytes, gotBytes);
+                    long bps = gotBytes * 1000L / elapsedMs;
+                    ObserveThroughput(gotBytes, elapsedMs);
+                    if (bps >= 2_500_000) adaptiveChunk = Math.Min(maxChunk, adaptiveChunk * 2);
+                    else if (bps < 600_000) adaptiveChunk = Math.Max(256 * 1024, adaptiveChunk / 2);
                     stalls = 0;
                     upstreamErrors = 0;
                 }
@@ -831,6 +896,8 @@ public sealed class StreamProxy
                 {
                     upstreamErrors++;
                     stalls++;
+                    adaptiveChunk = 256 * 1024;
+                    if (stalls >= 2) DpiBypass.ReportNetworkFailure();
                     if (stalls >= 2 && !e.Fragile)
                     {
                         bool refreshed = await RefreshLinkAsync(e, force: stalls >= 3 || e.AuthFails >= 2, preferResolver: e.AuthFails >= 2);

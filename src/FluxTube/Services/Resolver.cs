@@ -16,6 +16,9 @@ public sealed record StreamInfo(string VideoId, string Video, string? Audio, Dic
     public bool IsLive { get; init; }
     /// <summary>YouTube ITU-R BS.1770-4 content loudness relative to -14 LKFS (>0 means hotter than -14 LUFS -> attenuate by -LoudnessDb for 1:1 YouTube Web parity).</summary>
     public double? LoudnessDb { get; init; }
+    /// <summary>Optional low-res (-2 tiers, &lt;=720p) local proxy URL for instant first-frame ABR start before seamless upgrade to full Video.</summary>
+    public string? AbrStarterVideo { get; init; }
+    public int AbrStarterHeight { get; init; }
     // googlevideo links live ~6 h; refresh well before that
     public bool Fresh => DateTime.UtcNow - ResolvedAt < TimeSpan.FromHours(4);
 }
@@ -138,17 +141,24 @@ public sealed class Resolver
     private Resolver()
     {
         DpiBypass.RouteChanged += Invalidate;
+        foreach (var bg in _bgPool) _freeBg.Enqueue(bg);
+        LoadDiskLinkCache();
     }
 
     private readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();
+    private readonly ConcurrentDictionary<string, (JsonObject Raw, DateTime ResolvedAt)> _diskRaw = new();
     private readonly ConcurrentDictionary<string, string> _failures = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<StreamInfo?>> _pending = new();
     private readonly ConcurrentDictionary<string, byte> _onClickServer = new();
     private readonly LinkedList<string> _queue = new(); // front = most urgent
     private readonly object _qLock = new();
-    private readonly SemaphoreSlim _slots = new(2, 2);
+    private int _savePending;
+    private static string LinkCachePath => Path.Combine(Paths.Data, "stream_links.json");
+    private readonly SemaphoreSlim _slots = new(4, 4);
     private readonly PyServer _click = new("click", 2, 6 * 60);
-    private readonly PyServer _bg = new("bg", 2, 3 * 60);
+    // 4 separate GIL-free Python workers (1 thread each) -> 4x faster background prefetching with zero Python GIL contention!
+    private readonly PyServer[] _bgPool = [new("bg0", 1, 3 * 60), new("bg1", 1, 3 * 60), new("bg2", 1, 3 * 60), new("bg3", 1, 3 * 60)];
+    private readonly ConcurrentQueue<PyServer> _freeBg = new();
     private bool _clickWarmed;
 
     /// <summary>
@@ -167,15 +177,107 @@ public sealed class Resolver
 
     private static bool Usable(Task<StreamInfo?> t) => !t.IsFaulted && !(t.IsCompletedSuccessfully && t.Result is not { Fresh: true });
 
-    /// <summary>Ready stream if it is already resolved, without waiting.</summary>
+    /// <summary>Ready stream if it is already resolved (RAM or persisted 3h disk link cache), without waiting.</summary>
     public StreamInfo? TryGet(string videoId)
-        => _cache.TryGetValue(videoId, out var t) && t.IsCompletedSuccessfully && t.Result is { Fresh: true } s ? s : null;
+    {
+        if (_cache.TryGetValue(videoId, out var t) && t.IsCompletedSuccessfully && t.Result is { Fresh: true } s)
+            return s;
+        return TryMaterializeFromDisk(videoId);
+    }
+
+    private StreamInfo? TryMaterializeFromDisk(string videoId)
+    {
+        if (!_diskRaw.TryGetValue(videoId, out var entry)) return null;
+        if (DateTime.UtcNow - entry.ResolvedAt >= TimeSpan.FromHours(3))
+        {
+            _diskRaw.TryRemove(videoId, out _);
+            return null;
+        }
+        var s = ToStream(videoId, entry.Raw, entry.ResolvedAt, saveToDisk: false);
+        if (s != null) _cache[videoId] = Task.FromResult<StreamInfo?>(s);
+        return s;
+    }
+
+    private void LoadDiskLinkCache()
+    {
+        try
+        {
+            if (!File.Exists(LinkCachePath)) return;
+            var root = JsonNode.Parse(File.ReadAllText(LinkCachePath)) as JsonObject;
+            if (root == null) return;
+            if ((root.S("q") ?? "") != AppSettings.Current.PlayerQuality) return;
+            if ((root["auth"]?.GetValue<bool>() ?? false) != CookieStore.IsLoggedIn) return;
+            if (root["items"] is not JsonObject items) return;
+            var cutoff = DateTime.UtcNow - TimeSpan.FromHours(3);
+            foreach (var kv in items)
+            {
+                if (kv.Value is not JsonObject obj) continue;
+                var at = DateTime.FromBinary(obj["at"]?.GetValue<long>() ?? 0);
+                if (at < cutoff) continue;
+                _diskRaw[kv.Key] = ((JsonObject)obj.DeepClone(), at);
+            }
+        }
+        catch { }
+    }
+
+    private void RememberDiskLink(string id, JsonNode n, DateTime at)
+    {
+        try
+        {
+            var video = n.S("video");
+            if (string.IsNullOrEmpty(video)) return;
+            var obj = new JsonObject
+            {
+                ["at"] = at.ToBinary(),
+                ["video"] = video,
+                ["audio"] = n.S("audio"),
+                ["abr_video"] = n.S("abr_video"),
+                ["abr_height"] = n["abr_height"]?.DeepClone(),
+                ["title"] = n.S("title"),
+                ["duration"] = n["duration"]?.DeepClone(),
+                ["loudness_db"] = n["loudness_db"]?.DeepClone(),
+                ["headers"] = n["headers"]?.DeepClone(),
+            };
+            _diskRaw[id] = (obj, at);
+            if (_diskRaw.Count > 140)
+            {
+                foreach (var old in _diskRaw.OrderBy(x => x.Value.ResolvedAt).Take(30).Select(x => x.Key).ToList())
+                    _diskRaw.TryRemove(old, out _);
+            }
+            if (Interlocked.Exchange(ref _savePending, 1) == 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(3000).ConfigureAwait(false);
+                        Interlocked.Exchange(ref _savePending, 0);
+                        var items = new JsonObject();
+                        var cutoff = DateTime.UtcNow - TimeSpan.FromHours(3);
+                        foreach (var kv in _diskRaw)
+                            if (kv.Value.ResolvedAt >= cutoff) items[kv.Key] = kv.Value.Raw.DeepClone();
+                        var root = new JsonObject
+                        {
+                            ["q"] = AppSettings.Current.PlayerQuality,
+                            ["auth"] = CookieStore.IsLoggedIn,
+                            ["items"] = items,
+                        };
+                        File.WriteAllText(LinkCachePath, root.ToJsonString());
+                    }
+                    catch { Interlocked.Exchange(ref _savePending, 0); }
+                });
+            }
+        }
+        catch { }
+    }
 
     public string? FailureFor(string videoId) => _failures.TryGetValue(videoId, out var reason) ? reason : null;
 
     /// <summary>The user wants this one now: it goes straight to the reserved process, whatever the background is doing.</summary>
     public Task<StreamInfo?> GetAsync(string videoId)
     {
+        if (TryMaterializeFromDisk(videoId) is { } diskHit)
+            return Task.FromResult<StreamInfo?>(diskHit);
         TaskCompletionSource<StreamInfo?> tcs;
         lock (_qLock)
         {
@@ -238,14 +340,18 @@ public sealed class Resolver
         _ = Task.Run(Pump);
     }
 
-    public void Invalidate() { _cache.Clear(); _failures.Clear(); } // quality or cookies changed
+    public void Invalidate()
+    {
+        _cache.Clear(); _failures.Clear(); _diskRaw.Clear();
+        try { if (File.Exists(LinkCachePath)) File.Delete(LinkCachePath); } catch { }
+    } // quality or cookies changed
 
-    public void Forget(string videoId) { _cache.TryRemove(videoId, out _); _pending.TryRemove(videoId, out _); _failures.TryRemove(videoId, out _); }
+    public void Forget(string videoId) { _cache.TryRemove(videoId, out _); _diskRaw.TryRemove(videoId, out _); _pending.TryRemove(videoId, out _); _failures.TryRemove(videoId, out _); }
 
-    /// <summary>Starts both Python processes early so their import cost is paid before the first click.</summary>
-    public void Warm() { _click.Ensure(); _bg.Ensure(); }
+    /// <summary>Starts the click and background Python processes early so their import cost is paid before the first click.</summary>
+    public void Warm() { _click.Ensure(); foreach (var bg in _bgPool) bg.Ensure(); }
 
-    public void Dispose() { _click.Dispose(); _bg.Dispose(); }
+    public void Dispose() { _click.Dispose(); foreach (var bg in _bgPool) bg.Dispose(); }
 
     /// <summary>First finished attempt wins; a failure only counts when nobody else is still trying.</summary>
     private void Finish(string id, TaskCompletionSource<StreamInfo?> tcs, StreamInfo? s)
@@ -273,14 +379,16 @@ public sealed class Resolver
                 if (id != null) _queue.RemoveFirst();
             }
             if (id == null || !_pending.TryGetValue(id, out var tcs)) { _slots.Release(); if (id == null) return; continue; }
+            if (!_freeBg.TryDequeue(out var srv)) srv = _bgPool[0];
             _running[id] = 0;
             _ = Task.Run(async () =>
             {
                 var sw = Stopwatch.StartNew();
                 StreamInfo? s = null;
-                try { s = _bg.Ensure() ? await ViaServerAsync(_bg, id, null) : await ViaExeAsync(id); }
+                try { s = srv.Ensure() ? await ViaServerAsync(srv, id, null) : await ViaExeAsync(id); }
                 finally
                 {
+                    _freeBg.Enqueue(srv);
                     _running.TryRemove(id, out _);
                     Paths.Log($"resolve {id} {(s != null ? "ok" : "fail")} {sw.ElapsedMilliseconds} ms");
                     Finish(id, tcs, s);
@@ -297,8 +405,9 @@ public sealed class Resolver
         if (!AppSettings.Current.MarkWatched || !CookieStore.IsLoggedIn || videoId.Length != 11) return;
         _ = Task.Run(() =>
         {
-            if (!_bg.Ensure()) return;
-            _bg.Tell(new JsonObject
+            var srv = _bgPool[0];
+            if (!srv.Ensure()) return;
+            srv.Tell(new JsonObject
             {
                 ["url"] = "https://www.youtube.com/watch?v=" + videoId,
                 ["format"] = Format,
@@ -421,7 +530,7 @@ public sealed class Resolver
         }
     }
 
-    private static StreamInfo? ToStream(string id, JsonNode n)
+    private StreamInfo? ToStream(string id, JsonNode n, DateTime? resolvedAt = null, bool saveToDisk = true)
     {
         if (n["qualities"] is JsonArray qArr && qArr.Count > 0)
         {
@@ -478,9 +587,22 @@ public sealed class Resolver
             Db.CacheSetLoudness(id, ldb.Value);
         var localVideo = proxy.Register(video, Long(n, "video_avail"), headers, 256 * 1024, id);
         var localAudio = audio != null ? proxy.Register(audio, Long(n, "audio_avail"), headers, 96 * 1024, id) : null;
+        string? localAbr = null;
+        int abrH = (int)Long(n, "abr_height");
+        if (AppSettings.Current.AbrFastStart && n.S("abr_video") is { Length: > 0 } abrUrl && abrUrl != video)
+        {
+            localAbr = proxy.Register(abrUrl, Long(n, "abr_avail"), headers, 128 * 1024, id);
+            _ = proxy.PrefillAsync(localAbr);
+        }
         _ = proxy.PrefillAsync(localVideo);
         if (localAudio != null) _ = proxy.PrefillAsync(localAudio);
-        return new StreamInfo(id, localVideo, localAudio, headers, n.S("title"), dur, DateTime.UtcNow) { Vitag = vitag, Aitag = aitag, LoudnessDb = ldb };
+        var at = resolvedAt ?? DateTime.UtcNow;
+        if (saveToDisk) RememberDiskLink(id, n, at);
+        return new StreamInfo(id, localVideo, localAudio, headers, n.S("title"), dur, at)
+        {
+            Vitag = vitag, Aitag = aitag, LoudnessDb = ldb,
+            AbrStarterVideo = localAbr, AbrStarterHeight = abrH,
+        };
     }
 
     private static long Long(JsonNode n, string key)

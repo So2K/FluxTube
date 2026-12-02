@@ -1396,6 +1396,37 @@ public static class Shell
         };
         T.PlaybackUnavailable += msg => { ClearPendingHandoff(restoreMute: true); Toast(msg, Th.Brand, 9000); };
         T.LosslessNotice += (msg, ok) => Toast(msg, ok ? 0xFF20F0BEu : Th.Warn, 3800);
+        StreamProxy.NetworkSpeedSuggestion += (suggestSlow, mbps) => App.Post(() =>
+        {
+            if (suggestSlow && !AppSettings.Current.SlowNetMode)
+            {
+                string spd = mbps < 0.1 ? "<0.1" : mbps.ToString("0.0");
+                Toast(L.T($"Медленный интернет (~{spd} Мбит/с) — нажмите, чтобы включить режим слабого интернета",
+                          $"Slow internet (~{spd} Mbps) — click to enable Slow Internet Mode"),
+                    Th.Warn, 8500, () =>
+                    {
+                        AppSettings.Current.SlowNetMode = true;
+                        AppSettings.Current.Save();
+                        P.ApplySettings();
+                        Toast(L.T("Режим слабого интернета включён", "Slow Internet Mode enabled"), Th.Good, 2400);
+                        App.Invalidate();
+                    });
+            }
+            else if (!suggestSlow && AppSettings.Current.SlowNetMode)
+            {
+                string spd = Math.Round(mbps).ToString("0");
+                Toast(L.T($"Интернет снова быстрый (~{spd} Мбит/с) — нажмите, чтобы выключить режим слабого интернета",
+                          $"Fast internet restored (~{spd} Mbps) — click to disable Slow Internet Mode"),
+                    Th.Good, 8500, () =>
+                    {
+                        AppSettings.Current.SlowNetMode = false;
+                        AppSettings.Current.Save();
+                        P.ApplySettings();
+                        Toast(L.T("Режим слабого интернета выключен", "Slow Internet Mode disabled"), Th.Good, 2400);
+                        App.Invalidate();
+                    });
+            }
+        });
         T.VerificationRequired += VerifyYouTube;
         P.LoadFailed += msg =>
         {

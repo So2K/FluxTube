@@ -118,6 +118,11 @@ def work():
                         raise
             v, a = pick(info)
             qualities = []
+            vh = int(v.get("height") or 0)
+            # ABR starter: 2 quality tiers below target (capped at 720p) for instant first frame, then seamless upgrade
+            abr_cap = 720 if vh >= 1440 else (480 if vh >= 1080 else (360 if vh >= 720 else 0))
+            abr_v = None
+            abr_score = (-1, -1)
             for f in (info.get("formats") or ()):
                 vc = f.get("vcodec")
                 if vc in (None, "none"):
@@ -134,9 +139,22 @@ def work():
                     "hdr": "hdr" in dr.lower() or "hdr" in str(f.get("format_note") or "").lower(),
                     "label": str(f.get("format_note") or ""),
                 })
+                if abr_cap >= 240 and 240 <= fh <= abr_cap and f.get("url") and f.get("url") != v.get("url"):
+                    u = str(f.get("url") or "")
+                    if "m3u8" not in u and "/manifest/" not in u and (f.get("acodec") in (None, "none")):
+                        # Prefer highest height <= abr_cap, and fast-decode H.264/VP9 over heavy AV1 for instant 1st keyframe
+                        vc_l = str(vc).lower()
+                        fast_codec = 2 if ("avc" in vc_l or "h264" in vc_l) else (1 if "vp9" in vc_l or "vp09" in vc_l else 0)
+                        sc = (int(fh), fast_codec)
+                        if sc > abr_score:
+                            abr_score = sc
+                            abr_v = f
             emit({
                 "id": job["id"], "ok": True,
                 "video": v.get("url"), "audio": a.get("url") if a else None,
+                "abr_video": abr_v.get("url") if abr_v else None,
+                "abr_height": int(abr_v.get("height") or 0) if abr_v else 0,
+                "abr_avail": (abr_v.get("available_at") or 0) if abr_v else 0,
                 "headers": v.get("http_headers") or info.get("http_headers") or {},
                 "title": info.get("title"), "duration": info.get("duration"),
                 "is_live": bool(info.get("is_live") or info.get("live_status") == "is_live"),

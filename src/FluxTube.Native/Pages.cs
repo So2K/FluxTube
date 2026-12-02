@@ -286,9 +286,9 @@ public static class Cards
         {
             if (_id != v.VideoId) { _id = v.VideoId; _since = UI.Now; _done = false; _link = false; }
             if (_done) return;
-            if (!_link && (UI.Now - _since >= 50 || UI.Down)) { _link = true; QuickStream.Prefetch(v.VideoId); Shell.WarmPlayer(); }
+            if (!_link) { _link = true; QuickStream.Prefetch(v.VideoId, urgent: true); Shell.WarmPlayer(); }
             // the pointer has settled on the card: get its page (title, description, related) too
-            if (UI.Now - _since >= 220 || UI.Down) { _done = true; _ = InnerTube.Instance.WatchCachedAsync(v.VideoId); }
+            if (UI.Now - _since >= 120 || UI.Down) { _done = true; _ = InnerTube.Instance.WatchCachedAsync(v.VideoId); }
             else UI.Animate();
         }
     }
@@ -1096,8 +1096,20 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             LoadMore();
         }
 
-        // when scrolling stops, resolve the streams of the top 6 visible cards ahead of the click (no 20-card storm)
-        if (scroll != _lastScroll) { _lastScroll = scroll; _settleAt = UI.Now + 180; _settled = false; }
+        // Prefetch visible cards + next row ahead of the click — even while scrolling (throttled every 150 ms) AND immediately on stop!
+        if (scroll != _lastScroll)
+        {
+            _lastScroll = scroll;
+            if (UI.Now >= _settleAt)
+            {
+                _settleAt = UI.Now + 150;
+                int startIdx = first * cols;
+                int endIdx = Math.Min(_items.Count - 1, startIdx + 15);
+                for (int i = endIdx; i >= startIdx && i >= 0; i--)
+                    QuickStream.Prefetch(_items[i].VideoId);
+            }
+            _settled = false;
+        }
         if (!_settled)
         {
             if (UI.Now < _settleAt) UI.Animate();
@@ -1105,7 +1117,9 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             {
                 _settled = true;
                 int startIdx = first * cols;
-                int endIdx = Math.Min(_items.Count - 1, startIdx + 5);
+                int endIdx = Math.Min(_items.Count - 1, startIdx + 15);
+                if (startIdx >= 0 && startIdx < _items.Count)
+                    Resolver.Instance.WarmClickWith(_items[startIdx].VideoId);
                 for (int i = endIdx; i >= startIdx && i >= 0; i--)
                     QuickStream.Prefetch(_items[i].VideoId);
             }

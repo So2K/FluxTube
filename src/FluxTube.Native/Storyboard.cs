@@ -291,6 +291,7 @@ public static class Storyboard
     public static void Prewarm(string? videoId)
     {
         if (string.IsNullOrEmpty(videoId)) return;
+        if (_books.TryGetValue(videoId, out var existing) && (existing == null || existing.Sheets.ContainsKey(0))) return;
         _ = Task.Run(async () =>
         {
             try
@@ -298,11 +299,8 @@ public static class Storyboard
                 if (!QuickStream.SpecKnown(videoId))
                     await QuickStream.EnsureSpecAsync(videoId).ConfigureAwait(false);
                 var book = BookFor(videoId);
-                if (book != null && !book.Sheets.ContainsKey(0))
-                {
-                    book.Sheets[0] = null;
+                if (book != null && book.Sheets.TryAdd(0, null))
                     await LoadSheet(videoId, book, 0, notifySeekBar: true).ConfigureAwait(false);
-                }
             }
             catch { }
         });
@@ -322,15 +320,18 @@ public static class Storyboard
                         Request(videoId, _lastSeconds);
                     App.WakeUi();
                 }));
-            else _books[videoId] = null; // asked, there are none
+            else _books.TryAdd(videoId, null); // asked, there are none
             return null;
         }
         var book = Parse(spec);
-        Paths.Log(book == null ? $"storyboard {videoId}: spec not understood"
-                               : $"storyboard {videoId}: {book.Total} frames, tile {book.TileW}x{book.TileH}, every {book.Interval}s");
-        _books[videoId] = book;
-        if (_books.Count > 12) Trim(videoId);
-        return book;
+        if (_books.TryAdd(videoId, book))
+        {
+            Paths.Log(book == null ? $"storyboard {videoId}: spec not understood"
+                                   : $"storyboard {videoId}: {book.Total} frames, tile {book.TileW}x{book.TileH}, every {book.Interval}s");
+            if (_books.Count > 12) Trim(videoId);
+            return book;
+        }
+        return _books.TryGetValue(videoId, out var won) ? won : book;
     }
 
     /// <summary>Keeps only the video being watched: the unpacked sheets are the only real memory here.</summary>

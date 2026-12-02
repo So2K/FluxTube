@@ -308,15 +308,18 @@ public static partial class Images
             AutomaticDecompression = DecompressionMethods.All,
             MaxConnectionsPerServer = 12,
             EnableMultipleHttp2Connections = true,
-            ConnectTimeout = TimeSpan.FromSeconds(5),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
             PooledConnectionLifetime = TimeSpan.FromMinutes(4),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(25),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(8),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
             Proxy = DpiBypass.DynamicProxy,
             UseProxy = true,
         };
         var c = new HttpClient(h)
         {
-            Timeout = TimeSpan.FromSeconds(12),
+            Timeout = TimeSpan.FromSeconds(20),
             DefaultRequestVersion = HttpVersion.Version20,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
         };
@@ -473,16 +476,19 @@ public static partial class Images
         return MathF.Max(0.05f, t * (2 - t));
     }
 
+    private static int EffectiveMaxParallel => AppSettings.Current.SlowNetMode ? 3 : MaxParallel;
+
     private static void Enqueue(Img img)
     {
         _queue.Push(img);
-        if (Interlocked.Increment(ref _running) <= MaxParallel) _ = Task.Run(Worker);
+        if (Interlocked.Increment(ref _running) <= EffectiveMaxParallel) _ = Task.Run(Worker);
         else Interlocked.Decrement(ref _running);
     }
 
     private static List<string> BuildCandidates(string url)
     {
-        var list = new List<string>(4) { url };
+        var list = new List<string>(5);
+        bool slowNet = AppSettings.Current.SlowNetMode;
         // Handle YouTube thumbnail fallback chain (including ?sqp=... query suffixes and vi_webp/*.webp!)
         if (url.Contains("ytimg.com/", StringComparison.OrdinalIgnoreCase))
         {
@@ -491,14 +497,24 @@ public static partial class Images
             {
                 string id = m.Groups[1].Value;
                 string file = m.Groups[2].Value.ToLowerInvariant();
+                if (slowNet && (file.Contains("maxres") || file.Contains("hq720") || file.Contains("sddefault")))
+                {
+                    list.Add($"https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                    list.Add($"https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+                    list.Add(url);
+                    return list;
+                }
+                list.Add(url);
                 if (file != "hq720.jpg" && (file.Contains("maxres") || file.EndsWith(".webp")))
                     list.Add($"https://i.ytimg.com/vi/{id}/hq720.jpg");
                 if (file != "hqdefault.jpg")
                     list.Add($"https://i.ytimg.com/vi/{id}/hqdefault.jpg");
                 if (file != "mqdefault.jpg")
                     list.Add($"https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                return list;
             }
         }
+        list.Add(url);
         return list;
     }
 
@@ -576,7 +592,7 @@ public static partial class Images
             Interlocked.Decrement(ref _running);
             if (!_queue.IsEmpty)
             {
-                if (Interlocked.Increment(ref _running) <= MaxParallel) _ = Task.Run(Worker);
+                if (Interlocked.Increment(ref _running) <= EffectiveMaxParallel) _ = Task.Run(Worker);
                 else Interlocked.Decrement(ref _running);
             }
         }

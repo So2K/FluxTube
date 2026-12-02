@@ -447,9 +447,11 @@ public sealed class MpvPlayer : IDisposable
     }
 
     private static (string MaxFwd, string MaxBack) DemuxerBudgetFor(AppSettings s) =>
-        s.PlayerQuality is "best" or "4320" or "2160" or "1440"
-            ? ("64MiB", "24MiB")
-            : ("28MiB", "10MiB");
+        s.SlowNetMode
+            ? ("14MiB", "6MiB")
+            : s.PlayerQuality is "best" or "4320" or "2160" or "1440"
+                ? ("64MiB", "24MiB")
+                : ("28MiB", "10MiB");
 
     private void ApplySettingsTo(IntPtr ctx)
     {
@@ -793,7 +795,7 @@ public sealed class MpvPlayer : IDisposable
     public void LoadStream(StreamInfo s, string? title, double startSeconds, bool keepPause = false)
     {
         if (!IsReady) return;
-        Interlocked.Increment(ref _loadGen);
+        int myGen = Interlocked.Increment(ref _loadGen);
         if (_attachedSubVideoId != s.VideoId)
         {
             _attachedSubVideoId = null;
@@ -846,7 +848,71 @@ public sealed class MpvPlayer : IDisposable
         }
         var t = string.IsNullOrEmpty(title) ? s.Title : title;
         if (!string.IsNullOrEmpty(t)) opts.Add("force-media-title=" + Escaped(t));
-        Command("loadfile", s.Video, "replace", "-1", string.Join(',', opts));
+
+        // Seamless ABR Fast Start: if full-quality head isn't buffered yet and a -2 tier starter (<=720p) is available,
+        // open the lightweight starter track immediately for instant first frames, then silently pre-buffer & swap to full quality!
+        bool useAbr = AppSettings.Current.AbrFastStart
+            && VideoEnabled
+            && !s.IsLive
+            && !string.IsNullOrEmpty(s.AbrStarterVideo)
+            && s.AbrStarterVideo != s.Video
+            && !StreamProxy.Instance.HeadReady(s.Video);
+
+        if (useAbr)
+        {
+            Command("loadfile", s.AbrStarterVideo!, "replace", "-1", string.Join(',', opts));
+            ScheduleSeamlessAbrUpgrade(myGen, s.VideoId, s.Video, s.AbrStarterHeight);
+        }
+        else
+        {
+            Command("loadfile", s.Video, "replace", "-1", string.Join(',', opts));
+        }
+    }
+
+    private void ScheduleSeamlessAbrUpgrade(int myGen, string videoId, string fullVideoUrl, int starterHeight)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // 1. Pre-buffer full-quality head on 127.0.0.1 in parallel while starter plays first frames
+                var prefillTask = StreamProxy.Instance.PrefillAsync(fullVideoUrl);
+
+                // 2. Wait for starter video to actually put frames on screen (up to 4s)
+                for (int i = 0; i < 80; i++)
+                {
+                    if (Volatile.Read(ref _loadGen) != myGen || !IsReady || !VideoEnabled) return;
+                    if (_fileLoadedFlag && HasActiveVideo) break;
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+                if (Volatile.Read(ref _loadGen) != myGen || !IsReady || !VideoEnabled) return;
+
+                // Ensure full-quality first chunk is already on loopback (0 ms local I/O for mpv)
+                try { await prefillTask.WaitAsync(TimeSpan.FromSeconds(6)).ConfigureAwait(false); } catch { }
+                if (Volatile.Read(ref _loadGen) != myGen || !IsReady || !VideoEnabled) return;
+
+                // 3. Attach full-quality track in 'auto' mode (background open & demux without interrupting vid=1 or audio!)
+                Command("video-add", fullVideoUrl, "auto");
+
+                // 4. Let mpv index track 2 and pre-buffer its first GOP from 127.0.0.1 so the switch lands cleanly on a keyframe
+                await Task.Delay(450).ConfigureAwait(false);
+                if (Volatile.Read(ref _loadGen) != myGen || !IsReady || !VideoEnabled) return;
+
+                // 5. Atomic seamless track switch (audio stays 100% untouched!)
+                Set("vid", "2");
+                CurrentUrl = fullVideoUrl;
+                Paths.Log($"abr {videoId}: seamless upgrade {starterHeight}p -> full quality");
+
+                // 6. Cleanly drop starter track once full-quality track is firmly active
+                await Task.Delay(600).ConfigureAwait(false);
+                if (Volatile.Read(ref _loadGen) == myGen && IsReady)
+                    Command("video-remove", "1");
+            }
+            catch (Exception ex)
+            {
+                Paths.Log($"abr {videoId}: upgrade skipped ({ex.Message})");
+            }
+        });
     }
 
     /// <summary>mpv's %bytes% quoting, so commas inside URLs and titles survive the option list.</summary>
