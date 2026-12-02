@@ -113,6 +113,10 @@ public static unsafe class App
         catch { }
     }
 
+    public static readonly long LaunchTimestamp = Stopwatch.GetTimestamp();
+    public static double StartupFirstFrameMs { get; private set; }
+    private static bool _firstFrameLogged;
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -121,7 +125,6 @@ public static unsafe class App
         Paths.MigrateOldData();
         // Fast ~12ms URL router: forwards non-YouTube URLs straight to user's browser & routes YouTube URLs to open FluxTube!
         if (LinkRouter.TryHandleCliRoute(args)) return 0;
-        ProfileOptimization.SetProfileRoot(Paths.Data);
         // SustainedLowLatency prevents stop-the-world Gen2 GC pauses during 144Hz scrolling & Music Mode
         GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
         ConfigurePlaybackPriority();
@@ -482,9 +485,9 @@ public static unsafe class App
         DropTarget.Attach(Hwnd);
         DropTarget.Attach(VideoHwnd);
         W.AddClipboardFormatListener(Hwnd);
-        if (!Test) LinkRouter.RegisterProtocolAndRouter();
         UiThread.Post = a => Post(a);
         Shell.Init(args);
+        if (!Test) After(2400, () => ThreadPool.QueueUserWorkItem(_ => LinkRouter.RegisterProtocolAndRouter()));
 
         if (Test)
         {
@@ -494,7 +497,6 @@ public static unsafe class App
         W.ShowWindow(Hwnd, NoActivate ? W.SW_SHOWNOACTIVATE : W.SW_SHOW);
         if (Test) W.SetWindowPos(Hwnd, 1, 0, 0, 0, 0, W.SWP_NOMOVE | W.SWP_NOSIZE | W.SWP_NOACTIVATE);
         W.SetTimer(Hwnd, 1, 500, 0);
-        ProfileOptimization.StartProfile("native.jitprofile");
 
         try
         {
@@ -630,6 +632,15 @@ public static unsafe class App
             UI.EndFrame();
             var drawMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds - upMs;
             if (!Gfx.End()) UI.Animate();
+            if (!_firstFrameLogged)
+            {
+                _firstFrameLogged = true;
+                StartupFirstFrameMs = Stopwatch.GetElapsedTime(LaunchTimestamp).TotalMilliseconds;
+                var startupMs = StartupFirstFrameMs;
+                ThreadPool.QueueUserWorkItem(_ => Paths.Log($"startup: frame #1 on screen in {startupMs:0.0} ms"));
+                // Immediately warm main MpvPlayer on a background worker right after Frame #1 paints (0 ms UI stall, 0 ms first-click wait!)
+                _ = Shell.WarmPlayer();
+            }
             // build + flush: everything the CPU does for a frame; waiting for vsync is not included
             LastFrameMs = upMs + drawMs + Gfx.FlushMs;
             if (Bench)

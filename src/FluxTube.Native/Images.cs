@@ -101,19 +101,30 @@ public static unsafe class ThumbPack
         try
         {
             if (!File.Exists(IndexFile)) return;
-            using var r = new BinaryReader(File.OpenRead(IndexFile));
-            if (r.ReadUInt32() != Magic) return;
-            var end = r.ReadInt64();
-            int n = r.ReadInt32();
+            var bytes = File.ReadAllBytes(IndexFile);
+            if (bytes.Length < 16) return;
+            var span = bytes.AsSpan();
+            if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span) != Magic) return;
+            var end = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(span[4..]);
+            int n = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[12..]);
             if (end < 0 || end > Capacity || n < 0 || n > 500_000) { _end = 0; return; }
             _end = end;
-            for (int i = 0; i < n; i++)
+            const int recSize = 33; // 8(key) + 8(offset) + 4(w) + 4(h) + 1(fmt) + 4(bytes) + 4(checksum)
+            int maxRead = Math.Min(n, (span.Length - 16) / recSize);
+            _index.EnsureCapacity(maxRead);
+            int pos = 16;
+            for (int i = 0; i < maxRead; i++, pos += recSize)
             {
-                var key = r.ReadUInt64();
-                var e = new Entry(r.ReadInt64(), r.ReadInt32(), r.ReadInt32(), r.ReadByte(), r.ReadInt32(), r.ReadUInt32());
-                int expectedBytes = e.Format == Bgra ? e.W * e.H * 4 : e.Format == Bc1Blocks ? Bc1.Size(e.W, e.H) : -1;
-                if (e.W > 0 && e.H > 0 && e.Bytes > 0 && e.Bytes == expectedBytes && e.Offset >= 0 && e.Offset + e.Bytes <= _end)
-                    _index[key] = e;
+                var key = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(span[pos..]);
+                long offset = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 8)..]);
+                int w = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[(pos + 16)..]);
+                int h = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[(pos + 20)..]);
+                byte fmt = span[pos + 24];
+                int cb = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[(pos + 25)..]);
+                uint csum = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span[(pos + 29)..]);
+                int expectedBytes = fmt == Bgra ? w * h * 4 : fmt == Bc1Blocks ? Bc1.Size(w, h) : -1;
+                if (w > 0 && h > 0 && cb > 0 && cb == expectedBytes && offset >= 0 && offset + cb <= _end)
+                    _index[key] = new Entry(offset, w, h, fmt, cb, csum);
             }
         }
         catch (Exception e)
@@ -345,6 +356,13 @@ public static partial class Images
             if (ThumbPack.TryGet(packKey, w, h, expectedFmt, out var e, out var data, out var gen))
             {
                 img.Data = data; img.Format = e.Format; img.Bytes = e.Bytes; img.Checksum = e.Checksum; img.PackGen = gen; img.Warm = true;
+                // On startup Frame #1-2, upload visible cached viewport thumbnails directly from the MMF view (up to 4ms budget)
+                // so the window opens with crisp thumbnails already rendered — zero grey-box pop-in!
+                if (Gfx.Frame <= 2 && TryDirectStartupUpload(img))
+                {
+                    Volatile.Write(ref img.WantedFrame, Gfx.Frame);
+                    return img.Bmp != null ? img : null;
+                }
                 Volatile.Write(ref img.State, 5);
                 // the pack is a memory-mapped file: its pages may still be on disk, and reading them here would
                 // stall the frame for as long as the disk takes. A worker touches them and verifies integrity; upload follows next frame.
@@ -379,6 +397,33 @@ public static partial class Images
         }
         Volatile.Write(ref img.WantedFrame, Gfx.Frame);
         return Volatile.Read(ref img.State) == 2 ? img : null;
+    }
+
+    private static long _startupUploadStartTick;
+    private static int _startupUploadCount;
+
+    private static unsafe bool TryDirectStartupUpload(Img img)
+    {
+        if (img.Data == null || img.Bytes <= 0 || _startupUploadCount >= 28) return false;
+        long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_startupUploadStartTick == 0) _startupUploadStartTick = nowTs;
+        else if (System.Diagnostics.Stopwatch.GetElapsedTime(_startupUploadStartTick, nowTs).TotalMilliseconds > 4.5) return false;
+
+        var span = new ReadOnlySpan<byte>(img.Data, img.Bytes);
+        uint csum = ThumbPack.ComputeChecksum(span);
+        bool badCorner = img.Round && img.Format == ThumbPack.Bgra && img.Bytes >= 4 && span[3] != 0;
+        if (csum != img.Checksum || badCorner)
+        {
+            ThumbPack.Invalidate(img.PackKey);
+            img.Data = null;
+            img.Warm = false;
+            Volatile.Write(ref img.State, 0);
+            Enqueue(img);
+            return true;
+        }
+        _startupUploadCount++;
+        Upload(img, fade: false);
+        return true;
     }
 
     private static unsafe void Warm(Img img)

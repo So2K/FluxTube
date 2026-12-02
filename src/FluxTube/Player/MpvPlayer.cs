@@ -64,6 +64,7 @@ public sealed class MpvPlayer : IDisposable
 
     private IntPtr _ctx;
     private IntPtr _host;
+    private readonly object _initLock = new();
     private Thread? _eventThread;
     private volatile bool _disposed;
     private double _lastTimePosted = double.NaN;
@@ -333,6 +334,15 @@ public sealed class MpvPlayer : IDisposable
     public void Init(IntPtr hostHwnd)
     {
         if (Volatile.Read(ref _ctx) != IntPtr.Zero || _disposed) return;
+        lock (_initLock)
+        {
+            if (Volatile.Read(ref _ctx) != IntPtr.Zero || _disposed) return;
+            InitLocked(hostHwnd);
+        }
+    }
+
+    private void InitLocked(IntPtr hostHwnd)
+    {
         _host = hostHwnd;
 
         var ctx = mpv_create();
@@ -390,9 +400,8 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "hr-seek-framedrop", "yes");
             Opt(ctx, "cache", "yes");
             Opt(ctx, "cache-pause", "yes");
-            // CRITICAL for separate DASH video + audio-file: wait until BOTH tracks buffer initial data so video and audio start 100% in sync!
-            Opt(ctx, "cache-pause-initial", "yes");
-            Opt(ctx, "cache-pause-wait", "0.75");
+            // Instant first-frame start: initial-audio-sync=yes already aligns DASH video + audio-file PTS at t=0 without holding playback for 0.75s!
+            Opt(ctx, "cache-pause-initial", "no");
             Opt(ctx, "demuxer-seekable-cache", "yes");
             ApplyCoreAudioOptions(ctx);
             Opt(ctx, "sub-font", "Segoe UI Semibold");
@@ -1320,7 +1329,8 @@ public sealed class MpvPlayer : IDisposable
         {
             if (smoothAcc[i] <= 0.0001) continue;
             int dist = best1 >= 0 ? Math.Min(Math.Abs(i - best1), 24 - Math.Abs(i - best1)) : 6;
-            double harmonyBonus = dist is >= 4 and <= 12 ? 1.45 : (dist >= 2 ? 1.15 : 0.85);
+            if (dist < 3) continue; // Secondary accent must be a distinct hue from dom1 (monochrome frames synthesize harmony below)
+            double harmonyBonus = dist is >= 4 and <= 12 ? 1.45 : 1.15;
             double score = smoothAcc[i] * harmonyBonus;
             if (score > bestAccScore) { bestAccScore = score; best2 = i; }
         }

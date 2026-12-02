@@ -142,7 +142,7 @@ public sealed class Resolver
     {
         DpiBypass.RouteChanged += Invalidate;
         foreach (var bg in _bgPool) _freeBg.Enqueue(bg);
-        LoadDiskLinkCache();
+        ThreadPool.QueueUserWorkItem(_ => LoadDiskLinkCache());
     }
 
     private readonly ConcurrentDictionary<string, Task<StreamInfo?>> _cache = new();

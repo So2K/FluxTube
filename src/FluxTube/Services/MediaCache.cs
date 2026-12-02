@@ -225,6 +225,7 @@ public static class MediaCache
         if (v == null || v.Value.Quality != quality) return null;
         CachedStream? Load(int itag)
         {
+            if (_open.TryGetValue((videoId, itag), out var live)) return live;
             var row = Db.CacheStream(videoId, itag);
             return row == null ? null : Open(videoId, itag, row.Value.Length, row.Value.Mime);
         }

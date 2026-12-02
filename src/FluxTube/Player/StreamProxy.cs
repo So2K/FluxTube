@@ -89,6 +89,8 @@ public sealed class StreamProxy
         public int HeadBytes;
         public byte[]? Head;       // only for streams that are not cached on disk
         public Task? HeadTask;
+        public TaskCompletionSource<bool>? FirstChunkTcs;
+        public volatile int FirstChunkReady;
         public long Chunk = 4 * 1024 * 1024;
         public bool Fragile;       // no retries on refusal
         public bool External;      // non-YouTube stream (e.g. Monochrome / hifi-api FLAC): never refresh via QuickStream
@@ -272,6 +274,24 @@ public sealed class StreamProxy
         return n;
     }
 
+    private static bool TryReadQueryParam(string url, string paramPrefix, out ReadOnlySpan<char> value)
+    {
+        int i = url.IndexOf(paramPrefix, StringComparison.Ordinal);
+        if (i < 0) { value = default; return false; }
+        i += paramPrefix.Length;
+        int end = url.IndexOf('&', i);
+        value = end >= 0 ? url.AsSpan(i, end - i) : url.AsSpan(i);
+        return value.Length > 0;
+    }
+
+    private static void ParseClenAndMime(string url, out long clen, out string? mime)
+    {
+        clen = 0;
+        mime = null;
+        if (TryReadQueryParam(url, "clen=", out var cs)) long.TryParse(cs, out clen);
+        if (TryReadQueryParam(url, "mime=", out var ms)) mime = Uri.UnescapeDataString(ms);
+    }
+
     /// <summary>
     /// Registers (or refreshes the link of) a stream and returns the local URL mpv opens.
     /// With videoId the stream is cached on disk under videoId+itag, so a new link for the same stream continues the same file.
@@ -279,8 +299,7 @@ public sealed class StreamProxy
     public string Register(string url, long availableAtUnix, Dictionary<string, string> headers, int headBytes, string? videoId, bool fragile = false, bool unproven = false)
     {
         Start();
-        var q = System.Web.HttpUtility.ParseQueryString(new Uri(url).Query);
-        long.TryParse(q["clen"], out var clen);
+        ParseClenAndMime(url, out var clen, out var mimeParsed);
         var itag = ItagOf(url);
         var key = videoId != null && itag > 0 && !fragile
             ? $"{videoId}.{itag}"
@@ -294,10 +313,10 @@ public sealed class StreamProxy
             e.HeadBytes = headBytes;
             e.Fragile = fragile;
             e.Retries = unproven ? 0 : 3;
-            if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) e.HeadTask = null; // an earlier attempt failed: allow another
+            if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) { e.HeadTask = null; e.FirstChunkTcs = null; e.FirstChunkReady = 0; } // an earlier attempt failed: allow another
             if (fragile) e.Chunk = 1024 * 1024;
             if (clen > 0) e.Length = clen;
-            if (q["mime"] is { } mime) e.Mime = mime;
+            if (mimeParsed is { } mime) e.Mime = mime;
             if (e.Cache == null && videoId != null && !fragile) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
             e.Touched = DateTime.UtcNow;
         }
@@ -313,8 +332,7 @@ public sealed class StreamProxy
     public string RegisterStarter(string url, Dictionary<string, string> headers, int headBytes, string videoId)
     {
         Start();
-        var q = System.Web.HttpUtility.ParseQueryString(new Uri(url).Query);
-        long.TryParse(q["clen"], out var clen);
+        ParseClenAndMime(url, out var clen, out var mimeParsed);
         var itag = ItagOf(url);
         var key = $"{videoId}.{itag}";
         var e = _entries.GetOrAdd(key, k => new Entry { Key = k });
@@ -325,9 +343,9 @@ public sealed class StreamProxy
             e.StarterDead = false;
             if (e.HeadBytes == 0) e.HeadBytes = headBytes;
             if (e.Length <= 0 && clen > 0) e.Length = clen;
-            if (q["mime"] is { } mime && e.Mime == "application/octet-stream") e.Mime = mime;
+            if (mimeParsed is { } mime && e.Mime == "application/octet-stream") e.Mime = mime;
             if (e.Cache == null) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
-            if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) e.HeadTask = null; // an earlier attempt failed: allow another
+            if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) { e.HeadTask = null; e.FirstChunkTcs = null; e.FirstChunkReady = 0; } // an earlier attempt failed: allow another
             e.Touched = DateTime.UtcNow;
         }
         Trim();
@@ -549,42 +567,113 @@ public sealed class StreamProxy
         return Local(key);
     }
 
-    /// <summary>Downloads the first bytes ahead of the click (to disk when cached, else to memory).</summary>
+    /// <summary>Downloads the first bytes ahead of the click (streaming progressively into MediaCache so mpv can cut through on byte 16KB!).</summary>
     public Task PrefillAsync(string localUrl)
     {
+        StartPrefillCore(localUrl, out var ht, out _);
+        return ht;
+    }
+
+    /// <summary>
+    /// Cut-through fast start for foreground clicks: returns true as soon as HTTP 206 + the first 16 KB container header
+    /// (`ftyp`/`EBML`/`OggS`) lands (~25-40 ms), while the background worker continues streaming the full initial GOP into cache!
+    /// </summary>
+    public async Task<bool> PrefillFirstPacketAsync(string localUrl)
+    {
         var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
-        if (!_entries.TryGetValue(key, out var e)) return Task.CompletedTask;
-        Task ht;
+        if (!_entries.TryGetValue(key, out var e)) return false;
+        if (HeadReady(localUrl) || e.FirstChunkReady != 0) return true;
+        StartPrefillCore(localUrl, out _, out var firstTcs);
+        return firstTcs != null && await firstTcs.Task.ConfigureAwait(false);
+    }
+
+    private void StartPrefillCore(string localUrl, out Task headTask, out TaskCompletionSource<bool>? firstChunkTcs)
+    {
+        var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
+        if (!_entries.TryGetValue(key, out var e))
+        {
+            headTask = Task.CompletedTask;
+            firstChunkTcs = null;
+            return;
+        }
         lock (e)
         {
-            ht = e.HeadTask ??= Task.Run(async () =>
+            if (e.FirstChunkTcs == null)
+            {
+                e.FirstChunkTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (HeadReadyLocked(e) || e.FirstChunkReady != 0) e.FirstChunkTcs.TrySetResult(true);
+            }
+            var tcs = e.FirstChunkTcs;
+            firstChunkTcs = tcs;
+            headTask = e.HeadTask ??= Task.Run(async () =>
             {
                 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var rbuf = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+                var hdrBuf = new byte[16];
                 try
                 {
-                    if (e.Length <= 0) await ProbeLengthAsync(e, limit.Token);
-                    var want = Math.Min(e.HeadBytes, e.Length > 0 ? e.Length : e.HeadBytes);
+                    if (e.Length <= 0) await ProbeLengthAsync(e, limit.Token).ConfigureAwait(false);
+                    var want = Math.Min(e.HeadBytes, e.Length > 0 ? (int)Math.Min(e.Length, int.MaxValue) : e.HeadBytes);
                     if (e.Cache != null)
                     {
                         var have = e.Cache.Covered(0);
-                        if (have >= want) return;
-                        using var resp = await FetchAsync(e, have, want - 1, limit.Token, starterOnly: e.Url == null);
-                        if (resp.StatusCode != HttpStatusCode.PartialContent && have > 0) return;
-                        var bytes = await resp.Content.ReadAsByteArrayAsync(limit.Token);
-                        if (bytes.Length <= want - have + 4096) e.Cache.Write(have, bytes);
+                        if (have >= want)
+                        {
+                            e.FirstChunkReady = 1;
+                            tcs.TrySetResult(true);
+                            return;
+                        }
+                        using var resp = await FetchAsync(e, have, want - 1, limit.Token, starterOnly: e.Url == null).ConfigureAwait(false);
+                        if (resp.StatusCode != HttpStatusCode.PartialContent && have > 0)
+                        {
+                            tcs.TrySetResult(have >= 16);
+                            return;
+                        }
+                        await using var stm = await resp.Content.ReadAsStreamAsync(limit.Token).ConfigureAwait(false);
+                        long pos = have;
+                        while (pos < want)
+                        {
+                            int n = await stm.ReadAsync(rbuf.AsMemory(0, (int)Math.Min(rbuf.Length, want - pos)), limit.Token).ConfigureAwait(false);
+                            if (n <= 0) break;
+                            e.Cache.Write(pos, rbuf.AsSpan(0, n));
+                            pos += n;
+                            if (e.FirstChunkReady == 0 && (pos >= 16 * 1024 || pos >= want))
+                            {
+                                if (pos >= 16 && e.Cache.Read(0, hdrBuf) == 16 && PlausibleStart(hdrBuf))
+                                {
+                                    e.FirstChunkReady = 1;
+                                    tcs.TrySetResult(true);
+                                }
+                            }
+                        }
+                        tcs.TrySetResult(e.Cache.Covered(0) >= Math.Min(16 * 1024, want));
                     }
                     else
                     {
-                        using var resp = await FetchAsync(e, 0, want - 1, limit.Token, starterOnly: e.Url == null);
-                        if (resp.StatusCode != HttpStatusCode.PartialContent) return;
-                        var bytes = await resp.Content.ReadAsByteArrayAsync(limit.Token);
-                        if (bytes.Length <= want + 4096) e.Head = bytes;
+                        using var resp = await FetchAsync(e, 0, want - 1, limit.Token, starterOnly: e.Url == null).ConfigureAwait(false);
+                        if (resp.StatusCode != HttpStatusCode.PartialContent) { tcs.TrySetResult(false); return; }
+                        var bytes = await resp.Content.ReadAsByteArrayAsync(limit.Token).ConfigureAwait(false);
+                        if (bytes.Length <= want + 4096)
+                        {
+                            e.Head = bytes;
+                            bool ok = bytes.Length >= 16 && PlausibleStart(bytes);
+                            if (ok) e.FirstChunkReady = 1;
+                            tcs.TrySetResult(ok);
+                        }
+                        else tcs.TrySetResult(false);
                     }
                 }
-                catch (Exception ex) { if (!e.Fragile && e.Url != null && e.Retries > 0) Paths.Log("prefill: " + ex.Message); }
+                catch (Exception ex)
+                {
+                    tcs.TrySetResult(false);
+                    if (!e.Fragile && e.Url != null && e.Retries > 0) Paths.Log("prefill: " + ex.Message);
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(rbuf);
+                }
             });
         }
-        return ht;
     }
 
     /// <summary>The link served its first bytes: from now on a refusal is worth retrying.</summary>
@@ -799,10 +888,11 @@ public sealed class StreamProxy
             }
             var pos = start;
 
-            // a prefill in flight covers the beginning: joining it beats a second request
-            if (pos < e.HeadBytes && e.HeadTask is { IsCompleted: false } ht && (cache == null ? e.Head == null : cache.Covered(pos) == 0))
+            // Cut-through join: if a prefill is in flight for e.Head (non-disk), wait for it; for disk-backed e.Cache,
+            // stream progressively as each 64 KB prefill read lands without blocking mpv on the full 512 KB!
+            if (cache == null && pos < e.HeadBytes && e.HeadTask is { IsCompleted: false } htMem && e.Head == null)
             {
-                try { await ht.WaitAsync(TimeSpan.FromSeconds(12), cts.Token); }
+                try { await htMem.WaitAsync(TimeSpan.FromSeconds(12), cts.Token); }
                 catch (TimeoutException) { }
             }
 
@@ -819,6 +909,13 @@ public sealed class StreamProxy
             long adaptiveChunk = AppSettings.Current.SlowNetMode ? 256 * 1024 : Math.Min(e.Chunk, 512 * 1024);
             while (pos <= end)
             {
+                // 0. If PrefillAsync is actively streaming into cache right at `pos`, follow behind its write cursor instead of opening a duplicate socket!
+                if (cache != null && pos < e.HeadBytes && cache.Covered(pos) == 0 && e.HeadTask is { IsCompleted: false } htDisk)
+                {
+                    int spins = 0;
+                    while (cache.Covered(pos) == 0 && !htDisk.IsCompleted && spins++ < 250)
+                        await Task.WhenAny(htDisk, Task.Delay(8, cts.Token));
+                }
                 // 1. whatever the disk has
                 var have = cache?.Covered(pos) ?? 0;
                 if (have > 0)
@@ -937,30 +1034,37 @@ public sealed class StreamProxy
 
     private static async Task<(string method, string path, (long from, long? to)? range)> ReadRequestAsync(NetworkStream net)
     {
-        var buf = new byte[8192];
+        var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(8192);
         int len = 0;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        while (true)
+        try
         {
-            var n = await net.ReadAsync(buf.AsMemory(len), timeout.Token);
-            if (n == 0) throw new IOException("closed");
-            len += n;
-            var text = Encoding.ASCII.GetString(buf, 0, len);
-            var endIdx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-            if (endIdx < 0) { if (len == buf.Length) throw new IOException("header too big"); continue; }
-            var lines = text[..endIdx].Split("\r\n");
-            var first = lines[0].Split(' ');
-            (long, long?)? range = null;
-            foreach (var l in lines.Skip(1))
+            while (true)
             {
-                if (!l.StartsWith("Range:", StringComparison.OrdinalIgnoreCase)) continue;
-                var v = l[6..].Trim();
-                if (!v.StartsWith("bytes=")) continue;
-                var parts = v[6..].Split('-');
-                if (long.TryParse(parts[0], out var a))
-                    range = (a, parts.Length > 1 && long.TryParse(parts[1], out var b) ? b : null);
+                var n = await net.ReadAsync(buf.AsMemory(len, 8192 - len), timeout.Token);
+                if (n == 0) throw new IOException("closed");
+                len += n;
+                var text = Encoding.ASCII.GetString(buf, 0, len);
+                var endIdx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                if (endIdx < 0) { if (len == 8192) throw new IOException("header too big"); continue; }
+                var lines = text[..endIdx].Split("\r\n");
+                var first = lines[0].Split(' ');
+                (long, long?)? range = null;
+                foreach (var l in lines.Skip(1))
+                {
+                    if (!l.StartsWith("Range:", StringComparison.OrdinalIgnoreCase)) continue;
+                    var v = l[6..].Trim();
+                    if (!v.StartsWith("bytes=")) continue;
+                    var parts = v[6..].Split('-');
+                    if (long.TryParse(parts[0], out var a))
+                        range = (a, parts.Length > 1 && long.TryParse(parts[1], out var b) ? b : null);
+                }
+                return (first[0], first.Length > 1 ? first[1] : "/", range);
             }
-            return (first[0], first.Length > 1 ? first[1] : "/", range);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buf);
         }
     }
 

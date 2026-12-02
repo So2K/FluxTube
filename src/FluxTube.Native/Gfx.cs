@@ -174,7 +174,6 @@ public static unsafe class Gfx
                 using var fontSet = builder.CreateFontSet();
                 _lucideFonts = factory.CreateFontCollectionFromFontSet(fontSet);
                 if (!_lucideFonts.FindFamilyName("lucide", out _)) throw new InvalidOperationException("Lucide font family missing");
-                FluxTube.Services.Paths.Log("Lucide icons loaded");
             }
         }
         catch (Exception e) { _lucideFonts = null; FluxTube.Services.Paths.Log("Lucide icons unavailable: " + e.Message); }
@@ -213,10 +212,10 @@ public static unsafe class Gfx
         }
         catch { }
         _scratchBrush = DC.CreateSolidColorBrush(new Color4(1, 1, 1, 1));
-        CreateGrainTexture();
+        _grainBrush?.Dispose(); _grainBrush = null; _grainBmp?.Dispose(); _grainBmp = null;
+        _halftoneBrush?.Dispose(); _halftoneBrush = null; _halftoneBmp?.Dispose(); _halftoneBmp = null;
+        _sketchBrush?.Dispose(); _sketchBrush = null; _sketchBmp?.Dispose(); _sketchBmp = null;
         CreateSheenTexture();
-        CreateHalftoneTexture();
-        CreateSketchTexture();
         CreateTarget();
         DeviceGeneration++;
         Occluded = false;
@@ -1188,17 +1187,25 @@ public static unsafe class Gfx
         }
 
         // Subtle graphic texture finish on backdrop (manga Ben-Day dots for Toon, pencil cross-hatch for Sketch)
-        if (sh == "toon" && _halftoneBrush != null)
+        if (sh == "toon")
         {
-            _halftoneBrush.Transform = Matrix3x2.CreateScale(0.65f / MathF.Max(0.5f, Scale));
-            _halftoneBrush.Opacity = Th.Light ? 0.045f : 0.032f;
-            DC.FillRectangle(new Vortice.RawRectF(0, 0, W, H), _halftoneBrush);
+            if (_halftoneBrush == null) CreateHalftoneTexture();
+            if (_halftoneBrush != null)
+            {
+                _halftoneBrush.Transform = Matrix3x2.CreateScale(0.65f / MathF.Max(0.5f, Scale));
+                _halftoneBrush.Opacity = Th.Light ? 0.045f : 0.032f;
+                DC.FillRectangle(new Vortice.RawRectF(0, 0, W, H), _halftoneBrush);
+            }
         }
-        else if (sh == "sketch" && _sketchBrush != null)
+        else if (sh == "sketch")
         {
-            _sketchBrush.Transform = Matrix3x2.CreateScale(0.85f / MathF.Max(0.5f, Scale));
-            _sketchBrush.Opacity = Th.Light ? 0.085f : 0.062f;
-            DC.FillRectangle(new Vortice.RawRectF(0, 0, W, H), _sketchBrush);
+            if (_sketchBrush == null) CreateSketchTexture();
+            if (_sketchBrush != null)
+            {
+                _sketchBrush.Transform = Matrix3x2.CreateScale(0.85f / MathF.Max(0.5f, Scale));
+                _sketchBrush.Opacity = Th.Light ? 0.085f : 0.062f;
+                DC.FillRectangle(new Vortice.RawRectF(0, 0, W, H), _sketchBrush);
+            }
         }
     }
 
@@ -1367,7 +1374,8 @@ public static unsafe class Gfx
             _drawing = false;
         }
         FlushMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-        if (hr.Success) hr = _swap.Present((IsLiveResizing || BackgroundPresent) ? 0u : 1u, PresentFlags.None);
+        // On startup Frame #1-2, Present(0) under FlipDiscard + DWM avoids up to 16.7ms VBlank wait inside ShowWindow!
+        if (hr.Success) hr = _swap.Present((IsLiveResizing || BackgroundPresent || Frame <= 2) ? 0u : 1u, PresentFlags.None);
         Occluded = hr.Code == 0x087A0001; // DXGI_STATUS_OCCLUDED
         if (hr.Failure && IsDeviceLost(hr.Code))
         {
@@ -1608,12 +1616,16 @@ public static unsafe class Gfx
         BgEngine.DrawPattern(DC, w, h);
 
         // 1:1 physical-pixel bead-blasted velvety satin frost / noir film grain
-        if (mode != "off" && _grainBrush != null)
+        if (mode != "off")
         {
-            float mul = mode switch { "soft" => 0.55f, "noir" => 1.35f, "orbital" => 0.35f, "kawaii" => 0.38f, _ => 0.95f };
-            _grainBrush.Transform = Matrix3x2.CreateScale(1f / MathF.Max(0.5f, Scale));
-            _grainBrush.Opacity = (Th.Light ? 0.044f : 0.058f) * mul;
-            DC.FillRectangle(new Vortice.RawRectF(0, 0, w, h), _grainBrush);
+            if (_grainBrush == null) CreateGrainTexture();
+            if (_grainBrush != null)
+            {
+                float mul = mode switch { "soft" => 0.55f, "noir" => 1.35f, "orbital" => 0.35f, "kawaii" => 0.38f, _ => 0.95f };
+                _grainBrush.Transform = Matrix3x2.CreateScale(1f / MathF.Max(0.5f, Scale));
+                _grainBrush.Opacity = (Th.Light ? 0.044f : 0.058f) * mul;
+                DC.FillRectangle(new Vortice.RawRectF(0, 0, w, h), _grainBrush);
+            }
         }
 
         // Subtle cinema dimming veil ONLY on WatchPage in Audio-Only mode on dark themes (never dims Settings/Home or muddies Light themes!)
@@ -1684,28 +1696,40 @@ public static unsafe class Gfx
         }
 
         // 2. Surface micro-texture matched to active GPU shader (satin frost / manga halftone / pencil cross-hatch)
-        if (sh == "toon" && _halftoneBrush != null)
+        if (sh == "toon")
         {
-            _halftoneBrush.Transform = Matrix3x2.CreateScale(0.65f / MathF.Max(0.5f, Scale));
-            _halftoneBrush.Opacity = Th.Light ? 0.065f : 0.042f;
-            if (cr > 0) DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _halftoneBrush);
-            else DC.FillRectangle(Raw(r), _halftoneBrush);
+            if (_halftoneBrush == null) CreateHalftoneTexture();
+            if (_halftoneBrush != null)
+            {
+                _halftoneBrush.Transform = Matrix3x2.CreateScale(0.65f / MathF.Max(0.5f, Scale));
+                _halftoneBrush.Opacity = Th.Light ? 0.065f : 0.042f;
+                if (cr > 0) DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _halftoneBrush);
+                else DC.FillRectangle(Raw(r), _halftoneBrush);
+            }
         }
-        else if (sh == "sketch" && _sketchBrush != null)
+        else if (sh == "sketch")
         {
-            _sketchBrush.Transform = Matrix3x2.CreateScale(0.8f / MathF.Max(0.5f, Scale));
-            _sketchBrush.Opacity = Th.Light ? 0.11f : 0.075f;
-            if (cr > 0) DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _sketchBrush);
-            else DC.FillRectangle(Raw(r), _sketchBrush);
+            if (_sketchBrush == null) CreateSketchTexture();
+            if (_sketchBrush != null)
+            {
+                _sketchBrush.Transform = Matrix3x2.CreateScale(0.8f / MathF.Max(0.5f, Scale));
+                _sketchBrush.Opacity = Th.Light ? 0.11f : 0.075f;
+                if (cr > 0) DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _sketchBrush);
+                else DC.FillRectangle(Raw(r), _sketchBrush);
+            }
         }
-        else if ((mode != "off" || realGlass) && _grainBrush != null)
+        else if (mode != "off" || realGlass)
         {
-            _grainBrush.Transform = Matrix3x2.CreateScale(1f / MathF.Max(0.5f, Scale));
-            _grainBrush.Opacity = (Th.Light ? 0.036f : 0.046f) * (strong || realGlass ? 1f : 0.55f);
-            if (cr > 0)
-                DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _grainBrush);
-            else
-                DC.FillRectangle(Raw(r), _grainBrush);
+            if (_grainBrush == null) CreateGrainTexture();
+            if (_grainBrush != null)
+            {
+                _grainBrush.Transform = Matrix3x2.CreateScale(1f / MathF.Max(0.5f, Scale));
+                _grainBrush.Opacity = (Th.Light ? 0.036f : 0.046f) * (strong || realGlass ? 1f : 0.55f);
+                if (cr > 0)
+                    DC.FillRoundedRectangle(new RoundedRectangle { Rect = Raw(r), RadiusX = cr, RadiusY = cr }, _grainBrush);
+                else
+                    DC.FillRectangle(Raw(r), _grainBrush);
+            }
         }
 
         // 2b. Subtle liquid-glass top specular bevel highlight when rounded & real glass is active

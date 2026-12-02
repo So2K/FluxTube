@@ -275,7 +275,7 @@ public static class Cards
         return page;
     }
 
-    /// <summary>Hover-to-prefetch shared by grids and lists: the card under the cursor gets its stream resolved first.</summary>
+    /// <summary>Hover &amp; mouse-down express prefetcher: resolves stream + watch page ahead of LBUTTONUP click!</summary>
     public sealed class HoverPrefetch
     {
         private string? _id;
@@ -286,9 +286,14 @@ public static class Cards
         {
             if (_id != v.VideoId) { _id = v.VideoId; _since = UI.Now; _done = false; _link = false; }
             if (_done) return;
-            if (!_link) { _link = true; QuickStream.Prefetch(v.VideoId, urgent: true); Shell.WarmPlayer(); }
-            // the pointer has settled on the card: get its page (title, description, related) too
-            if (UI.Now - _since >= 120 || UI.Down) { _done = true; _ = InnerTube.Instance.WatchCachedAsync(v.VideoId); }
+            if (!_link) { _link = true; QuickStream.Prefetch(v.VideoId, urgent: true); _ = Shell.WarmPlayer(); }
+            // On LBUTTONDOWN (`UI.Down`) or >=90ms hover, prefetch Watch metadata immediately (~80ms free head start before mouse-up!)
+            if (UI.Down || UI.Now - _since >= 90)
+            {
+                _done = true;
+                QuickStream.Prefetch(v.VideoId, urgent: true);
+                _ = InnerTube.Instance.WatchCachedAsync(v.VideoId);
+            }
             else UI.Animate();
         }
     }
@@ -777,13 +782,14 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             _chips = BuildTop5HomeChips([]);
         if (_items.Count == 0 && Cacheable && FeedCache.Load(kind) is { Count: > 0 } saved)
         {
-            // yesterday's feed is on screen (and its streams are being prepared) while today's is on its way
+            // yesterday's feed is on screen immediately on Frame #1; apply watch progress bars asynchronously if SQLite is still warming!
             var page0 = new FeedPage_();
             page0.Items.AddRange(saved);
-            Cards.WithProgress(page0);
+            if (Db.IsWarmed) Cards.WithProgress(page0);
+            else ThreadPool.QueueUserWorkItem(_ => { Cards.WithProgress(page0); App.Post(App.Invalidate); });
             Append(page0);
             _fromDisk = true;
-            _settleAt = UI.Now + 100; _settled = false;
+            _settleAt = UI.Now + 280; _settled = false;
         }
         _ = Task.Run(async () =>
         {
@@ -850,14 +856,21 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
     {
         var warm = new List<(string, float, int, float, int)>();
         var blocked = kind is "subs" or "wl" or "liked" or "playlist" ? [] : AppSettings.Current.BlockedChannels;
+        float estCardW = _cardW;
+        if (estCardW <= 0 && Gfx.W > 240)
+        {
+            float usable = MathF.Max(270f, Gfx.W - Shell.SideW - 60f);
+            int cols = Math.Max(1, (int)((usable + 14f) / (270f + 14f)));
+            estCardW = MathF.Floor((usable - 14f * (cols - 1)) / cols);
+        }
         foreach (var v in page.Items)
         {
             if (!_ids.Add(v.IsChannel ? v.ChannelId ?? "" : v.PlaylistId ?? v.VideoId)) continue;
             if (blocked.Length > 0 && v.ChannelId != null && Array.IndexOf(blocked, v.ChannelId) >= 0) continue;
             if (kind == "search" && _strict && !v.IsChannel && v.PlaylistId == null && !Relevant(v)) { _hidden++; continue; }
             _items.Add(v);
-            if (_cardW <= 0) continue;
-            var tw = v.AvatarUrl != null ? _cardW - 44 : _cardW;
+            if (estCardW <= 0 || warm.Count >= 60) continue;
+            var tw = v.AvatarUrl != null ? estCardW - 44 : estCardW;
             warm.Add((v.Title, 14, 600, tw, 2));
             warm.Add((v.ChannelMeta, 12.5f, 400, tw, 2));
             warm.Add((v.DurationBadge, 11.5f, 600, 0, 1));
@@ -1064,9 +1077,9 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
                 Cards.GridCard(new R(x, y, cardW, rowH - 10), thumbH, v, UI.Id(_scroll, i), _hover, Source);
                 if (v.PlaylistId == null && !v.IsChannel && _seen.Add(v.VideoId)) LogSeen(v);
             }
-        if (kind == "home")
+        if (kind == "home" && Gfx.Frame > 2)
         {
-            // Start fetching the next few rows while they are still off screen.
+            // Start fetching the next few rows while they are still off screen (after Frame #1-2 viewport thumbs are already uploaded!).
             // Include the scroll target so a fast wheel gesture does not outrun the queue.
             var target = UI.ScrollTarget(_scroll);
             int targetFirst = Math.Max(0, (int)(target / rowH));
@@ -1096,18 +1109,11 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             LoadMore();
         }
 
-        // Prefetch visible cards + next row ahead of the click — even while scrolling (throttled every 150 ms) AND immediately on stop!
+        // Prefetch top-row visible cards in FORWARD order (0, 1, 2, 3, 4, 5 — top-left first!) without flooding background queues.
         if (scroll != _lastScroll)
         {
             _lastScroll = scroll;
-            if (UI.Now >= _settleAt)
-            {
-                _settleAt = UI.Now + 150;
-                int startIdx = first * cols;
-                int endIdx = Math.Min(_items.Count - 1, startIdx + 15);
-                for (int i = endIdx; i >= startIdx && i >= 0; i--)
-                    QuickStream.Prefetch(_items[i].VideoId);
-            }
+            _settleAt = UI.Now + 180;
             _settled = false;
         }
         if (!_settled)
@@ -1116,11 +1122,9 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             else
             {
                 _settled = true;
-                int startIdx = first * cols;
-                int endIdx = Math.Min(_items.Count - 1, startIdx + 15);
-                if (startIdx >= 0 && startIdx < _items.Count)
-                    Resolver.Instance.WarmClickWith(_items[startIdx].VideoId);
-                for (int i = endIdx; i >= startIdx && i >= 0; i--)
+                int startIdx = Math.Max(0, first * cols);
+                int endIdx = Math.Min(_items.Count - 1, startIdx + 5);
+                for (int i = startIdx; i <= endIdx; i++)
                     QuickStream.Prefetch(_items[i].VideoId);
             }
         }
@@ -1613,7 +1617,13 @@ public sealed class WatchPage : IPage
                     if (PlaybackTracker.Instance.Current?.VideoId == id) PlaybackTracker.Instance.UpdateMeta(info.Title, info.Channel);
                     Shell.UpdateTabTitle("video", id, info.Title, info.Channel);
                     Shell.PushPlayerState();
-                    for (int i = Math.Min(4, _related.Count - 1); i >= 0; i--) QuickStream.Prefetch(_related[i].VideoId);
+                    // Defer related-video prefetch until 2.2s after opening so 100% of bandwidth serves the active video's startup GOP!
+                    App.After(2200, () =>
+                    {
+                        if (gen != _infoGen || Shell.Current != this) return;
+                        int maxRel = Math.Min(3, _related.Count - 1);
+                        for (int i = 0; i <= maxRel; i++) QuickStream.Prefetch(_related[i].VideoId);
+                    });
                 });
                 if (AppSettings.Current.ReturnDislikes && await Extras.DislikesAsync(id) is { } votes)
                     App.Post(() =>

@@ -16,29 +16,64 @@ public static class Paths
     public static string WebViewData => Dir(Path.Combine(Data, "WebView2"));
     public static string Logs => Dir(Path.Combine(Data, "logs"));
 
+    private static readonly object _ytdlpLock = new();
+    private static bool _ytdlpChecked;
+
     /// <summary>Writable yt-dlp copy so it can self-update (YouTube changes often).</summary>
     public static string YtDlp
     {
         get
         {
             var local = Path.Combine(Data, "yt-dlp.exe");
-            if (!File.Exists(local))
+            if (_ytdlpChecked) return local;
+            lock (_ytdlpLock)
             {
-                var bundled = Path.Combine(AppContext.BaseDirectory, "tools", "yt-dlp.exe");
-                if (File.Exists(bundled)) File.Copy(bundled, local);
+                if (!_ytdlpChecked)
+                {
+                    if (!File.Exists(local))
+                    {
+                        var bundled = Path.Combine(AppContext.BaseDirectory, "tools", "yt-dlp.exe");
+                        if (File.Exists(bundled)) File.Copy(bundled, local, overwrite: true);
+                    }
+                    _ytdlpChecked = true;
+                }
             }
             return local;
         }
     }
 
     private static string? _ffmpeg;
-    public static string? Ffmpeg => _ffmpeg ??= FindFfmpeg();
+    private static bool _ffmpegSearched;
+    public static string? Ffmpeg
+    {
+        get
+        {
+            if (!_ffmpegSearched) { _ffmpeg = FindFfmpeg(); _ffmpegSearched = true; }
+            return _ffmpeg;
+        }
+    }
     /// <summary>Directory containing ffmpeg.exe (and ideally ffprobe.exe) for yt-dlp --ffmpeg-location.</summary>
     public static string? FfmpegDir => Ffmpeg is { } f ? Path.GetDirectoryName(f) ?? f : null;
     private static string? _deno;
-    public static string? Deno => _deno ??= FindOnPath("deno.exe");
+    private static bool _denoSearched;
+    public static string? Deno
+    {
+        get
+        {
+            if (!_denoSearched) { _deno = FindOnPath("deno.exe"); _denoSearched = true; }
+            return _deno;
+        }
+    }
     private static string? _node;
-    public static string? Node => _node ??= FindOnPath("node.exe");
+    private static bool _nodeSearched;
+    public static string? Node
+    {
+        get
+        {
+            if (!_nodeSearched) { _node = FindOnPath("node.exe"); _nodeSearched = true; }
+            return _node;
+        }
+    }
 
     private static IEnumerable<string> ToolSearchDirs()
     {

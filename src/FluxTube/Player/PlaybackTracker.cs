@@ -68,6 +68,7 @@ public sealed class PlaybackTracker
         };
         _p.PlaybackStarted += () =>
         {
+            QuickStream.ClearForegroundStarting();
             if (Current == null || _p.CurrentVideoId != Current.VideoId) return;
             if (_frameLogged || _clickAt2 == 0) return;
             _frameLogged = true;
@@ -191,10 +192,14 @@ public sealed class PlaybackTracker
         if (start > 0) Db.UpdateWatch(_sessionId, null, null, start, 0, 0);
         _lastSaveTime = DateTime.UtcNow;
 
+        _clickAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        _frameLogged = false;
+        QuickStream.NotifyForegroundStarting(1500);
         if (Downloader.Instance.IsDownloaded(v.VideoId, out var local))
         {
             IsLocal = true;
             IsPreview = false;
+            _lastPlayVia = "local";
             MediaCache.Pinned = null;
             _p.Load(local!.File!, v.VideoId, start, startPaused);
             var dlId = v.VideoId;
@@ -214,19 +219,20 @@ public sealed class PlaybackTracker
         else
         {
             IsLocal = false;
-            _clickAt = System.Diagnostics.Stopwatch.GetTimestamp();
             var id = v.VideoId;
             var quality = AppSettings.Current.PlayerQuality;
             MediaCache.Pinned = id;
             IsPreview = false;
-            var ready = bypassQuickStream ? null : Resolver.Instance.TryGet(id);
+            var quickReady = bypassQuickStream ? null : QuickStream.TryGet(id);
+            var ready = quickReady ?? (bypassQuickStream ? null : Resolver.Instance.TryGet(id));
             var cached = (ready == null && !bypassQuickStream) ? MediaCache.Find(id, quality) : null;
             if (ready != null)
             {
-                // 1. the link was resolved ahead of the click (hover, visible card, related list)
-                _lastPlayVia = "resolver";
+                // 1. the link was resolved ahead of the click (QuickStream hover/viewport/disk cache or Resolver) -> 0ms synchronous start!
+                _lastPlayVia = quickReady != null ? "quick-warm" : "resolver";
+                IsPreview = ready.Preview;
                 LoadFull(ready, v.Title, start, startPaused);
-                Paths.Log($"play {id}: prefetched");
+                Paths.Log($"play {id}: prefetched ({_lastPlayVia})");
             }
             else if (cached != null)
             {
@@ -280,9 +286,8 @@ public sealed class PlaybackTracker
             }
             else
             {
-                // 3. never opened: one direct player request gives working links (see QuickStream); yt-dlp only if that fails
-                _p.Stop();
-                if (startPaused) _p.SetPause(true);
+                // 3. never opened: keep mpv's gpu-next VO/WASAPI pipeline warm (pause instead of tearing down via Stop!) while cut-through link resolves
+                _p.SetPause(true);
                 _ = Task.Run(async () =>
                 {
                     StreamInfo? q = null;
@@ -329,6 +334,8 @@ public sealed class PlaybackTracker
                             if (s != null) LoadFull(s, v.Title, start, startPaused);
                             else
                             {
+                                QuickStream.ClearForegroundStarting();
+                                _p.Stop();
                                 var error = Resolver.Instance.FailureFor(id);
                                 var needsLogin = error?.Contains("Sign in to confirm", StringComparison.OrdinalIgnoreCase) == true
                                     || error?.Contains("not a bot", StringComparison.OrdinalIgnoreCase) == true;

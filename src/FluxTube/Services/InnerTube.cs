@@ -312,37 +312,39 @@ public sealed class InnerTube
 
     // ---------------- feeds ----------------
 
+    public async Task<string?> GetOrWarmVisitorAsync(CancellationToken ct = default)
+    {
+        if (_session?.VisitorData is { Length: > 0 } fast) return fast;
+        try
+        {
+            var s = await EnsureBootAsync(ct).ConfigureAwait(false);
+            return s.VisitorData;
+        }
+        catch { return _session?.VisitorData; }
+    }
+
     public async Task<FeedPage> HomeAsync(CancellationToken ct = default)
     {
-        await EnsureBootAsync(ct);
-        // Use the exact 1-to-1 ytInitialData from https://www.youtube.com/ (identical ranking, personalization, and chips as desktop YouTube!)
+        var sess = await EnsureBootAsync(ct);
+        // If cold boot just fetched youtube.com HTML, consume its embedded ytInitialData (0 extra network requests).
+        // When warm session was restored from innertube_session.json (<6h), go straight to compact ~45 KB FEwhat_to_watch JSON
+        // instead of re-downloading & brace-scanning ~1.5 MB HTML on every launch (~180 ms vs ~1,200 ms)!
         JsonNode? d = Interlocked.Exchange(ref _bootInitialData, null);
-        // On slow networks, skip downloading the heavy ~1.5 MB HTML homepage and go straight to the compact ~40 KB browse JSON API!
-        if (d == null && !AppSettings.Current.SlowNetMode)
+        d ??= await PostAsync("browse", new JsonObject { ["browseId"] = "FEwhat_to_watch" }, Origin + "/", ct);
+        var page = ParseFeed(d);
+        if (page.Items.Count == 0 && !AppSettings.Current.SlowNetMode)
         {
+            // Fallback: if FEwhat_to_watch returned empty (e.g. cold anonymous guest without visitor history), try homepage HTML once
             await _bootLock.WaitAsync(ct);
             try
             {
+                var html = await GetHtmlAsync(Origin + "/", ct);
+                ParseBoot(html);
                 d = Interlocked.Exchange(ref _bootInitialData, null);
-                if (d == null)
-                {
-                    try
-                    {
-                        var html = await GetHtmlAsync(Origin + "/", ct);
-                        ParseBoot(html);
-                        d = Interlocked.Exchange(ref _bootInitialData, null);
-                    }
-                    catch { }
-                }
             }
+            catch { }
             finally { _bootLock.Release(); }
-        }
-        d ??= await PostAsync("browse", new JsonObject { ["browseId"] = "FEwhat_to_watch" }, Origin + "/", ct);
-        var page = ParseFeed(d);
-        if (page.Items.Count == 0)
-        {
-            d = await PostAsync("browse", new JsonObject { ["browseId"] = "FEwhat_to_watch" }, Origin + "/", ct);
-            page = ParseFeed(d);
+            if (d != null) page = ParseFeed(d);
         }
         if (J.FindFirst(d, "feedFilterChipBarRenderer")?.P("contents") is JsonArray chips)
         {

@@ -102,7 +102,17 @@ public static class AccountMenu
             if (!CookieStore.IsLoggedIn || !File.Exists(File_)) return;
             var n = JsonNode.Parse(File.ReadAllText(File_));
             Current = new Account { Name = n.S("n") ?? "", Handle = n.S("h") ?? "", Photo = n.S("p"), ChannelId = n.S("c") };
-            if (Current != null) SaveCurrentToVault(Current);
+            if (Current != null)
+            {
+                var id = MakeId(Current);
+                var vaultCookie = CookiePath(id);
+                // Only sync vault on startup if vault entry or cookie backup is missing (avoids synchronous File.Copy + File.Move on every launch!)
+                if (!File.Exists(vaultCookie) || !_saved.Any(x => x.Id == id))
+                {
+                    var cur = Current;
+                    ThreadPool.QueueUserWorkItem(_ => SaveCurrentToVault(cur));
+                }
+            }
         }
         catch { }
     }
@@ -248,10 +258,17 @@ public static class AccountMenu
         if (!CookieStore.IsLoggedIn)
         {
             _refreshGen++;
+            bool hadActive = Current != null || _activeId != null || File.Exists(File_);
             Current = null;
             _activeId = null;
-            WriteIndex();
-            try { File.Delete(File_); } catch { }
+            if (hadActive)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    WriteIndex();
+                    try { if (File.Exists(File_)) File.Delete(File_); } catch { }
+                });
+            }
             App.Invalidate();
             return;
         }

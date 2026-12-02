@@ -17,8 +17,11 @@ public sealed class Downloader
     private readonly Dictionary<long, Process> _running = new();
     private const int MaxParallel = 3;
 
+    private int _initStarted;
+
     public void Init()
     {
+        if (Interlocked.Exchange(ref _initStarted, 1) != 0) return;
         foreach (var d in Db.Downloads())
         {
             if (d.Status is "queued" or "downloading") { d.Status = "error"; d.Error = "прервано при закрытии"; }
@@ -29,6 +32,35 @@ public sealed class Downloader
                 if (!string.IsNullOrEmpty(d.VideoId)) _doneById[d.VideoId] = d;
             }
         }
+    }
+
+    public void InitAsync()
+    {
+        if (Interlocked.Exchange(ref _initStarted, 1) != 0) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                var list = Db.Downloads();
+                foreach (var d in list)
+                {
+                    if (d.Status is "queued" or "downloading") { d.Status = "error"; d.Error = "прервано при закрытии"; }
+                    if (d.IsDone && d.File != null)
+                    {
+                        _doneFiles[d.Id] = d.File;
+                        if (!string.IsNullOrEmpty(d.VideoId)) _doneById[d.VideoId] = d;
+                    }
+                }
+                if (list.Count > 0)
+                {
+                    UiThread.Post(() =>
+                    {
+                        foreach (var d in list) Items.Add(d);
+                    });
+                }
+            }
+            catch (Exception e) { Paths.Log("downloader init: " + e.Message); }
+        });
     }
 
     public void Shutdown()

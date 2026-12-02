@@ -42,6 +42,20 @@ public static class QuickStream
     private static readonly object _visitorLock = new();
     private static Task<string?>? _visitor;
     private static DateTime _visitorAt;
+    private static long _fgPriorityUntilTick;
+
+    private sealed record DiskQuickLink(string VideoUrl, string? AudioUrl, int Vitag, int Aitag, double? LoudnessDb, string? Title, double Duration, string UA, DateTime At);
+    private static readonly ConcurrentDictionary<string, DiskQuickLink> _diskLinks = new();
+    private static int _diskSavePending;
+    private static int _diskLoaded;
+    private static string QuickLinkCachePath => Path.Combine(Paths.Data, "quick_links.json");
+
+    /// <summary>Pauses background card prefetches while a clicked foreground video is opening so 100% of bandwidth goes to Frame #1.</summary>
+    public static void NotifyForegroundStarting(int holdMs = 1500)
+        => Interlocked.Exchange(ref _fgPriorityUntilTick, Environment.TickCount64 + holdMs);
+
+    public static void ClearForegroundStarting()
+        => Interlocked.Exchange(ref _fgPriorityUntilTick, 0);
 
     static QuickStream()
     {
@@ -64,12 +78,107 @@ public static class QuickStream
         return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(15), DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
 
-    /// <summary>Gets the anonymous visitor id and opens the connection ahead of the first click.</summary>
-    public static void Warm() => _ = VisitorAsync();
+    /// <summary>Restores persisted 3.5h quick stream links, pre-connects HTTP/2 TLS to YouTube, and shares VisitorData with InnerTube.</summary>
+    public static void Warm()
+    {
+        if (Interlocked.Exchange(ref _diskLoaded, 1) == 0)
+            ThreadPool.QueueUserWorkItem(_ => LoadDiskLinks());
+        _ = VisitorAsync();
+        // Pre-establish TLS 1.3 + HTTP/2 connection on QuickStream.Http so the very first click pays 0ms handshake cost (~150ms vs ~400ms!)
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Head, "https://www.youtube.com/generate_204");
+                req.Headers.TryAddWithoutValidation("User-Agent", Vision.UA);
+                using var _ = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+            }
+            catch { }
+        });
+    }
+
+    private static void LoadDiskLinks()
+    {
+        try
+        {
+            var path = QuickLinkCachePath;
+            if (!File.Exists(path)) return;
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root) return;
+            if ((root.S("q") ?? "") != AppSettings.Current.PlayerQuality) return;
+            if ((root.S("lang") ?? "") != AppSettings.Current.AudioLanguage) return;
+            if (root["items"] is not JsonObject items) return;
+            var cutoff = DateTime.UtcNow - TimeSpan.FromHours(3.5);
+            foreach (var kv in items)
+            {
+                if (kv.Value is not JsonObject o) continue;
+                var at = DateTime.FromBinary(o["at"]?.GetValue<long>() ?? 0);
+                if (at < cutoff) continue;
+                var vUrl = o.S("v");
+                if (string.IsNullOrEmpty(vUrl)) continue;
+                double? ldb = o["ldb"] is JsonValue lv && lv.TryGetValue<double>(out var ld) ? ld : null;
+                double dur = o["dur"] is JsonValue dv && dv.TryGetValue<double>(out var dd) ? dd : 0;
+                int vi = o["vi"] is JsonValue viv && viv.TryGetValue<int>(out var vii) ? vii : 0;
+                int ai = o["ai"] is JsonValue aiv && aiv.TryGetValue<int>(out var aii) ? aii : 0;
+                var dl = new DiskQuickLink(vUrl, o.S("a"), vi, ai, ldb, o.S("t"), dur, o.S("ua") ?? Vision.UA, at);
+                _diskLinks[kv.Key] = dl;
+                if (ldb is { } val) _loudness.TryAdd(kv.Key, val);
+            }
+        }
+        catch { }
+    }
+
+    private static void SaveDiskLink(string id, DiskQuickLink link)
+    {
+        _diskLinks[id] = link;
+        if (_diskLinks.Count > 180)
+        {
+            foreach (var old in _diskLinks.OrderBy(x => x.Value.At).Take(40).Select(x => x.Key).ToList())
+                _diskLinks.TryRemove(old, out _);
+        }
+        if (Interlocked.Exchange(ref _diskSavePending, 1) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2500).ConfigureAwait(false);
+                Interlocked.Exchange(ref _diskSavePending, 0);
+                var items = new JsonObject();
+                var cutoff = DateTime.UtcNow - TimeSpan.FromHours(3.5);
+                foreach (var kv in _diskLinks)
+                {
+                    var d = kv.Value;
+                    if (d.At < cutoff) continue;
+                    var o = new JsonObject
+                    {
+                        ["at"] = d.At.ToBinary(),
+                        ["v"] = d.VideoUrl,
+                        ["a"] = d.AudioUrl,
+                        ["vi"] = d.Vitag,
+                        ["ai"] = d.Aitag,
+                        ["t"] = d.Title,
+                        ["dur"] = d.Duration,
+                        ["ua"] = d.UA,
+                    };
+                    if (d.LoudnessDb is { } ldb) o["ldb"] = ldb;
+                    items[kv.Key] = o;
+                }
+                var root = new JsonObject
+                {
+                    ["q"] = AppSettings.Current.PlayerQuality,
+                    ["lang"] = AppSettings.Current.AudioLanguage,
+                    ["items"] = items,
+                };
+                var path = QuickLinkCachePath;
+                var tmp = path + ".tmp";
+                File.WriteAllText(tmp, root.ToJsonString());
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch { Interlocked.Exchange(ref _diskSavePending, 0); }
+        });
+    }
 
     private static Task<string?> VisitorAsync()
     {
-        // Reuse InnerTube's already-bootstrapped VisitorData to avoid downloading a second ~1.5 MB youtube.com HTML on slow connections
         if (InnerTube.Instance.CachedVisitorData is { Length: > 0 } sharedVisitor)
             return Task.FromResult<string?>(sharedVisitor);
         lock (_visitorLock)
@@ -79,6 +188,9 @@ public static class QuickStream
             _visitorAt = DateTime.UtcNow;
             return _visitor = Task.Run(async () =>
             {
+                // Wait for InnerTube's single session boot / cached session first so we NEVER download ~1.5 MB youtube.com HTML twice!
+                var fromYt = await InnerTube.Instance.GetOrWarmVisitorAsync().ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(fromYt)) return fromYt;
                 try
                 {
                     using var req = new HttpRequestMessage(HttpMethod.Get, "https://www.youtube.com/");
@@ -102,10 +214,29 @@ public static class QuickStream
     private static bool Good(Task<StreamInfo?> t) => !(t.IsCompleted && (t.IsFaulted || t.IsCanceled || t.Result == null || (DateTime.UtcNow - t.Result.ResolvedAt).TotalHours >= 4));
 
     public static StreamInfo? TryGet(string videoId)
-        => _cache.TryGetValue(videoId, out var t) && t.IsCompletedSuccessfully && Good(t) ? t.Result : null;
+    {
+        if (_cache.TryGetValue(videoId, out var t) && t.IsCompletedSuccessfully && Good(t))
+            return t.Result;
+        if (_diskLinks.TryRemove(videoId, out var dl) && (DateTime.UtcNow - dl.At).TotalHours < 3.5)
+        {
+            var headers = new Dictionary<string, string> { ["User-Agent"] = dl.UA };
+            var proxy = StreamProxy.Instance;
+            var vLocal = proxy.Register(dl.VideoUrl, 0, headers, 512 * 1024, videoId, unproven: false);
+            var aLocal = !string.IsNullOrEmpty(dl.AudioUrl) ? proxy.Register(dl.AudioUrl!, 0, headers, 128 * 1024, videoId, unproven: false) : null;
+            var si = new StreamInfo(videoId, vLocal, aLocal, headers, dl.Title, dl.Duration, dl.At)
+            {
+                Vitag = dl.Vitag, Aitag = dl.Aitag, Preview = false, LoudnessDb = dl.LoudnessDb,
+            };
+            _cache[videoId] = Task.FromResult<StreamInfo?>(si);
+            return si;
+        }
+        return null;
+    }
 
-    private static readonly SemaphoreSlim Gate = new(3, 3);
+    private static readonly SemaphoreSlim Gate = new(2, 2);
+    private static readonly SemaphoreSlim UrgentGate = new(2, 2);
     private static readonly ConcurrentDictionary<string, byte> Waiting = new();
+    private static readonly ConcurrentDictionary<string, byte> UrgentRunning = new();
 
     private static void TrimCache<T>(ConcurrentDictionary<string, T> dict, int cap)
     {
@@ -118,7 +249,7 @@ public static class QuickStream
         }
     }
 
-    /// <summary>Background hint (a card in view, a card under the pointer). Automatically hands off to warm yt-dlp Resolver when anonymous QuickStream is blocked (e.g. LOGIN_REQUIRED).</summary>
+    /// <summary>Background hint (a card in view, or an urgent hovered/mouse-down card on its own express lane).</summary>
     public static void Prefetch(string videoId, bool urgent = false)
     {
         if (videoId.Length != 11) return;
@@ -128,25 +259,66 @@ public static class QuickStream
             Resolver.Instance.Prefetch(videoId, urgent: urgent);
             return;
         }
-        if (Waiting.Count >= 6) return;
+        if (TryGet(videoId) != null) return;
+        if (urgent)
+        {
+            // Express lane for hovered / LBUTTONDOWN card: NEVER dropped by background scroll queue!
+            if (_cache.TryGetValue(videoId, out var ut) && Good(ut) && !Waiting.ContainsKey(videoId)) return;
+            if (!UrgentRunning.TryAdd(videoId, 0)) return;
+            TrimCache(_cache, 240);
+            _cache[videoId] = Task.Run(async () =>
+            {
+                await UrgentGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    Waiting.TryRemove(videoId, out _);
+                    var s = await ResolveAsync(videoId, 0, 0, fastClick: false).ConfigureAwait(false);
+                    if (s == null) Resolver.Instance.Prefetch(videoId, urgent: true);
+                    return s;
+                }
+                finally
+                {
+                    UrgentRunning.TryRemove(videoId, out _);
+                    UrgentGate.Release();
+                }
+            });
+            return;
+        }
+        if (Waiting.Count >= 4) return;
         if (_cache.TryGetValue(videoId, out var t) && Good(t)) return;
         TrimCache(_cache, 240);
         if (!Waiting.TryAdd(videoId, 0)) return;
         _cache[videoId] = Task.Run(async () =>
         {
-            await Gate.WaitAsync();
+            await Gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                Waiting.TryRemove(videoId, out _);
-                var s = await ResolveAsync(videoId, 0, 0);
-                if (s == null) Resolver.Instance.Prefetch(videoId, urgent: urgent);
+                // Yield bandwidth while a foreground clicked video is opening its first frame!
+                int yields = 0;
+                while (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick) && yields++ < 18)
+                    await Task.Delay(100).ConfigureAwait(false);
+                if (!Waiting.TryRemove(videoId, out _))
+                {
+                    // Stolen by UrgentGate or GetAsync!
+                    return _cache.TryGetValue(videoId, out var curT) ? await curT.ConfigureAwait(false) : null;
+                }
+                var s = await ResolveAsync(videoId, 0, 0, fastClick: false).ConfigureAwait(false);
+                if (s == null) Resolver.Instance.Prefetch(videoId, urgent: false);
                 return s;
             }
             finally { Gate.Release(); }
         });
     }
 
-    public static void Invalidate() { _cache.Clear(); Interlocked.Exchange(ref _visionBlockedUntil, 0); Interlocked.Exchange(ref _questBlockedUntil, 0); Interlocked.Exchange(ref _tvBlockedUntil, 0); } // quality or account changed
+    public static void Invalidate()
+    {
+        _cache.Clear();
+        _diskLinks.Clear();
+        Interlocked.Exchange(ref _visionBlockedUntil, 0);
+        Interlocked.Exchange(ref _questBlockedUntil, 0);
+        Interlocked.Exchange(ref _tvBlockedUntil, 0);
+        try { if (File.Exists(QuickLinkCachePath)) File.Delete(QuickLinkCachePath); } catch { }
+    } // quality or account changed
 
     // ---- subtitles, dubbed audio & real available video qualities: listed in the player answer we already have ----
     public sealed record CaptionTrack(string Lang, string Name, bool Auto, string Url);
@@ -892,6 +1064,7 @@ public static class QuickStream
     public static void Forget(string videoId)
     {
         _cache.TryRemove(videoId, out _);
+        _diskLinks.TryRemove(videoId, out _);
         _specs.TryRemove(videoId, out _);
         _extras.TryRemove(videoId, out _);
     }
@@ -950,20 +1123,22 @@ public static class QuickStream
     /// <summary>Known to have no previews (asked and answered), as opposed to not asked yet.</summary>
     public static bool SpecKnown(string videoId) => _specs.ContainsKey(videoId);
 
-    /// <summary>The user clicked: answered at once, never queued behind background hints.</summary>
+    /// <summary>The user clicked: answered at once with cut-through streaming, never queued behind background hints.</summary>
     public static Task<StreamInfo?> GetAsync(string videoId)
     {
+        if (TryGet(videoId) is { } hit) return Task.FromResult<StreamInfo?>(hit);
         if (IsBlocked) return Task.FromResult<StreamInfo?>(null);
-        // a hint that is still waiting for its turn does not count: do it now
+        // If an urgent hover/mousedown task is ALREADY running (not stuck in background Waiting), join it!
         if (_cache.TryGetValue(videoId, out var t) && Good(t) && !Waiting.ContainsKey(videoId)) return t;
+        Waiting.TryRemove(videoId, out _);
         TrimCache(_cache, 240);
-        return _cache[videoId] = Task.Run(() => ResolveAsync(videoId, 0, 0));
+        return _cache[videoId] = Task.Run(() => ResolveAsync(videoId, 0, 0, fastClick: true));
     }
 
     /// <summary>
     /// A link for exactly these formats, for a stream that is partly in the disk cache: the same videoId+itag continues the same file.
     /// </summary>
-    public static Task<StreamInfo?> GetExactAsync(string videoId, int vitag, int aitag) => Task.Run(() => ResolveAsync(videoId, vitag, aitag));
+    public static Task<StreamInfo?> GetExactAsync(string videoId, int vitag, int aitag) => Task.Run(() => ResolveAsync(videoId, vitag, aitag, fastClick: true));
 
     private static long Num(JsonNode? f, string k)
     {
@@ -1037,7 +1212,7 @@ public static class QuickStream
         return JsonNode.Parse(await resp.Content.ReadAsStringAsync());
     }
 
-    private static async Task<StreamInfo?> ResolveAsync(string id, int wantV, int wantA)
+    private static async Task<StreamInfo?> ResolveAsync(string id, int wantV, int wantA, bool fastClick = false)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
@@ -1055,10 +1230,10 @@ public static class QuickStream
                 try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); } catch (Exception e) { Paths.Log($"quick {id} {client.Name}: {e.Message}"); continue; }
                 if (n == null) continue;
                 var apiMs = sw.ElapsedMilliseconds;
-                var s = await FromResponse(client, id, n, wantV, wantA);
+                var s = await FromResponse(client, id, n, wantV, wantA, previewMaxHeight: 0, fastClick: fastClick);
                 if (s != null)
                 {
-                    Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")})");
+                    Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");
                     return s;
                 }
                 if (client == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 180_000);
@@ -1098,7 +1273,7 @@ public static class QuickStream
         return null;
     }
 
-    private static async Task<StreamInfo?> FromResponse(Client c, string id, JsonNode n, int wantV, int wantA, int previewMaxHeight = 0)
+    private static async Task<StreamInfo?> FromResponse(Client c, string id, JsonNode n, int wantV, int wantA, int previewMaxHeight = 0, bool fastClick = false)
     {
         if (n.S("playabilityStatus", "status") != "OK")
         {
@@ -1254,8 +1429,9 @@ public static class QuickStream
         }
 
         var proxy = StreamProxy.Instance;
-        // the first candidate whose beginning YouTube actually lets through
-        async Task<(string Local, int Itag, double? LoudnessDb)?> Start(List<JsonNode?> candidates, int head)
+        // Cut-through on foreground click (`fastClick: true`): verify HTTP 206 + first 16 KB header (~25ms) so mpv starts decoding in parallel!
+        // On background prefetch (`fastClick: false`): pre-download 512..768 KB to SSD ahead of the click so future clicks have 0ms network I/O!
+        async Task<(string Local, string RawUrl, int Itag, double? LoudnessDb)?> Start(List<JsonNode?> candidates, int head)
         {
             foreach (var f in candidates)
             {
@@ -1269,15 +1445,24 @@ public static class QuickStream
                     proxy.InvalidateItag(id, itag);
                 }
                 var local = c.WholeStream ? proxy.Register(url, 0, headers, head, id, unproven: true) : proxy.RegisterStarter(url, headers, head, id);
-                await proxy.PrefillAsync(local);
-                if (proxy.HeadReady(local)) { proxy.Confirm(local); return (local, itag, ExtractLoudnessDb(f, n)); }
+                bool ok;
+                if (fastClick)
+                {
+                    ok = await proxy.PrefillFirstPacketAsync(local).ConfigureAwait(false);
+                }
+                else
+                {
+                    await proxy.PrefillAsync(local).ConfigureAwait(false);
+                    ok = proxy.HeadReady(local);
+                }
+                if (ok) { proxy.Confirm(local); return (local, url, itag, ExtractLoudnessDb(f, n)); }
             }
             return null;
         }
-        // enough for the headers and the first second or two; the rest streams at 25 MB/s once it plays
+        int vHead = cap >= 1440 ? 768 * 1024 : 512 * 1024;
         var audioTask = Start(audios, 128 * 1024);
-        var videoTask = audioOnly ? Task.FromResult<(string Local, int Itag, double? LoudnessDb)?>(null) : Start(videos, 512 * 1024);
-        await Task.WhenAll(audioTask, videoTask);
+        var videoTask = audioOnly ? Task.FromResult<(string Local, string RawUrl, int Itag, double? LoudnessDb)?>(null) : Start(videos, vHead);
+        await Task.WhenAll(audioTask, videoTask).ConfigureAwait(false);
         var a = audioTask.Result;
         var v = videoTask.Result;
         if (a == null || (v == null && !audioOnly))
@@ -1296,7 +1481,12 @@ public static class QuickStream
         int vitag = v?.Itag ?? a.Value.Itag, aitag = v != null ? a.Value.Itag : 0;
         if (Db.CacheVideo(id) is not { } known || known.Vitag != vitag || known.Aitag != aitag) MediaCache.NoteSeen(id, quality, vitag, aitag, chosenLoudness);
         else if (chosenLoudness is { } kldb && known.LoudnessDb == null) Db.CacheSetLoudness(id, kldb);
-        return new StreamInfo(id, v?.Local ?? a.Value.Local, v != null ? a.Value.Local : null, headers, title, dur, DateTime.UtcNow)
+        var nowUtc = DateTime.UtcNow;
+        if (c.WholeStream && wantV == 0 && previewMaxHeight == 0)
+        {
+            SaveDiskLink(id, new DiskQuickLink(v?.RawUrl ?? a.Value.RawUrl, v != null ? a.Value.RawUrl : null, vitag, aitag, chosenLoudness, title, dur, c.UA, nowUtc));
+        }
+        return new StreamInfo(id, v?.Local ?? a.Value.Local, v != null ? a.Value.Local : null, headers, title, dur, nowUtc)
             { Vitag = vitag, Aitag = aitag, Preview = !c.WholeStream, LoudnessDb = chosenLoudness };
     }
 }

@@ -1369,9 +1369,10 @@ public static class Shell
             };
             GameMode.Start();
         }
-        ImpulseBank.PrewarmAllAsync();
+        if (AppSettings.Current.AudioFxEnabled && AppSettings.Current.FxReverb > 0)
+            ImpulseBank.PrewarmAllAsync();
         MediaCache.IsActive = BgPlayers.HasVideo;
-        ThreadPool.SetMinThreads(4, 2);
+        ThreadPool.SetMinThreads(8, 4);
         _search = new Edit(L.T("Поиск или ссылка YouTube…", "Search or YouTube link…")) { Bg = () => Th.Card };
         _search.Enter = () => Submit(_search.Text);
         _search.Changed = OnSearchChanged;
@@ -1385,7 +1386,7 @@ public static class Shell
         };
         Suggest.Chosen = s => { _search.Text = s; Submit(s); };
 
-        Downloader.Instance.Init();
+        Downloader.Instance.InitAsync();
         _userMuted = App.Mute;
         P.FullscreenChanged += SetFullscreen;
         P.PlaybackStarted += () => { CompleteIncomingBgHandoff(); VideoReady = true; PushPlayerState(); Themes.PumpLiveVideoSample(); App.Invalidate(); };
@@ -1497,23 +1498,26 @@ public static class Shell
         }
         catch { }
 
-        // warm everything the first click needs while the window appears
-        _ = Task.Run(Db.Warm);
+        // warm only what Frame #1 + the first video click need immediately; defer maintenance storms to idle (+6..12s)
+        _ = Task.Run(() => { Db.Warm(); App.Post(App.Invalidate); });
         _ = Task.Run(() => InnerTube.Instance.WarmAsync());
-        _ = Task.Run(Resolver.ProvisionAsync);
-        _ = Task.Run(Images.CleanDisk);
         _ = Task.Run(QuickStream.Warm);
-        _ = Task.Run(MediaCache.Enforce);
-        BgPlayers.PrewarmStandby();
         P.FileLoaded += () =>
         {
+            BgPlayers.PrewarmStandby();
             Storyboard.Forget();
             if (T.Current?.VideoId is { Length: 11 } loadedVid) Storyboard.Prewarm(loadedVid);
             if (P.Paused || P.HasActiveVideo) { VideoReady = true; PushPlayerState(); App.Invalidate(); }
             Themes.SyncAdaptiveFromOpenVideo();
             if (P.Paused) CompleteIncomingBgHandoff();
         };
-        _ = Task.Run(YtDlp.UpdateIfStaleAsync);
+        if (!App.Test)
+        {
+            App.After(6000, () => _ = Task.Run(Images.CleanDisk));
+            App.After(7500, () => _ = Task.Run(MediaCache.Enforce));
+            App.After(9000, () => _ = Task.Run(Resolver.ProvisionAsync));
+            App.After(12000, () => _ = Task.Run(YtDlp.UpdateIfStaleAsync));
+        }
         _cookieStamp = CookieStamp();
         _wasLoggedIn = CookieStore.IsLoggedIn;
         AccountMenu.LoadCached();
@@ -1569,6 +1573,43 @@ public static class Shell
                 case "--page": OpenRoot(v); break;
                 case "--test-click": _testClickAt = Environment.TickCount64 + double.Parse(v, System.Globalization.CultureInfo.InvariantCulture) * 1000; break;
                 case "--test-next": _testNextAt = Environment.TickCount64 + double.Parse(v, System.Globalization.CultureInfo.InvariantCulture) * 1000; break;
+                case "--bench-video" when App.Test:
+                {
+                    var bVid = v;
+                    // Benchmark 1) 100% cold uncached cut-through start, 2) warm hovered/prefetched click, 3) SSD MediaCache click!
+                    App.After(650, () =>
+                    {
+                        T.Stop();
+                        MediaCache.Drop(bVid);
+                        OpenVideo(new VideoItem { VideoId = bVid, Title = "Bench Cold" }, "bench-cold");
+                    });
+                    App.After(3600, () =>
+                    {
+                        T.Stop();
+                        OpenRoot("home");
+                        QuickStream.Forget(bVid);
+                        Resolver.Instance.Forget(bVid);
+                        QuickStream.Prefetch(bVid, urgent: true);
+                    });
+                    App.After(5200, () =>
+                    {
+                        OpenVideo(new VideoItem { VideoId = bVid, Title = "Bench Prefetched" }, "bench-warm");
+                    });
+                    App.After(6500, () =>
+                    {
+                        T.Stop();
+                        OpenRoot("home");
+                        QuickStream.Forget(bVid);
+                        Resolver.Instance.Forget(bVid);
+                        Db.Flush();
+                    });
+                    App.After(7000, () =>
+                    {
+                        OpenVideo(new VideoItem { VideoId = bVid, Title = "Bench SSD Cache" }, "bench-cache");
+                    });
+                    App.After(8300, () => W.PostQuitMessage(0));
+                    break;
+                }
             }
         }
         if (App.Bench) _benchStep = 0;
@@ -1583,7 +1624,10 @@ public static class Shell
             OpenInNewTab("root", "downloads", "");
         }
         if (LinkRouter.StartupUrl is { Length: > 0 } startUrl)
-            App.After(140, () => HandleDropped(startUrl, newTab: false, backgroundTab: false));
+        {
+            _ = WarmPlayer();
+            App.Post(() => HandleDropped(startUrl, newTab: false, backgroundTab: false));
+        }
     }
 
     private static DateTime CookieStamp() => File.Exists(Paths.Cookies) ? File.GetLastWriteTimeUtc(Paths.Cookies) : default;

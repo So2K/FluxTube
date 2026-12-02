@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Мгновенный запуск окна и сверхбыстрое открытие видео",
+            "Окно и превью главной ленты открываются с первого кадра без задержек, плеер прогревается в фоне заранее, а потоковый cut-through старт и кэш ссылок запускают ролики за доли секунды сразу при клике.",
+            "Instant App Launch & Sub-Frame Video Start",
+            "Window and cached Home thumbnails render on Frame #1, the player pre-warms in the background, and cut-through streaming + persistent link caching start videos almost instantaneously on click."),
+        new(
             "Игровой режим (0% GPU в играх) и быстрые настройки",
             "FluxTube сам замечает, когда вы зашли в игру (Steam, Epic, Riot, Roblox, Minecraft и любые полноэкранные игры), снижает нагрузку на видеокарту до ~0% и оставляет чистый звук. Тема «Адаптивная (видео)» с глубоким чёрным и iOS-сглаживание теперь включены по умолчанию.",
             "Auto Game Mode (0% GPU) & Fast Defaults",

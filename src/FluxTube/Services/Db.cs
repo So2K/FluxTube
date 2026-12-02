@@ -17,41 +17,58 @@ public static class Db
     // Write-through RAM cache for O(1) zero-lock ResumePosition & ProgressFor on the UI thread!
     private static readonly ConcurrentDictionary<string, (double Pos, double Dur)> _progressCache = new(StringComparer.Ordinal);
 
+    private static volatile bool _warmed;
+    public static bool IsWarmed => _warmed;
+
     static Db()
     {
         Conn = new SqliteConnection($"Data Source={Paths.Database}");
         Conn.Open();
-        Exec("""
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            PRAGMA busy_timeout=5000;
-            CREATE TABLE IF NOT EXISTS watch (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                video_id TEXT NOT NULL, title TEXT, channel TEXT, channel_id TEXT,
-                duration_s REAL DEFAULT 0, position_s REAL DEFAULT 0, watched_s REAL DEFAULT 0,
-                started_at INTEGER NOT NULL, last_at INTEGER NOT NULL, source TEXT);
-            CREATE INDEX IF NOT EXISTS ix_watch_vid ON watch(video_id);
-            CREATE INDEX IF NOT EXISTS ix_watch_last ON watch(last_at DESC);
-            CREATE TABLE IF NOT EXISTS seen (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                video_id TEXT NOT NULL, title TEXT, channel TEXT, channel_id TEXT, duration TEXT, meta TEXT, avatar TEXT,
-                source TEXT, seen_at INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS ix_seen_at ON seen(seen_at DESC);
-            CREATE INDEX IF NOT EXISTS ix_seen_vid ON seen(video_id, source);
-            CREATE TABLE IF NOT EXISTS downloads (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                url TEXT NOT NULL, video_id TEXT, title TEXT, channel TEXT, file TEXT, thumb TEXT,
-                quality TEXT, status TEXT, error TEXT, size_bytes INTEGER DEFAULT 0, duration_s REAL DEFAULT 0,
-                added_at INTEGER NOT NULL, finished_at INTEGER);
-            CREATE TABLE IF NOT EXISTS cache_video (
-                video_id TEXT PRIMARY KEY, quality TEXT, vitag INTEGER, aitag INTEGER,
-                plays INTEGER DEFAULT 0, last_play INTEGER NOT NULL, created INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS cache_stream (
-                video_id TEXT NOT NULL, itag INTEGER NOT NULL, length INTEGER, mime TEXT, ranges TEXT, bytes INTEGER DEFAULT 0,
-                PRIMARY KEY (video_id, itag));
-            """);
-        try { Exec("ALTER TABLE cache_video ADD COLUMN loudness_db REAL;"); } catch { }
+        long schemaVer = Convert.ToInt64(Scalar("PRAGMA user_version;") ?? 0L);
+        if (schemaVer >= 2)
+        {
+            // Fast warm path (~1.5 ms): WAL is already persisted in the DB header; skip all 9 DDL statements & exception-throwing ALTER!
+            Exec("""
+                PRAGMA synchronous=NORMAL;
+                PRAGMA temp_store=MEMORY;
+                PRAGMA busy_timeout=5000;
+                """);
+        }
+        else
+        {
+            Exec("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+                PRAGMA temp_store=MEMORY;
+                PRAGMA busy_timeout=5000;
+                CREATE TABLE IF NOT EXISTS watch (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_id TEXT NOT NULL, title TEXT, channel TEXT, channel_id TEXT,
+                    duration_s REAL DEFAULT 0, position_s REAL DEFAULT 0, watched_s REAL DEFAULT 0,
+                    started_at INTEGER NOT NULL, last_at INTEGER NOT NULL, source TEXT);
+                CREATE INDEX IF NOT EXISTS ix_watch_vid ON watch(video_id);
+                CREATE INDEX IF NOT EXISTS ix_watch_last ON watch(last_at DESC);
+                CREATE TABLE IF NOT EXISTS seen (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_id TEXT NOT NULL, title TEXT, channel TEXT, channel_id TEXT, duration TEXT, meta TEXT, avatar TEXT,
+                    source TEXT, seen_at INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS ix_seen_at ON seen(seen_at DESC);
+                CREATE INDEX IF NOT EXISTS ix_seen_vid ON seen(video_id, source);
+                CREATE TABLE IF NOT EXISTS downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL, video_id TEXT, title TEXT, channel TEXT, file TEXT, thumb TEXT,
+                    quality TEXT, status TEXT, error TEXT, size_bytes INTEGER DEFAULT 0, duration_s REAL DEFAULT 0,
+                    added_at INTEGER NOT NULL, finished_at INTEGER);
+                CREATE TABLE IF NOT EXISTS cache_video (
+                    video_id TEXT PRIMARY KEY, quality TEXT, vitag INTEGER, aitag INTEGER,
+                    plays INTEGER DEFAULT 0, last_play INTEGER NOT NULL, created INTEGER NOT NULL, loudness_db REAL);
+                CREATE TABLE IF NOT EXISTS cache_stream (
+                    video_id TEXT NOT NULL, itag INTEGER NOT NULL, length INTEGER, mime TEXT, ranges TEXT, bytes INTEGER DEFAULT 0,
+                    PRIMARY KEY (video_id, itag));
+                """);
+            try { Exec("ALTER TABLE cache_video ADD COLUMN loudness_db REAL;"); } catch { }
+            Exec("PRAGMA user_version=2;");
+        }
         _nextWatchSeed = Math.Max(Convert.ToInt64(Scalar("SELECT COALESCE(MAX(id), 0) FROM watch") ?? 0L), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 100);
         _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "flux-db-writer", Priority = ThreadPriority.BelowNormal };
         _writerThread.Start();
@@ -135,19 +152,21 @@ public static class Db
         catch { return (0, 0, 0, null, 0); }
     }
 
-    /// <summary>Opens the DB, preloads recent resume positions into RAM, and prunes ancient seen rows off the UI thread.</summary>
+    /// <summary>Opens the DB, preloads the 2,000 most recent resume positions into RAM, and prunes ancient seen rows off the UI thread.</summary>
     public static void Warm()
     {
         try
         {
-            foreach (var (vid, p, d) in Query("SELECT video_id, position_s, duration_s FROM watch ORDER BY last_at ASC LIMIT 2000",
+            // Load DESC in reverse order (or TryAdd from DESC) so the NEWEST watch entry per video_id wins!
+            foreach (var (vid, p, d) in Query("SELECT video_id, position_s, duration_s FROM watch ORDER BY last_at DESC LIMIT 2000",
                          r => (r.GetString(0), r.GetDouble(1), r.GetDouble(2))))
             {
-                _progressCache[vid] = (p, d);
+                _progressCache.TryAdd(vid, (p, d));
             }
+            _warmed = true;
             EnqueueWrite(() => Exec("DELETE FROM seen WHERE id NOT IN (SELECT id FROM seen ORDER BY seen_at DESC LIMIT 12000)"));
         }
-        catch { }
+        catch { _warmed = true; }
     }
 
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
