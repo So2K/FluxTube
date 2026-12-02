@@ -118,10 +118,18 @@ public static unsafe class AudioAnalyzer
     public static ReadOnlySpan<float> Peaks => _peakBands;
     public static ReadOnlySpan<float> Wave => _smoothWave;
 
+    private static float EffectiveAudibleVolume()
+    {
+        var mpv = MpvPlayer.Instance;
+        float mainVol = (mpv.HasMedia && !mpv.Paused && !mpv.Muted) ? (float)mpv.Volume : 0f;
+        int bgVol = BgPlayers.MaxAudibleVolume();
+        return MathF.Max(mainVol, bgVol);
+    }
+
     private static bool IsPlayingAudio()
     {
         var p = MpvPlayer.Instance;
-        return (p.HasMedia && !p.Paused && !p.Muted) || BgPlayers.ActiveCount > 0;
+        return (p.HasMedia && !p.Paused && !p.Muted) || BgPlayers.MaxAudibleVolume() > 0;
     }
 
     /// <summary>Called only by visible UI panels that want live spectrum/wave data this frame.</summary>
@@ -316,7 +324,7 @@ public static unsafe class AudioAnalyzer
 
             // Player volume gently scales physical shake feel (capped at 100% so 150% boost never goes crazy!)
             var mpv = MpvPlayer.Instance;
-            float volPct = mpv.Muted ? 0f : Math.Clamp((float)mpv.Volume, 0f, 100f);
+            float volPct = Math.Clamp(EffectiveAudibleVolume(), 0f, 100f);
             float volCurve = volPct <= 0.5f ? 0f : Math.Clamp(0.26f + MathF.Pow(volPct / 100f, 0.72f) * 0.74f, 0f, 1.0f);
             float combined = playing
                 ? Math.Clamp((0.20f + 1.10f * MathF.Pow(_loudness, 1.25f)) * (0.58f + 0.52f * _trackDynamics) * volCurve, 0f, 1.45f)
@@ -975,7 +983,9 @@ public static unsafe class AudioAnalyzer
                                 }
                                 bool silent = (flags & 0x2) != 0 || data == null;
                                 // Compensate player volume for spectrum visibility while also tracking true raw, track RMS & stereo L/R pan!
-                                float volGain = Math.Clamp(100f / MathF.Max(14f, (float)MpvPlayer.Instance.Volume), 0.72f, 4.2f);
+                                float effVol = EffectiveAudibleVolume();
+                                if (effVol <= 0.5f) effVol = (float)MpvPlayer.Instance.Volume;
+                                float volGain = Math.Clamp(100f / MathF.Max(14f, effVol), 0.72f, 4.2f);
                                 float sumSqComp = 0f, sumSqRaw = 0f, sumSqL = 0f, sumSqR = 0f;
                                 uint rmsCount = 0;
                                 if (silent)

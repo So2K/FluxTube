@@ -193,6 +193,19 @@ public sealed class PlaybackTracker
             IsPreview = false;
             MediaCache.Pinned = null;
             _p.Load(local!.File!, v.VideoId, start, startPaused);
+            var dlId = v.VideoId;
+            if (dlId.Length == 11 && QuickStream.LoudnessOf(dlId) == null && Db.CacheVideo(dlId)?.LoudnessDb == null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    var ldb = await QuickStream.EnsureLoudnessAsync(dlId).ConfigureAwait(false);
+                    if (ldb is { } val)
+                    {
+                        Db.CacheSetLoudness(dlId, val);
+                        UiThread.Post(() => { if (gen == _gen) _p.UpdateContentLoudness(dlId, val); });
+                    }
+                });
+            }
         }
         else
         {

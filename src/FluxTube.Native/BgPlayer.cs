@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using FluxTube.Player;
@@ -7,20 +8,114 @@ using static FluxTube.Player.MpvNative;
 
 namespace FluxTube;
 
+public readonly record struct BgHandoffHint(string? DirectAudioUrl, double? LoudnessDb, bool IsLossless);
+
 /// <summary>
 /// Lightweight audio-only libmpv instances for background tabs so up to 4 videos can play
 /// simultaneously, be paused/muted/volume-adjusted smoothly directly from the tab strip,
-/// and seamlessly hand off their exact playback position when switching back to the main player.
+/// and seamlessly hand off their exact playback position &amp; 0.00 dB gain when switching tabs.
 /// </summary>
 public static class BgPlayers
 {
     private const int MaxInstances = 4;
+
+    private static IntPtr _standbyCtx;
+    private static int _standbyWarming;
+    private static volatile bool _shuttingDown;
+
+    private static IntPtr CreateConfiguredContext()
+    {
+        var ctx = mpv_create();
+        if (ctx == IntPtr.Zero) return IntPtr.Zero;
+        try
+        {
+            mpv_set_option_string(ctx, "vid", "no");
+            mpv_set_option_string(ctx, "vo", "null");
+            mpv_set_option_string(ctx, "idle", "yes");
+            mpv_set_option_string(ctx, "keep-open", "yes");
+            mpv_set_option_string(ctx, "osc", "no");
+            mpv_set_option_string(ctx, "osd-bar", "no");
+            mpv_set_option_string(ctx, "cache", "yes");
+            mpv_set_option_string(ctx, "demuxer-max-bytes", "4MiB");
+            mpv_set_option_string(ctx, "demuxer-max-back-bytes", "1MiB");
+            mpv_set_option_string(ctx, "demuxer-seekable-cache", "no");
+            mpv_set_option_string(ctx, "cache-pause-initial", "no");
+            mpv_set_option_string(ctx, "network-timeout", "15");
+            mpv_set_option_string(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
+            mpv_set_option_string(ctx, "ad-lavc-threads", "1");
+            MpvPlayer.ApplyCoreAudioOptions(ctx);
+            mpv_set_option_string(ctx, "ytdl", "yes");
+            mpv_set_option_string(ctx, "ytdl-format", "ba/b");
+            mpv_set_option_string(ctx, "script-opts", "ytdl_hook-ytdl_path=" + Paths.YtDlp.Replace('\\', '/'));
+            foreach (var kv in YtDlp.CommonRawOptions(forPlayer: true))
+                mpv_set_option_string(ctx, "ytdl-raw-options-append", kv);
+
+            if (mpv_initialize(ctx) < 0)
+            {
+                mpv_terminate_destroy(ctx);
+                return IntPtr.Zero;
+            }
+            return ctx;
+        }
+        catch
+        {
+            try { mpv_terminate_destroy(ctx); } catch { }
+            return IntPtr.Zero;
+        }
+    }
+
+    /// <summary>Pre-warms one idle audio-only WASAPI mpv context in the background so tab handoffs skip ~45ms cold init.</summary>
+    public static void PrewarmStandby()
+    {
+        if (_shuttingDown || Volatile.Read(ref _standbyCtx) != IntPtr.Zero) return;
+        if (Interlocked.CompareExchange(ref _standbyWarming, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                if (_shuttingDown || Volatile.Read(ref _standbyCtx) != IntPtr.Zero) return;
+                var ctx = CreateConfiguredContext();
+                if (ctx == IntPtr.Zero) return;
+                if (_shuttingDown || Interlocked.CompareExchange(ref _standbyCtx, ctx, IntPtr.Zero) != IntPtr.Zero)
+                    mpv_terminate_destroy(ctx);
+            }
+            finally
+            {
+                Volatile.Write(ref _standbyWarming, 0);
+            }
+        });
+    }
+
+    private static IntPtr AcquireContext()
+    {
+        var ctx = Interlocked.Exchange(ref _standbyCtx, IntPtr.Zero);
+        if (ctx != IntPtr.Zero)
+        {
+            PrewarmStandby();
+            return ctx;
+        }
+        ctx = CreateConfiguredContext();
+        PrewarmStandby();
+        return ctx;
+    }
+
+    private static bool IsLosslessPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".flac", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".wav", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".alac", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ape", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".wv", StringComparison.OrdinalIgnoreCase);
+    }
 
     private sealed class Instance : IDisposable
     {
         public readonly string VideoId;
         public readonly string Key;
         public readonly long CreatedAt = Environment.TickCount64;
+        public readonly TaskCompletionSource<bool> ReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _stateLock = new();
         private IntPtr _ctx;
         private Thread? _thread;
@@ -32,6 +127,8 @@ public static class BgPlayers
         private int _volRampGen;
         private double _timePos;
         private double _duration;
+        private double? _loudnessDb;
+        private bool _isLossless;
 
         public volatile bool Paused;
         public volatile bool Muted;
@@ -52,65 +149,42 @@ public static class BgPlayers
 
         public double TimePos => Volatile.Read(ref _timePos);
         public double Duration => Volatile.Read(ref _duration);
+        public IntPtr RawHandle => Volatile.Read(ref _ctx);
 
         /// <summary>Zero-lock, zero-IPC cached live position (updated continuously by mpv's event thread).</summary>
         public double LivePos() => Volatile.Read(ref _timePos);
 
-        public void Start(string? localFile, StreamInfo? stream, string fallbackUrl, double startSeconds)
+        public void Start(string? localFile, StreamInfo? stream, string fallbackUrl, double startSeconds, bool isLossless = false, double? loudnessOverride = null)
         {
-            if (_disposed) return;
-            var ctx = mpv_create();
-            if (ctx == IntPtr.Zero) return;
+            if (_disposed) { ReadyTcs.TrySetResult(false); return; }
+            var ctx = AcquireContext();
+            if (ctx == IntPtr.Zero) { ReadyTcs.TrySetResult(false); return; }
             try
             {
-                Opt(ctx, "vid", "no");
-                Opt(ctx, "vo", "null");
-                Opt(ctx, "idle", "yes");
-                Opt(ctx, "keep-open", "yes");
-                Opt(ctx, "osc", "no");
-                Opt(ctx, "osd-bar", "no");
-                Opt(ctx, "cache", "yes");
-                Opt(ctx, "demuxer-max-bytes", "4MiB");
-                Opt(ctx, "demuxer-max-back-bytes", "1MiB");
-                Opt(ctx, "demuxer-seekable-cache", "no");
-                Opt(ctx, "cache-pause-initial", "no");
-                Opt(ctx, "network-timeout", "15");
-                Opt(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
-                Opt(ctx, "ad-lavc-threads", "1");
-                MpvPlayer.ApplyCoreAudioOptions(ctx);
-
                 int vol;
                 bool muted, paused;
                 lock (_stateLock)
                 {
-                    if (_disposed) { mpv_terminate_destroy(ctx); return; }
+                    if (_disposed) { mpv_terminate_destroy(ctx); ReadyTcs.TrySetResult(false); return; }
                     vol = _wantVol >= 0 ? _wantVol : Volume;
                     Volume = vol;
                     muted = _wantMuted;
                     paused = _wantPaused;
+                    var resolvedLdb = loudnessOverride ?? stream?.LoudnessDb ?? MpvPlayer.ResolveLoadLoudnessDb(VideoId);
+                    _isLossless = isLossless || (resolvedLdb == null && IsLosslessPath(localFile));
+                    _loudnessDb = resolvedLdb;
                 }
-                double? ldb = stream?.LoudnessDb ?? QuickStream.LoudnessOf(VideoId) ?? Db.CacheVideo(VideoId)?.LoudnessDb;
-                double gainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(vol, ldb, isLossless: false, wasapiExclusive: false);
-                Opt(ctx, "volume", vol.ToString(CultureInfo.InvariantCulture));
-                Opt(ctx, "volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
-                if (muted) Opt(ctx, "mute", "yes");
+                double gainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(vol, _loudnessDb, _isLossless, wasapiExclusive: false);
+                SetProp(ctx, "volume", vol.ToString(CultureInfo.InvariantCulture));
+                SetProp(ctx, "volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
+                SetProp(ctx, "mute", muted ? "yes" : "no");
                 var s = AppSettings.Current;
-                var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode);
-                if (!string.IsNullOrEmpty(af)) Opt(ctx, "af", af);
-                Opt(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
-                if (s.AudioFxEnabled && MathF.Abs(s.FxSpeed - 1f) > 0.01f)
-                    Opt(ctx, "speed", s.FxSpeed.ToString("0.###", CultureInfo.InvariantCulture));
-                Opt(ctx, "ytdl", "yes");
-                Opt(ctx, "ytdl-format", "ba/b");
-                Opt(ctx, "script-opts", "ytdl_hook-ytdl_path=" + Paths.YtDlp.Replace('\\', '/'));
-                foreach (var kv in YtDlp.CommonRawOptions(forPlayer: true))
-                    Opt(ctx, "ytdl-raw-options-append", kv);
+                var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode || _isLossless);
+                SetProp(ctx, "af", af);
+                SetProp(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
+                SetProp(ctx, "speed", (s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0f).ToString("0.###", CultureInfo.InvariantCulture));
+                SetProp(ctx, "pause", paused ? "yes" : "no");
 
-                if (mpv_initialize(ctx) < 0)
-                {
-                    mpv_terminate_destroy(ctx);
-                    return;
-                }
                 mpv_observe_property(ctx, 1, "time-pos", Format.Double);
                 mpv_observe_property(ctx, 2, "duration", Format.Double);
                 mpv_observe_property(ctx, 3, "pause", Format.Flag);
@@ -121,6 +195,7 @@ public static class BgPlayers
                     if (_disposed)
                     {
                         mpv_terminate_destroy(ctx);
+                        ReadyTcs.TrySetResult(false);
                         return;
                     }
                     Volatile.Write(ref _ctx, ctx);
@@ -133,19 +208,19 @@ public static class BgPlayers
                 var effProxy = DpiBypass.GetEffectiveProxyForApp();
                 if (!string.IsNullOrEmpty(localFile))
                 {
-                    Opt(ctx, "http-proxy", "");
+                    SetProp(ctx, "http-proxy", "");
                     Cmd("loadfile", localFile, "replace", "-1", startOpt);
                 }
                 else if (stream != null)
                 {
                     var target = stream.Audio ?? stream.Video;
                     bool isLocalProxy = target.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
-                    Opt(ctx, "http-proxy", !isLocalProxy && !string.IsNullOrEmpty(effProxy) ? effProxy : "");
+                    SetProp(ctx, "http-proxy", !isLocalProxy && !string.IsNullOrEmpty(effProxy) ? effProxy : "");
                     Cmd("loadfile", target, "replace", "-1", startOpt);
                 }
                 else
                 {
-                    Opt(ctx, "http-proxy", !string.IsNullOrEmpty(effProxy) ? effProxy : "");
+                    SetProp(ctx, "http-proxy", !string.IsNullOrEmpty(effProxy) ? effProxy : "");
                     Cmd("loadfile", fallbackUrl, "replace", "-1", startOpt);
                 }
                 Cmd("set", "pause", paused ? "yes" : "no");
@@ -156,6 +231,7 @@ public static class BgPlayers
             }
             catch
             {
+                ReadyTcs.TrySetResult(false);
                 lock (_stateLock)
                 {
                     if (Volatile.Read(ref _ctx) == IntPtr.Zero)
@@ -165,22 +241,63 @@ public static class BgPlayers
             }
         }
 
+        public void UpdateLoudness(double loudnessDb)
+        {
+            double vol;
+            bool isLossless;
+            lock (_stateLock)
+            {
+                if (_disposed) return;
+                _loudnessDb = loudnessDb;
+                vol = Volume;
+                isLossless = _isLossless;
+                if (Volatile.Read(ref _ctx) == IntPtr.Zero) return;
+            }
+            double gainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(vol, loudnessDb, isLossless, wasapiExclusive: false);
+            Cmd("set", "volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
+        }
+
+        private void SyncVolumeGainCmd(double vol)
+        {
+            double? ldb;
+            bool isLossless;
+            lock (_stateLock)
+            {
+                ldb = _loudnessDb;
+                isLossless = _isLossless;
+            }
+            double gainDb = MpvPlayer.ComputeEffectiveVolumeGainDb(vol, ldb, isLossless, wasapiExclusive: false);
+            Cmd("set", "volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
+        }
+
         private void Loop()
         {
             while (!_disposed)
             {
                 var ctx = Volatile.Read(ref _ctx);
-                if (ctx == IntPtr.Zero) return;
+                if (ctx == IntPtr.Zero) { ReadyTcs.TrySetResult(false); return; }
                 var evPtr = mpv_wait_event(ctx, 0.5);
                 if (evPtr == IntPtr.Zero) continue;
                 var ev = Marshal.PtrToStructure<MpvEvent>(evPtr);
-                if (ev.event_id == EventId.Shutdown) return;
-                if (ev.event_id == EventId.FileLoaded) { _fileLoaded = true; continue; }
+                if (ev.event_id == EventId.Shutdown) { ReadyTcs.TrySetResult(false); return; }
+                if (ev.event_id == EventId.FileLoaded)
+                {
+                    _fileLoaded = true;
+                    if (Paused) ReadyTcs.TrySetResult(true);
+                    continue;
+                }
+                if (ev.event_id == EventId.PlaybackRestart)
+                {
+                    ReadyTcs.TrySetResult(true);
+                    App.WakeUi();
+                    continue;
+                }
                 if (ev.event_id == EventId.EndFile)
                 {
                     var ef = Marshal.PtrToStructure<MpvEventEndFile>(ev.data);
                     if (ef.reason == 4)
                     {
+                        ReadyTcs.TrySetResult(false);
                         var key = Key;
                         App.Post(() => Stop(key, saveToDb: false));
                         return;
@@ -211,9 +328,10 @@ public static class BgPlayers
                     }
                 }
             }
+            ReadyTcs.TrySetResult(false);
         }
 
-        private static void Opt(IntPtr ctx, string n, string v) => mpv_set_option_string(ctx, n, v);
+        private static void SetProp(IntPtr ctx, string n, string v) => mpv_set_property_string(ctx, n, v);
 
         public void Cmd(params string[] args)
         {
@@ -258,6 +376,18 @@ public static class BgPlayers
             Cmd("set", "pause", p ? "yes" : "no");
         }
 
+        public void SetMute(bool m)
+        {
+            lock (_stateLock)
+            {
+                _wantMuted = m;
+                Muted = m;
+                if (Volatile.Read(ref _ctx) == IntPtr.Zero) { App.WakeUi(); return; }
+            }
+            Cmd("set", "mute", m ? "yes" : "no");
+            App.WakeUi();
+        }
+
         public void ToggleMute()
         {
             bool next;
@@ -271,7 +401,7 @@ public static class BgPlayers
             Cmd("set", "mute", next ? "yes" : "no");
         }
 
-        public void SetVolumeSmooth(int target)
+        public void SetVolumeSmooth(int target, bool autoUnmute = true)
         {
             target = Math.Clamp(target, 0, MpvPlayer.MaxVolume);
             int start;
@@ -280,7 +410,7 @@ public static class BgPlayers
                 start = Volume;
                 _wantVol = target;
                 Volume = target;
-                if (target > 0 && Muted)
+                if (autoUnmute && target > 0 && Muted)
                 {
                     Muted = false;
                     _wantMuted = false;
@@ -292,7 +422,9 @@ public static class BgPlayers
             if (Math.Abs(delta) <= 2)
             {
                 Interlocked.Increment(ref _volRampGen);
+                if (delta > 0) SyncVolumeGainCmd(target);
                 Cmd("set", "volume", target.ToString(CultureInfo.InvariantCulture));
+                if (delta <= 0) SyncVolumeGainCmd(target);
                 App.WakeUi();
                 return;
             }
@@ -305,7 +437,9 @@ public static class BgPlayers
                     if (gen != Volatile.Read(ref _volRampGen) || _disposed) return;
                     double t = (double)i / steps;
                     double v = i == steps ? target : Math.Round(start + delta * (1.0 - (1.0 - t) * (1.0 - t)), 1);
+                    if (delta > 0) SyncVolumeGainCmd(v);
                     Cmd("set", "volume", v.ToString("0.#", CultureInfo.InvariantCulture));
+                    if (delta <= 0) SyncVolumeGainCmd(v);
                     if (i < steps) await Task.Delay(16);
                 }
             });
@@ -314,6 +448,7 @@ public static class BgPlayers
 
         public void Dispose()
         {
+            ReadyTcs.TrySetResult(false);
             IntPtr ctx;
             lock (_stateLock)
             {
@@ -345,11 +480,35 @@ public static class BgPlayers
     public static int GetVolume(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Volume : Math.Clamp(AppSettings.Current.Volume, 0, MpvPlayer.MaxVolume);
     public static double GetTimePos(string videoId) => _all.TryGetValue(videoId, out var i) ? i.LivePos() : 0;
     public static double GetDuration(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Duration : 0;
-    public static void AdjustVolume(string videoId, int delta)
+    public static void SetMute(string key, bool mute)
     {
-        if (_all.TryGetValue(videoId, out var i)) i.SetVolumeSmooth(i.Volume + delta);
+        if (_all.TryGetValue(key, out var inst)) inst.SetMute(mute);
+    }
+    public static void AdjustVolume(string videoId, int delta, bool autoUnmute = true)
+    {
+        if (_all.TryGetValue(videoId, out var i)) i.SetVolumeSmooth(i.Volume + delta, autoUnmute);
     }
     public static int ActiveCount => _all.Values.Count(i => !i.Paused);
+
+    /// <summary>Highest volume among actively playing (unpaused &amp; unmuted) background instances, or 0 if none.</summary>
+    public static int MaxAudibleVolume()
+    {
+        int best = 0;
+        foreach (var inst in _all.Values)
+        {
+            if (!inst.Paused && !inst.Muted && inst.Volume > best)
+                best = inst.Volume;
+        }
+        return best;
+    }
+
+    public static async Task<bool> WaitReadyAsync(string key, int timeoutMs = 65)
+    {
+        if (!_all.TryGetValue(key, out var inst)) return false;
+        if (inst.ReadyTcs.Task.IsCompleted) return inst.ReadyTcs.Task.Result;
+        var completed = await Task.WhenAny(inst.ReadyTcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
+        return ReferenceEquals(completed, inst.ReadyTcs.Task) && inst.ReadyTcs.Task.Result;
+    }
 
     public static bool TryGetActive(out string videoId, out double pos, out double dur)
     {
@@ -367,8 +526,85 @@ public static class BgPlayers
         return false;
     }
 
+    private static bool TryResolveSync(string videoId, BgHandoffHint hint, out string? local, out StreamInfo? stream, out bool isLossless, out double? loudnessDb)
+    {
+        local = null;
+        stream = null;
+        isLossless = false;
+        loudnessDb = hint.LoudnessDb ?? MpvPlayer.ResolveLoadLoudnessDb(videoId);
+
+        if (!string.IsNullOrEmpty(hint.DirectAudioUrl))
+        {
+            if (File.Exists(hint.DirectAudioUrl))
+            {
+                local = hint.DirectAudioUrl;
+                isLossless = hint.IsLossless || (loudnessDb == null && IsLosslessPath(local));
+                return true;
+            }
+            isLossless = hint.IsLossless;
+            stream = new StreamInfo(videoId, hint.DirectAudioUrl, hint.DirectAudioUrl, new Dictionary<string, string>(), "", 0, DateTime.UtcNow)
+            {
+                LoudnessDb = loudnessDb
+            };
+            return true;
+        }
+
+        if ((AppSettings.Current.LosslessAutoUpgrade || AppSettings.Current.AudioOnlyMode)
+            && MediaCache.FindLossless(videoId) is { Complete: true } flac)
+        {
+            var flacUrl = StreamProxy.Instance.RegisterCached(flac);
+            stream = new StreamInfo(videoId, flacUrl, flacUrl, new Dictionary<string, string>(), "", 0, DateTime.UtcNow);
+            isLossless = true;
+            loudnessDb = null;
+            return true;
+        }
+
+        if (Downloader.Instance.IsDownloaded(videoId, out var dl) && !string.IsNullOrEmpty(dl?.File))
+        {
+            local = dl.File;
+            isLossless = loudnessDb == null && IsLosslessPath(local);
+            return true;
+        }
+
+        if (QuickStream.TryGet(videoId) is { } qs)
+        {
+            stream = qs;
+            loudnessDb = qs.LoudnessDb ?? loudnessDb;
+            return true;
+        }
+
+        if (Resolver.Instance.TryGet(videoId) is { } rs)
+        {
+            stream = rs;
+            loudnessDb = rs.LoudnessDb ?? loudnessDb;
+            return true;
+        }
+
+        if (MediaCache.Find(videoId, AppSettings.Current.PlayerQuality) is { } cached)
+        {
+            var proxy = StreamProxy.Instance;
+            var targetCached = cached.Audio ?? cached.Video;
+            var cUrl = proxy.RegisterCached(targetCached);
+            loudnessDb = cached.LoudnessDb ?? loudnessDb;
+            stream = new StreamInfo(videoId, cUrl, cUrl, new Dictionary<string, string>(), "", 0, DateTime.UtcNow)
+            {
+                Vitag = cached.Video.Itag,
+                Aitag = cached.Audio?.Itag ?? 0,
+                LoudnessDb = loudnessDb,
+            };
+            if (!targetCached.Complete)
+            {
+                int vi = cached.Video.Itag, ai = cached.Audio?.Itag ?? 0;
+                _ = Task.Run(async () => { try { await QuickStream.GetExactAsync(videoId, vi, ai).ConfigureAwait(false); } catch { } });
+            }
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>Starts playing videoId in a background audio player (or resumes it if already loaded).</summary>
-    public static void Play(string key, double? startOverride = null, int? volumeOverride = null, bool? muteOverride = null)
+    public static void Play(string key, double? startOverride = null, int? volumeOverride = null, bool? muteOverride = null, BgHandoffHint hint = default)
     {
         var split = key.IndexOf('|');
         var videoId = split >= 0 ? key[(split + 1)..] : key;
@@ -376,6 +612,7 @@ public static class BgPlayers
         if (_all.TryGetValue(key, out var existing))
         {
             if (volumeOverride.HasValue) existing.SetVolumeSmooth(volumeOverride.Value);
+            if (muteOverride.HasValue) existing.SetMute(muteOverride.Value);
             existing.SetPause(false);
             App.Invalidate();
             return;
@@ -392,31 +629,60 @@ public static class BgPlayers
         var inst = new Instance(key, videoId, start, volumeOverride, muteOverride);
         if (!_all.TryAdd(key, inst)) return;
         App.Invalidate();
+
+        if (TryResolveSync(videoId, hint, out var syncLocal, out var syncStream, out bool syncLossless, out double? syncLdb))
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (!_all.TryGetValue(key, out var current) || !ReferenceEquals(current, inst))
+                    {
+                        inst.Dispose();
+                        return;
+                    }
+                    inst.Start(syncLocal, syncStream, "https://www.youtube.com/watch?v=" + videoId, start, syncLossless, syncLdb);
+                    if (!syncLossless && syncLdb == null && videoId.Length == 11)
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            var fetched = await QuickStream.EnsureLoudnessAsync(videoId).ConfigureAwait(false);
+                            if (fetched is { } val)
+                            {
+                                Db.CacheSetLoudness(videoId, val);
+                                inst.UpdateLoudness(val);
+                            }
+                        });
+                    }
+                }
+                catch (Exception e)
+                {
+                    Paths.Log($"bg play {videoId}: {e.Message}");
+                    if (_all.TryGetValue(key, out var current) && ReferenceEquals(current, inst))
+                        Stop(key, saveToDb: false);
+                    else
+                        inst.Dispose();
+                }
+            });
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                string? local = null;
-                if (Downloader.Instance.IsDownloaded(videoId, out var dl)) local = dl?.File;
                 StreamInfo? stream = null;
-                if (local == null)
+                try { stream = await QuickStream.GetAsync(videoId).ConfigureAwait(false); } catch { }
+                if (stream == null)
                 {
-                    stream = Resolver.Instance.TryGet(videoId);
-                    if (stream == null)
-                    {
-                        try { stream = await QuickStream.GetAsync(videoId); } catch { }
-                    }
-                    if (stream == null)
-                    {
-                        try { stream = await Resolver.Instance.GetAsync(videoId); } catch { }
-                    }
+                    try { stream = await Resolver.Instance.GetAsync(videoId).ConfigureAwait(false); } catch { }
                 }
                 if (!_all.TryGetValue(key, out var current) || !ReferenceEquals(current, inst))
                 {
                     inst.Dispose();
                     return;
                 }
-                inst.Start(local, stream, "https://www.youtube.com/watch?v=" + videoId, start);
+                inst.Start(null, stream, "https://www.youtube.com/watch?v=" + videoId, start, isLossless: false, stream?.LoudnessDb);
             }
             catch (Exception e)
             {
@@ -479,11 +745,11 @@ public static class BgPlayers
     public static void ApplyAudioDsp(bool syncSpeed = false)
     {
         var s = AppSettings.Current;
-        var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode);
         var pitchCorr = (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes";
         var spd = (s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0f).ToString("0.###", CultureInfo.InvariantCulture);
         foreach (var inst in _all.Values)
         {
+            var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode);
             inst.Cmd("set", "af", af);
             inst.Cmd("set", "audio-pitch-correction", pitchCorr);
             if (syncSpeed) inst.Cmd("set", "speed", spd);
@@ -497,9 +763,111 @@ public static class BgPlayers
 
     public static void DisposeAll()
     {
+        _shuttingDown = true;
         foreach (var kv in _all.ToArray())
         {
             if (_all.TryRemove(kv.Key, out var inst)) inst.Dispose();
+        }
+        var sctx = Interlocked.Exchange(ref _standbyCtx, IntPtr.Zero);
+        if (sctx != IntPtr.Zero)
+        {
+            try { mpv_terminate_destroy(sctx); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// End-to-end verification of:
+    /// 1) Downloaded-video SQLite loudness upsert (`Db.CacheSetLoudness` without prior `cache_video` row)
+    ///    and 0.000 dB gain parity between `MpvPlayer.Load` (`ResolveLoadLoudnessDb`) and `BgPlayers` at 118% and 200% Turbo Volume.
+    /// 2) Pre-warmed standby `BgPlayers` live WASAPI handoff (`PlaybackRestart` readiness latency &amp; exact live `volume-gain` readback).
+    /// </summary>
+    public static (bool Ok, string Summary) SelfTestSeamlessHandoff()
+    {
+        const string testVid = "__bgtest01_";
+        const string testKey = "selftest|" + testVid;
+        var tmpWav = Path.Combine(Path.GetTempPath(), $"flux-bghandoff-{Guid.NewGuid():N}.wav");
+        try
+        {
+            // 1. Verify SQLite upsert for downloaded videos & exact 0.00 dB MpvPlayer <-> BgPlayers gain parity
+            Db.CacheDelete(testVid);
+            Db.CacheSetLoudness(testVid, 6.66);
+            Db.Flush();
+            double? resolvedLdb = MpvPlayer.ResolveLoadLoudnessDb(testVid);
+            if (resolvedLdb == null || Math.Abs(resolvedLdb.Value - 6.66) > 0.01)
+                return (false, $"ResolveLoadLoudnessDb failed after CacheSetLoudness: got {resolvedLdb?.ToString("0.##") ?? "null"}");
+
+            double mpvGain118 = MpvPlayer.ComputeEffectiveVolumeGainDb(118, resolvedLdb, isLossless: false, wasapiExclusive: false);
+            double mpvGain200 = MpvPlayer.ComputeEffectiveVolumeGainDb(200, resolvedLdb, isLossless: false, wasapiExclusive: false);
+            double flacGain118 = MpvPlayer.ComputeEffectiveVolumeGainDb(118, resolvedLdb, isLossless: true, wasapiExclusive: false);
+            if (Math.Abs(mpvGain118 - (-8.708)) > 0.03 || Math.Abs(flacGain118 - (-3.548)) > 0.03)
+                return (false, $"unexpected gain formula: mpv118={mpvGain118:0.00}dB, flac118={flacGain118:0.00}dB");
+
+            // 2. Synthesize 0.8s 48kHz stereo WAV and warm standby context
+            const int sr = 48000, ch = 2, frames = 38400;
+            using (var bw = new BinaryWriter(File.Create(tmpWav)))
+            {
+                int dataBytes = frames * ch * 2;
+                bw.Write("RIFF"u8); bw.Write(36 + dataBytes); bw.Write("WAVEfmt "u8);
+                bw.Write(16); bw.Write((short)1); bw.Write((short)ch); bw.Write(sr);
+                bw.Write(sr * ch * 2); bw.Write((short)(ch * 2)); bw.Write((short)16);
+                bw.Write("data"u8); bw.Write(dataBytes);
+                for (int f = 0; f < frames; f++)
+                {
+                    short s = (short)(Math.Sin(2.0 * Math.PI * 440.0 * f / sr) * 12000.0);
+                    bw.Write(s); bw.Write(s);
+                }
+            }
+
+            PrewarmStandby();
+            var warmWait = Stopwatch.StartNew();
+            while (Volatile.Read(ref _standbyCtx) == IntPtr.Zero && warmWait.ElapsedMilliseconds < 1500)
+                Thread.Sleep(5);
+
+            var sw = Stopwatch.StartNew();
+            Play(testKey, startOverride: 0.0, volumeOverride: 118, muteOverride: true, hint: new BgHandoffHint(tmpWav, null, IsLossless: false));
+            bool ready = WaitReadyAsync(testKey, timeoutMs: 1200).GetAwaiter().GetResult();
+            double readyMs = sw.Elapsed.TotalMilliseconds;
+            if (!ready || !_all.TryGetValue(testKey, out var inst) || inst.RawHandle == IntPtr.Zero)
+                return (false, $"BgPlayers WaitReadyAsync failed (ready={ready}, ms={readyMs:0.0})");
+
+            static string? ReadProp(IntPtr c, string n)
+            {
+                var p = mpv_get_property_string(c, n);
+                if (p == IntPtr.Zero) return null;
+                try { return Marshal.PtrToStringUTF8(p); }
+                finally { mpv_free(p); }
+            }
+
+            var ctx = inst.RawHandle;
+            string ao = ReadProp(ctx, "current-ao") ?? "";
+            mpv_get_property(ctx, "volume", Format.Double, out double liveVol118);
+            mpv_get_property(ctx, "volume-gain", Format.Double, out double liveGain118);
+            double diff118 = Math.Abs(liveGain118 - mpvGain118);
+            if (ao != "wasapi" || Math.Abs(liveVol118 - 118.0) > 0.5 || diff118 > 0.05)
+                return (false, $"BgPlayers live mismatch at 118%: ao='{ao}', vol={liveVol118:0.#}, bgGain={liveGain118:0.00}dB vs mpvGain={mpvGain118:0.00}dB");
+
+            // 3. Verify background Turbo Volume adjustment (118% -> 200%) updates volume-gain in lockstep (100% silent!)
+            AdjustVolume(testKey, +82, autoUnmute: false);
+            var rampWait = Stopwatch.StartNew();
+            double liveVol200 = 0, liveGain200 = 0;
+            while (rampWait.ElapsedMilliseconds < 350)
+            {
+                mpv_get_property(ctx, "volume", Format.Double, out liveVol200);
+                mpv_get_property(ctx, "volume-gain", Format.Double, out liveGain200);
+                if (Math.Abs(liveVol200 - 200.0) < 0.5 && Math.Abs(liveGain200 - mpvGain200) < 0.06)
+                    break;
+                Thread.Sleep(12);
+            }
+            if (Math.Abs(liveVol200 - 200.0) > 0.5 || Math.Abs(liveGain200 - mpvGain200) > 0.06)
+                return (false, $"BgPlayers turbo 200% mismatch: vol={liveVol200:0.#}, bgGain={liveGain200:0.00}dB vs mpvGain={mpvGain200:0.00}dB");
+
+            return (true, $"ao={ao}, handoffReady={readyMs:0.0}ms, gain118={liveGain118:0.00}dB (diff={diff118:0.00}dB), turbo200={liveGain200:0.00}dB");
+        }
+        finally
+        {
+            Stop(testKey, saveToDb: false);
+            try { Db.CacheDelete(testVid); } catch { }
+            try { if (File.Exists(tmpWav)) File.Delete(tmpWav); } catch { }
         }
     }
 }

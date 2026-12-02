@@ -349,6 +349,9 @@ public static unsafe class App
             var (wasapiOk, wasapiDetail) = MpvPlayer.SelfTestAudioPipeline();
             Check("MpvWasapiAndYouTube1To1", wasapiOk, wasapiDetail);
 
+            var (bgOk, bgDetail) = BgPlayers.SelfTestSeamlessHandoff();
+            Check("BgTabHandoffAndGainParity", bgOk, bgDetail);
+
             // 5c. Video Reference Quality: spline36/mitchell/dither-depth=auto + 1080p Premium & VMAF bitrate guard
             var starvedAv1 = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":399,"width":1080,"height":1080,"fps":25,"qualityLabel":"1080p","bitrate":453000,"mimeType":"video/mp4; codecs=\"av01.0.08M.08\""}""");
             var crispVp9 = System.Text.Json.Nodes.JsonNode.Parse("""{"itag":248,"width":1080,"height":1080,"fps":25,"qualityLabel":"1080p","bitrate":843000,"mimeType":"video/webm; codecs=\"vp9\""}""");

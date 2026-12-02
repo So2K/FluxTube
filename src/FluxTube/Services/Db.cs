@@ -432,8 +432,12 @@ public static class Db
 
     public static void CacheSetLoudness(string videoId, double loudnessDb)
     {
-        if (double.IsNaN(loudnessDb) || double.IsInfinity(loudnessDb)) return;
-        EnqueueWrite(() => Exec("UPDATE cache_video SET loudness_db=$ldb WHERE video_id=$v", ("$ldb", loudnessDb), ("$v", videoId)));
+        if (string.IsNullOrEmpty(videoId) || double.IsNaN(loudnessDb) || double.IsInfinity(loudnessDb)) return;
+        var now = Now;
+        EnqueueWrite(() => Exec("""
+            INSERT INTO cache_video(video_id,quality,vitag,aitag,plays,last_play,created,loudness_db) VALUES($v,'',0,0,1,$n,$n,$ldb)
+            ON CONFLICT(video_id) DO UPDATE SET loudness_db=$ldb
+            """, ("$v", videoId), ("$n", now), ("$ldb", loudnessDb)));
     }
 
     public static List<(string Id, int Plays, long Last, long Bytes)> CacheVideos()

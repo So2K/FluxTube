@@ -73,6 +73,10 @@ public sealed class MpvPlayer : IDisposable
     private string _lastAppliedAf = "";
     private double? _contentLoudnessDb;
     private double _lastAppliedVolGainDb = double.NaN;
+    private string? _losslessAudioUrl;
+
+    public double? ContentLoudnessDb => _contentLoudnessDb;
+    public string? ActiveAudioUrl => (IsLosslessAudio && !string.IsNullOrEmpty(_losslessAudioUrl)) ? _losslessAudioUrl : (CurrentAudioUrl ?? CurrentUrl);
 
     /// <summary>
     /// Studio-reference `vo=gpu-next` (`libplacebo` D3D11) video quality configuration (~0.07 ms total on modern GPUs):
@@ -153,6 +157,9 @@ public sealed class MpvPlayer : IDisposable
         _lastAppliedVolGainDb = gainDb;
         Set("volume-gain", gainDb.ToString("0.##", CultureInfo.InvariantCulture));
     }
+
+    public static double? ResolveLoadLoudnessDb(string? videoId)
+        => !string.IsNullOrEmpty(videoId) ? (QuickStream.LoudnessOf(videoId) ?? Db.CacheVideo(videoId)?.LoudnessDb) : null;
 
     public void UpdateContentLoudness(string videoId, double loudnessDb)
     {
@@ -723,7 +730,8 @@ public sealed class MpvPlayer : IDisposable
         MarkFrameDirty();
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
-        _contentLoudnessDb = null;
+        _contentLoudnessDb = ResolveLoadLoudnessDb(videoId);
+        _losslessAudioUrl = null;
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
         SyncVolumeGain(force: true);
         bool directRemote = (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
@@ -806,6 +814,7 @@ public sealed class MpvPlayer : IDisposable
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
         _contentLoudnessDb = s.LoudnessDb;
+        _losslessAudioUrl = null;
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
         SyncVolumeGain(force: true);
         // Direct HLS manifests & /dvr/ manifests fetch remote segments directly in mpv, so pass effective proxy & User-Agent when needed
@@ -853,6 +862,7 @@ public sealed class MpvPlayer : IDisposable
         Command("stop");
         CurrentUrl = null; CurrentAudioUrl = null; CurrentVideoId = null; IsLiveStream = false;
         _contentLoudnessDb = null;
+        _losslessAudioUrl = null;
         Volatile.Write(ref _videoWidth, 0);
         ClearLiveFrameSample();
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
@@ -867,6 +877,7 @@ public sealed class MpvPlayer : IDisposable
     public void AttachLosslessTrack(string localProxyUrl, string sourceLabel, bool autoSelect, bool timingDiff = false, int expectedBitrateKbps = 0)
     {
         if (!IsReady || !HasMedia) return;
+        _losslessAudioUrl = localProxyUrl;
         HasLosslessTrack = true;
         LosslessSearching = false;
         LosslessDownloadPercent = 100;

@@ -446,6 +446,51 @@ public static class Shell
     private static readonly Dictionary<string, double> _tabPos = new();
     private static string? _pendingBgHandoff;
     private static string? _pendingBgVideoId, _mainTabKey;
+    private static string? _outgoingBgKey;
+    private static bool _outgoingBgFinalMute;
+    private static int _outgoingBgGen;
+
+    private static void BeginOutgoingBgHandoff(Tab owner, double pos)
+    {
+        int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
+        bool handoffMuted = App.Mute || _userMuted || owner.CustomMuted;
+        var hint = new BgHandoffHint(P.ActiveAudioUrl, P.ContentLoudnessDb, P.IsLosslessAudio);
+        var outKey = owner.PlayKey;
+        int outGen = ++_outgoingBgGen;
+        _outgoingBgKey = outKey;
+        _outgoingBgFinalMute = handoffMuted;
+        // Start BgPlayer muted on the pre-warmed WASAPI handle (+28ms lookahead) while MpvPlayer keeps playing seamlessly
+        // until PlaybackRestart fires (eliminates both the 80ms silence gap AND any +6 dB double-audio overlap).
+        BgPlayers.Play(outKey, pos > 0.05 ? pos + 0.028 : pos, handoffVol, muteOverride: true, hint: hint);
+        _ = Task.Run(async () =>
+        {
+            await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 70).ConfigureAwait(false);
+            App.Post(() =>
+            {
+                if (_outgoingBgGen != outGen || _outgoingBgKey != outKey) return;
+                _outgoingBgKey = null;
+                if (!handoffMuted) BgPlayers.SetMute(outKey, false);
+                if (_mainTabKey == owner.Key && T.Current?.VideoId == owner.Arg)
+                {
+                    SetProgrammaticMute(true, holdUntilFileLoaded: true);
+                    P.SetPause(true);
+                }
+            });
+        });
+    }
+
+    private static void CompleteIncomingBgHandoff()
+    {
+        var id = _pendingBgHandoff;
+        if (id == null || P.CurrentVideoId != _pendingBgVideoId) return;
+        _pendingBgHandoff = null;
+        _pendingBgVideoId = null;
+        var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : (_tab >= 0 && _tab < _tabs.Count ? _tabs[_tab] : null);
+        bool wantMute = App.Mute || _userMuted || (ownerTab is { CustomMuted: true });
+        SetProgrammaticMute(wantMute);
+        var live = BgPlayers.Stop(id, saveToDb: false);
+        if (live > 0.5 && Math.Abs(live - P.TimePos) > 1.2) P.SeekAbsolute(live);
+    }
 
     private static void SaveTabPos(string videoId, double pos)
     {
@@ -497,12 +542,7 @@ public static class Shell
         var owner = _tabs.FirstOrDefault(t => t.Key == _mainTabKey);
         if (owner?.Kind == "video" && owner.Arg == cur.VideoId)
         {
-            int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
-            bool handoffMuted = App.Mute || _userMuted || owner.CustomMuted;
-            // Silence main player immediately before spawning BgPlayer so both never overlap (+6 dB spike eliminated)
-            SetProgrammaticMute(true, holdUntilFileLoaded: true);
-            P.SetPause(true);
-            BgPlayers.Play(owner.PlayKey, pos, handoffVol, handoffMuted);
+            BeginOutgoingBgHandoff(owner, pos);
         }
     }
 
@@ -524,11 +564,7 @@ public static class Shell
                 SaveTabPos(prev.Arg, pos);
                 if (target.Kind == "video" && target.Key != prev.Key && !P.Paused && prev.KeepInBg && !BgPlayers.Has(prev.PlayKey))
                 {
-                    int handoffVol = prev.CustomVolume >= 0 ? prev.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
-                    bool handoffMuted = App.Mute || _userMuted || prev.CustomMuted;
-                    SetProgrammaticMute(true, holdUntilFileLoaded: true);
-                    P.SetPause(true);
-                    BgPlayers.Play(prev.PlayKey, pos, handoffVol, handoffMuted);
+                    BeginOutgoingBgHandoff(prev, pos);
                 }
             }
         }
@@ -1322,7 +1358,7 @@ public static class Shell
         Downloader.Instance.Init();
         _userMuted = App.Mute;
         P.FullscreenChanged += SetFullscreen;
-        P.PlaybackStarted += () => { VideoReady = true; PushPlayerState(); Themes.PumpLiveVideoSample(); App.Invalidate(); };
+        P.PlaybackStarted += () => { CompleteIncomingBgHandoff(); VideoReady = true; PushPlayerState(); Themes.PumpLiveVideoSample(); App.Invalidate(); };
         P.VideoRecoveredSoft += () =>
         {
             VideoReady = true;
@@ -1374,6 +1410,7 @@ public static class Shell
         P.EndOfFile += OnEnded;
         P.TimeChanged += t =>
         {
+            if (_pendingBgHandoff != null && !P.Paused) CompleteIncomingBgHandoff();
             // Never allow VideoReady to stay stuck false while audio is actively playing with a valid video track!
             if (!VideoReady && P.VideoEnabled && (P.HasActiveVideo || (t > 0.2 && !P.Buffering)))
             {
@@ -1401,21 +1438,14 @@ public static class Shell
         _ = Task.Run(Images.CleanDisk);
         _ = Task.Run(QuickStream.Warm);
         _ = Task.Run(MediaCache.Enforce);
+        BgPlayers.PrewarmStandby();
         P.FileLoaded += () =>
         {
             Storyboard.Forget();
             if (T.Current?.VideoId is { Length: 11 } loadedVid) Storyboard.Prewarm(loadedVid);
             if (P.Paused || P.HasActiveVideo) { VideoReady = true; PushPlayerState(); App.Invalidate(); }
             Themes.SyncAdaptiveFromOpenVideo();
-            var id = _pendingBgHandoff;
-            if (id == null || P.CurrentVideoId != _pendingBgVideoId) return;
-            _pendingBgHandoff = null;
-            _pendingBgVideoId = null;
-            var live = BgPlayers.Stop(id, saveToDb: false);
-            if (live > 0.3 && Math.Abs(live - P.TimePos) > 0.2) P.SeekAbsolute(live);
-            var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : (_tab >= 0 && _tab < _tabs.Count ? _tabs[_tab] : null);
-            bool wantMute = App.Mute || _userMuted || (ownerTab is { CustomMuted: true });
-            SetProgrammaticMute(wantMute);
+            if (P.Paused) CompleteIncomingBgHandoff();
         };
         _ = Task.Run(YtDlp.UpdateIfStaleAsync);
         _cookieStamp = CookieStamp();
@@ -1687,7 +1717,7 @@ public static class Shell
         if (fromBackground)
         {
             var pos = BgPlayers.GetTimePos(playKey);
-            if (pos > 0.3) exactStart = pos;
+            if (pos > 0.3) exactStart = startPaused ? pos : pos + 0.038;
             if (startPaused)
             {
                 BgPlayers.Stop(playKey, saveToDb: false);
@@ -1739,9 +1769,32 @@ public static class Shell
             T.Play(v, source, exactStart, startPaused);
         }
 
+        var outKey = _outgoingBgKey;
+        var outFinalMute = _outgoingBgFinalMute;
+        if (outKey != null) _outgoingBgKey = null;
+
         var warm = WarmPlayer();
-        if (warm.IsCompleted) StartNow();
-        else _ = warm.ContinueWith(_ => App.Post(StartNow));
+        if (outKey != null && warm.IsCompleted)
+        {
+            _ = Task.Run(async () =>
+            {
+                await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 65).ConfigureAwait(false);
+                App.Post(() =>
+                {
+                    if (!outFinalMute) BgPlayers.SetMute(outKey, false);
+                    if (reqGen != _playReqGen) return;
+                    SetProgrammaticMute(true, holdUntilFileLoaded: true);
+                    P.SetPause(true);
+                    StartNow();
+                });
+            });
+        }
+        else if (warm.IsCompleted) StartNow();
+        else _ = warm.ContinueWith(_ => App.Post(() =>
+        {
+            if (outKey != null && !outFinalMute) BgPlayers.SetMute(outKey, false);
+            StartNow();
+        }));
     }
 
     public static void PlayFile(DownloadItem d)
