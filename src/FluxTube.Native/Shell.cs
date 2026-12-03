@@ -1563,8 +1563,17 @@ public static class Shell
                 case "--test-player" when App.Test: AppSettings.Current.PlayerStyle = v == "flux" ? "flux" : "youtube"; break;
                 case "--test-music" when App.Test:
                     AppSettings.Current.AudioOnlyMode = v == "1";
+                    if (_tab >= 0 && _tab < _tabs.Count) _tabs[_tab].AudioOnly = v == "1";
                     P.SetVideoEnabled(v != "1");
                     break;
+                case "--test-msmenu" when App.Test:
+                {
+                    var parts = v.Split(':');
+                    int ms = int.Parse(parts[0]);
+                    string kind = parts.Length > 1 ? parts[1] : "view";
+                    App.After(ms, () => (_cur as WatchPage)?.TestOpenMusicMenu(kind));
+                    break;
+                }
                 case "--test-dsp": App.After(int.Parse(v), AudioStudioPanel.Show); break;
                 case "--test-dj": App.After(int.Parse(v), AudioStudioPanel.ShowDj); break;
                 case "--test-login": App.After(int.Parse(v), () => LoginModal.Show()); break;

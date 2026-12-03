@@ -33,6 +33,7 @@ public static class Menus
     {
         public required List<MenuItem> Items;
         public float X, Y, W, H, ContentH, Scroll;
+        public bool HasLeftCol;
         public int Hover = -1;
         public long OpenedAt;
         public Panel? Child;
@@ -94,13 +95,33 @@ public static class Menus
         App.Invalidate();
     });
 
-    private const float RowH = 34, SepH = 9, HeaderH = 26, PadY = 6, PadX = 6, IconW = 26;
-
-    private static Panel BuildPanel(List<MenuItem> items, float x, float y, Panel? parent)
+    /// <summary>Opens a dropdown menu cleanly anchored 6 px below (or above) a button/pill rectangle without covering the button.</summary>
+    public static void PopupAt(R anchor, List<MenuItem> items, bool alignRight = false) => App.Post(() =>
     {
-        // Built inside App.Post outside Gfx.Begin(): ensure text measurements are exact, never rough estimates
+        if (items.Count == 0) return;
+        AccountMenu.Close();
+        Suggest.Hide();
+        _root = BuildAnchoredPanel(items, anchor, alignRight);
+        UI.Down = false;
+        App.Invalidate();
+    });
+
+    private const float RowH = 34, SepH = 9, HeaderH = 26, PadY = 6, PadX = 6, IconW = 24;
+
+    private static (float MaxW, float H, float ContentH, bool HasLeftCol) MeasureItems(List<MenuItem> items)
+    {
         Gfx.ResetShapeBudget();
-        float maxW = 190;
+        bool hasLeftCol = false;
+        foreach (var it in items)
+        {
+            if (!it.Header && it.Text != "-" && (!string.IsNullOrEmpty(it.Icon) || it.Check))
+            {
+                hasLeftCol = true;
+                break;
+            }
+        }
+        float leftLead = hasLeftCol ? (8 + IconW + 6) : 12;
+        float maxW = 176;
         float h = PadY * 2;
         foreach (var it in items)
         {
@@ -108,21 +129,39 @@ public static class Menus
             if (it.Header)
             {
                 var tr = Gfx.Text(it.Text, 11.5f, 600);
-                maxW = MathF.Max(maxW, tr.W + 32);
+                maxW = MathF.Max(maxW, tr.W + 30);
                 h += HeaderH;
                 continue;
             }
-            var run = Gfx.Text(it.Text, 13.5f, 400);
-            float rw = PadX * 2 + 10 + IconW + 8 + run.W + 16;
-            if (!string.IsNullOrEmpty(it.Shortcut)) rw += Gfx.Text(it.Shortcut, 11.5f, 400).W + 18;
-            if (it.Sub != null) rw += 22;
-            else if (it.Check && it.Icon != null) rw += 20;
+            var run = Gfx.Text(it.Text, 13.5f, it.Check ? 600 : 400);
+            float rw = PadX * 2 + leftLead + run.W + 22;
+            if (!string.IsNullOrEmpty(it.Shortcut)) rw += Gfx.Text(it.Shortcut, 11.5f, 400).W + 20;
+            if (it.Sub != null) rw += 24;
+            else if (it.Check && !string.IsNullOrEmpty(it.Icon)) rw += 30;
             maxW = MathF.Max(maxW, rw);
             h += RowH;
         }
         float contentH = h;
         maxW = MathF.Min(maxW, MathF.Max(220, Gfx.W - 24));
         h = MathF.Min(h, MathF.Max(120, Gfx.H - 24));
+        return (maxW, h, contentH, hasLeftCol);
+    }
+
+    private static Panel BuildAnchoredPanel(List<MenuItem> items, R anchor, bool alignRight)
+    {
+        var (maxW, h, contentH, hasLeftCol) = MeasureItems(items);
+        float x = alignRight ? anchor.Right - maxW : anchor.X;
+        float y = anchor.Bottom + 6f;
+        if (y + h > Gfx.H - 8f && anchor.Y - h - 6f >= 8f)
+            y = anchor.Y - h - 6f;
+        x = Math.Clamp(x, 8f, MathF.Max(8f, Gfx.W - maxW - 8f));
+        y = Math.Clamp(y, 8f, MathF.Max(8f, Gfx.H - h - 8f));
+        return new Panel { Items = items, X = Gfx.Snap(x), Y = Gfx.Snap(y), W = Gfx.Snap(maxW), H = Gfx.Snap(h), ContentH = contentH, HasLeftCol = hasLeftCol, OpenedAt = UI.Now };
+    }
+
+    private static Panel BuildPanel(List<MenuItem> items, float x, float y, Panel? parent)
+    {
+        var (maxW, h, contentH, hasLeftCol) = MeasureItems(items);
 
         if (parent != null)
         {
@@ -137,7 +176,7 @@ public static class Menus
         x = Math.Clamp(x, 8, MathF.Max(8, Gfx.W - maxW - 8));
         y = Math.Clamp(y, 8, MathF.Max(8, Gfx.H - h - 8));
 
-        return new Panel { Items = items, X = Gfx.Snap(x), Y = Gfx.Snap(y), W = Gfx.Snap(maxW), H = Gfx.Snap(h), ContentH = contentH, OpenedAt = UI.Now };
+        return new Panel { Items = items, X = Gfx.Snap(x), Y = Gfx.Snap(y), W = Gfx.Snap(maxW), H = Gfx.Snap(h), ContentH = contentH, HasLeftCol = hasLeftCol, OpenedAt = UI.Now };
     }
 
     public static bool Key(int vk)
@@ -317,12 +356,21 @@ public static class Menus
                 : it.Check ? Th.Brand
                 : (hot ? Th.Text : Th.Icon);
 
-            float ix = row.X + 8;
-            var iconBox = new R(ix, row.Y, IconW, row.H);
-            if (!string.IsNullOrEmpty(it.Icon))
-                Gfx.Icon(it.Icon, iconBox, 14, Gfx.Fade(iconCol, ease));
-            else if (it.Check)
-                Gfx.Icon(Th.Check, iconBox, 12.5f, Gfx.Fade(Th.Brand, ease));
+            float tx;
+            if (p.HasLeftCol)
+            {
+                float ix = row.X + 8;
+                var iconBox = new R(ix, row.Y, IconW, row.H);
+                if (!string.IsNullOrEmpty(it.Icon))
+                    Gfx.Icon(it.Icon, iconBox, 14, Gfx.Fade(iconCol, ease));
+                else if (it.Check)
+                    Gfx.Icon(Th.Check, iconBox, 12.5f, Gfx.Fade(Th.Brand, ease));
+                tx = ix + IconW + 6;
+            }
+            else
+            {
+                tx = row.X + 12;
+            }
 
             float rightPad = 12;
             if (it.Sub != null)
@@ -342,7 +390,6 @@ public static class Menus
                 rightPad = sr.W + 22;
             }
 
-            float tx = ix + IconW + 6;
             float maxTextW = MathF.Max(20, row.Right - rightPad - tx);
             var tr = Gfx.Text(it.Text, 13.5f, it.Check ? 600 : 400, maxTextW);
             Gfx.Draw(tr, tx, Gfx.Snap(row.Y + (row.H - tr.H) / 2), Gfx.Fade(fg, ease));
