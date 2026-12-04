@@ -529,7 +529,11 @@ public static unsafe class App
                             var mp = MpvPlayer.Instance;
                             bool stageLive = AppSettings.Current.AudioOnlyMode && mp.HasMedia && !mp.Paused;
                             bool bgVideoLive = !foreground && mp.HasActiveVideo && !mp.Paused && !stageLive;
-                            int minGap = foreground || stageLive ? 15 : (bgVideoLive ? 1000 : 32);
+                            // Focused, nobody touching it, a video playing: the eye is on the video (its own window, own
+                            // swapchain), and the only thing left to animate is decoration (snow, garland, glow). At 60 fps
+                            // that cost 40% of a core on the UI thread for the whole length of every video (measured).
+                            bool fgVideoIdle = foreground && !stageLive && mp.HasActiveVideo && !mp.Paused;
+                            int minGap = fgVideoIdle ? 33 : (foreground || stageLive ? 15 : (bgVideoLive ? 1000 : 32));
                             long sinceLast = nowMs - _lastPresentedAt;
                             if (sinceLast < minGap)
                             {
