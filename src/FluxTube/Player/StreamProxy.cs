@@ -394,7 +394,7 @@ public sealed class StreamProxy
         clen = 0;
         mime = null;
         if (TryReadQueryParam(url, "clen=", out var cs)) long.TryParse(cs, out clen);
-        if (TryReadQueryParam(url, "mime=", out var ms)) mime = Uri.UnescapeDataString(ms);
+        if (TryReadQueryParam(url, "mime=", out var ms)) mime = Uri.UnescapeDataString(ms.ToString()); // the span overload needs .NET 9; the helper project is net8
     }
 
     /// <summary>
