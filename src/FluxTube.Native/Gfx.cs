@@ -126,6 +126,7 @@ public static unsafe class Gfx
     private static int _mbBmpW, _mbBmpH;
     private static float _mbBmpScale;
     private static long _mbLastUsedAt;
+    private static long _lastEndFailLog;
     private static int _mbDepth, _mbSavedClips;
     private static R _mbRegion;
     private static float _mbStdDev, _mbAngle;
@@ -1341,6 +1342,11 @@ public static unsafe class Gfx
         DC.Target = _activeTarget;
         DC.BeginDraw();
         _drawing = true;
+        // A frame that threw half-way (caught in App.Frame) must not hand its transform or nesting counters to the
+        // next one: a leaked 0.5 scale drew the whole UI half-size and a leaked blur depth switched glass off for good.
+        DC.Transform = Matrix3x2.Identity;
+        _mbDepth = 0;
+        _roundClipDepth = 0;
         DC.Clear(ToColor(clear));
         _clipDepth = 0;
         _shapeMs = 0;
@@ -1381,6 +1387,19 @@ public static unsafe class Gfx
         {
             Services.Paths.Log($"gpu device lost 0x{hr.Code:X}, recreating");
             RecreateDevice();
+            return false;
+        }
+        if (hr.Failure)
+        {
+            // e.g. unbalanced push/pop after an exception in Draw: the frame was not shown. Say so and draw again
+            // instead of sitting on the previous picture without a word.
+            long nowTick = Environment.TickCount64;
+            if (nowTick - _lastEndFailLog > 5000)
+            {
+                _lastEndFailLog = nowTick;
+                Services.Paths.Log($"frame not presented: 0x{hr.Code:X}");
+            }
+            TrimTextCache();
             return false;
         }
         TrimTextCache();

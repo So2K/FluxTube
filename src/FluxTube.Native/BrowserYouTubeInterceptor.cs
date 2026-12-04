@@ -114,10 +114,20 @@ public static unsafe partial class BrowserYouTubeInterceptor
                 Paths.Log($"BrowserInterceptor ({proc}): captured {normalized}");
 
                 // Optionally close the browser tab so audio doesn't play in both browser and FluxTube
+                // The UI Automation scan above takes time. Ctrl+W goes to whatever is in front when it is sent, so it
+                // is only sent if the same browser window is still in front and still shows the same address, and
+                // no modifier is held (with Shift down it would be Ctrl+Shift+W: the whole browser window).
                 if (AppSettings.Current.BrowserInterceptCloseTab)
                 {
-                    SendCtrlW();
-                    Thread.Sleep(45);
+                    bool modifierHeld = (GetAsyncKeyState(0x10) | GetAsyncKeyState(0x12) | GetAsyncKeyState(0x5B) | GetAsyncKeyState(0x5C)) < 0;
+                    if (!modifierHeld && GetForegroundWindow() == fg
+                        && string.Equals(TryReadBrowserYouTubeUrl(uia, condEdit, fg), url, StringComparison.Ordinal)
+                        && GetForegroundWindow() == fg)
+                    {
+                        SendCtrlW();
+                        Thread.Sleep(45);
+                    }
+                    else Paths.Log("BrowserInterceptor: tab left open (window or address changed, or a modifier key is held)");
                 }
 
                 // Bring FluxTube to the foreground and open the captured YouTube link!
@@ -299,6 +309,9 @@ public static unsafe partial class BrowserYouTubeInterceptor
 
     [LibraryImport("user32.dll")]
     private static partial nint GetForegroundWindow();
+
+    [LibraryImport("user32.dll")]
+    private static partial short GetAsyncKeyState(int vKey);
 
     [LibraryImport("user32.dll")]
     private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);

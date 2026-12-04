@@ -199,6 +199,27 @@ public static class BgPlayers
                         return;
                     }
                     Volatile.Write(ref _ctx, ctx);
+                    // SetMute / SetPause / SetVolume that arrived while the options above were being applied found no
+                    // handle and only stored the wish. Without this re-check the tab handoff's "unmute" was lost: the
+                    // background player stayed muted while the main one had just been muted and paused, so the sound
+                    // went away until the next tab switch.
+                    if (_wantMuted != muted)
+                    {
+                        muted = _wantMuted;
+                        SetProp(ctx, "mute", muted ? "yes" : "no");
+                    }
+                    if (_wantPaused != paused)
+                    {
+                        paused = _wantPaused;
+                        SetProp(ctx, "pause", paused ? "yes" : "no");
+                    }
+                    if (_wantVol >= 0 && _wantVol != vol)
+                    {
+                        vol = _wantVol;
+                        Volume = vol;
+                        SetProp(ctx, "volume-gain", MpvPlayer.ComputeEffectiveVolumeGainDb(vol, _loudnessDb, _isLossless, wasapiExclusive: false).ToString("0.##", CultureInfo.InvariantCulture));
+                        SetProp(ctx, "volume", vol.ToString(CultureInfo.InvariantCulture));
+                    }
                     Paused = paused;
                     Muted = muted;
                     Loading = false;
@@ -609,6 +630,7 @@ public static class BgPlayers
         var split = key.IndexOf('|');
         var videoId = split >= 0 ? key[(split + 1)..] : key;
         if (string.IsNullOrEmpty(videoId)) return;
+        W.SetEcoQoS(false); // sound is about to play: never on throttled cores
         if (_all.TryGetValue(key, out var existing))
         {
             if (volumeOverride.HasValue) existing.SetVolumeSmooth(volumeOverride.Value);

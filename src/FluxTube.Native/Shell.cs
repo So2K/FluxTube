@@ -167,6 +167,14 @@ public static class Shell
             if (P.VideoEnabled) P.SetVideoEnabled(false);
             return;
         }
+        // Game Mode owns the picture while a game hides the window. Without this the next frame switched video
+        // straight back on (vid=no, vid=auto, exact seek): a black flash and an audio hiccup on every activation.
+        if (GameMode.Active && !Pip.Active)
+        {
+            _videoHiddenSince = 0;
+            if (P.VideoEnabled) P.SetVideoEnabled(false);
+            return;
+        }
         // Only suspend video when the window is genuinely minimized to taskbar OR on a completely different non-video tab for >= 15s;
         // NEVER kill video decode simply because the user scrolled down to read comments on WatchPage (destroying DASH video mid-play causes black screens!).
         bool minimized = W.IsIconic(App.Hwnd);
@@ -477,7 +485,9 @@ public static class Shell
         BgPlayers.Play(outKey, pos > 0.05 ? pos + 0.028 : pos, handoffVol, muteOverride: true, hint: hint);
         _ = Task.Run(async () =>
         {
-            await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 70).ConfigureAwait(false);
+            // The main player keeps playing while this waits, so a slow start of the background one (cold handle,
+            // WASAPI open, link still resolving) is no longer heard as a hole. 70 ms was shorter than a normal start.
+            await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 2500).ConfigureAwait(false);
             App.Post(() =>
             {
                 if (_outgoingBgGen != outGen || _outgoingBgKey != outKey) return;
@@ -1417,8 +1427,13 @@ public static class Shell
             }
             App.Invalidate();
         };
+        // Minimizing a paused player turns on EcoQoS. Playback resumed from a media key, the taskbar or a script while
+        // still minimized would otherwise decode and feed audio on throttled cores.
+        P.PauseChanged += paused => { if (!paused) W.SetEcoQoS(false); };
         P.MuteChanged += m =>
         {
+            // Every mute flip leaves a trace: "the sound went away" must be answerable from the log
+            Paths.Log($"mute -> {(m ? "on" : "off")} ({(_handoffMute ? "tab handoff" : "user")}, tab muted={(_mainTabKey != null && _tabs.FirstOrDefault(t => t.Key == _mainTabKey) is { CustomMuted: true })}, user muted={_userMuted})");
             if (_handoffMute) return;
             _userMuted = m;
             var ownerTab = _mainTabKey != null ? _tabs.FirstOrDefault(t => t.Key == _mainTabKey) : null;
@@ -1950,7 +1965,9 @@ public static class Shell
         {
             _ = Task.Run(async () =>
             {
-                await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 65).ConfigureAwait(false);
+                // Here the main player is about to load the next video, so the wait is bounded: long enough for a warm
+                // background start, short enough not to hold the click.
+                await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 350).ConfigureAwait(false);
                 App.Post(() =>
                 {
                     if (!outFinalMute) BgPlayers.SetMute(outKey, false);
@@ -3880,7 +3897,10 @@ public static class Shell
             MusicArt.Trim(P.CurrentVideoId);
             PreviewPlayer.TrimIfIdle(force: false);
         }
-        if (now - UI.LastInput > 30_000)
+        // Never while something plays: the trim empties the whole working set, libmpv's decoder and audio buffers
+        // included, and they fault back in one page at a time. Watching without touching the mouse (the normal case)
+        // got that every 25 s: dropped frames and gaps in the sound.
+        if (now - UI.LastInput > 30_000 && !(P.HasMedia && !P.Paused) && BgPlayers.ActiveCount == 0)
         {
             App.TrimProcessMemory(aggressive: false);
         }

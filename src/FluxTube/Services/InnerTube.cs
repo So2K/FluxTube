@@ -50,7 +50,7 @@ public sealed class InnerTube
         var prx = DpiBypass.GetEffectiveProxyForApp();
         if (!string.IsNullOrWhiteSpace(prx))
         {
-            handler.Proxy = new WebProxy(prx);
+            handler.Proxy = DpiBypass.SafeProxy(prx);
             handler.UseProxy = true;
         }
         return new HttpClient(handler)

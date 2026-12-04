@@ -104,7 +104,7 @@ public static class ShazamEngine
         var prx = ExplicitUserProxy();
         if (!string.IsNullOrWhiteSpace(prx))
         {
-            h.Proxy = new WebProxy(prx);
+            h.Proxy = DpiBypass.SafeProxy(prx);
             h.UseProxy = true;
         }
         return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(12) };

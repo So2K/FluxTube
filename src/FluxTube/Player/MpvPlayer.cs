@@ -632,19 +632,21 @@ public sealed class MpvPlayer : IDisposable
         {
             try
             {
-                await Task.Delay(240).ConfigureAwait(false);
+                await Task.Delay(700).ConfigureAwait(false);
                 if (restoreGen != Volatile.Read(ref _vidRestoreGen) || loadGen != Volatile.Read(ref _loadGen) || !VideoEnabled || !IsReady || !HasMedia)
                     return;
                 double posCheck = Math.Max(targetPos, TimePos);
+                if (Volatile.Read(ref _videoWidth) <= 0) RefreshVideoSize(Volatile.Read(ref _ctx));
                 if (Volatile.Read(ref _videoWidth) <= 0 || !_voConfigured)
                 {
                     Set("vid", "auto");
                     Command("seek", posCheck.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
                     if (!wasPaused && !Paused) Set("pause", "no");
                 }
-                await Task.Delay(650).ConfigureAwait(false);
+                await Task.Delay(1100).ConfigureAwait(false);
                 if (restoreGen != Volatile.Read(ref _vidRestoreGen) || loadGen != Volatile.Read(ref _loadGen) || !VideoEnabled || !IsReady || !HasMedia)
                     return;
+                if (Volatile.Read(ref _videoWidth) <= 0) RefreshVideoSize(Volatile.Read(ref _ctx));
                 bool stillNoVideo = Volatile.Read(ref _videoWidth) <= 0 || !_voConfigured;
                 bool audioStuck = !wasPaused && !Paused && Math.Abs(TimePos - posCheck) < 0.08;
                 if (stillNoVideo || audioStuck)
@@ -657,6 +659,28 @@ public sealed class MpvPlayer : IDisposable
             }
             catch { }
         });
+    }
+
+    /// <summary>
+    /// Asks mpv for the real picture size. SetVideoEnabled(false) zeroes the cached width by hand, and mpv reports a
+    /// property only when its value differs from the last one it sent: after a quick vid=no / vid=auto the size is
+    /// the same again, no event arrives and the cache stays 0 while the picture is fine. The watchdog then took a
+    /// healthy video for a dead one and went through re-seek, software decode and a full reload.
+    /// Never call on the UI thread (synchronous mpv call).
+    /// </summary>
+    private bool RefreshVideoSize(IntPtr ctx)
+    {
+        if (ctx == IntPtr.Zero || _disposed) return false;
+        if (mpv_get_property(ctx, "video-params/w", Format.Int64, out long w) < 0 || w <= 0) return false;
+        int vw = (int)Math.Clamp(w, 0, 16384);
+        if (mpv_get_property(ctx, "video-params/h", Format.Int64, out long h) >= 0 && h > 0)
+            Volatile.Write(ref _videoHeight, (int)Math.Clamp(h, 0, 16384));
+        if (Interlocked.Exchange(ref _videoWidth, vw) != vw)
+        {
+            MarkFrameDirty();
+            Ui(() => VideoParamsChanged?.Invoke());
+        }
+        return true;
     }
 
     private void ResetWatchdogState()
@@ -1836,6 +1860,7 @@ public sealed class MpvPlayer : IDisposable
             if (ctx == IntPtr.Zero) return;
             var evPtr = mpv_wait_event(ctx, 0.5);
             CheckVideoWatchdog(ctx);
+            CheckAudioWatchdog(ctx);
             if (evPtr == IntPtr.Zero) continue;
             var ev = Marshal.PtrToStructure<MpvEvent>(evPtr);
             switch (ev.event_id)
@@ -1913,7 +1938,16 @@ public sealed class MpvPlayer : IDisposable
                 case EventId.PropertyChange:
                 {
                     var p = Marshal.PtrToStructure<MpvEventProperty>(ev.data);
-                    if (p.data == IntPtr.Zero) break;
+                    if (p.data == IntPtr.Zero)
+                    {
+                        // "No value" for the picture size means the video chain is gone
+                        if (ev.reply_userdata == 14 && Interlocked.Exchange(ref _videoWidth, 0) != 0)
+                        {
+                            ClearLiveFrameSample();
+                            Ui(() => VideoParamsChanged?.Invoke());
+                        }
+                        break;
+                    }
                     switch (ev.reply_userdata)
                     {
                         case 1:
@@ -2087,6 +2121,58 @@ public sealed class MpvPlayer : IDisposable
         }
     }
 
+    private long _awLastCheckTick, _awLostSince, _awLastFixAt;
+    private int _awFixes;
+
+    private static string? PropStr(IntPtr ctx, string name)
+    {
+        var p = mpv_get_property_string(ctx, name);
+        if (p == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUTF8(p); }
+        finally { mpv_free(p); }
+    }
+
+    /// <summary>
+    /// Sound watchdog, on the mpv event thread once a second. When the WASAPI device cannot be opened (the DAC went
+    /// to sleep, the default device changed, another program took it exclusively) mpv drops the audio track for the
+    /// rest of the file and never tries again: the picture plays on in silence until the next video. This re-selects
+    /// the track until the device answers, and writes both the loss and the recovery to the log.
+    /// </summary>
+    private void CheckAudioWatchdog(IntPtr ctx)
+    {
+        long now = Environment.TickCount64;
+        if (now - _awLastCheckTick < 1000) return;
+        _awLastCheckTick = now;
+        if (!_fileLoadedFlag || CurrentUrl == null || Paused || Buffering
+            || now - Volatile.Read(ref _lastTransitionAt) < 3500)
+        {
+            _awLostSince = 0;
+            return;
+        }
+        // "current-ao" has a value only while an audio output is open; "aid" turns to "no" when mpv gave the track up.
+        // A file without any audio keeps aid=auto and is left alone.
+        bool aoOpen = !string.IsNullOrEmpty(PropStr(ctx, "current-ao"));
+        if (aoOpen)
+        {
+            if (_awLostSince != 0 && _awFixes > 0)
+                Paths.Log($"audio watchdog: sound is back at {TimePos:F1}s after {(now - _awLostSince) / 1000.0:F1}s ({_awFixes} attempt(s))");
+            _awLostSince = 0;
+            _awFixes = 0;
+            return;
+        }
+        if (PropStr(ctx, "aid") != "no") { _awLostSince = 0; return; }
+        if (_awLostSince == 0)
+        {
+            _awLostSince = now;
+            Paths.Log($"audio watchdog: no audio output at {TimePos:F1}s (aid=no, device={PropStr(ctx, "audio-device") ?? "?"}) -> re-opening");
+        }
+        // first try at once, then every 2 s, after ten tries every 10 s: a device that is gone for good costs nothing
+        if (now - _awLastFixAt < (_awFixes < 10 ? 2000 : 10_000)) return;
+        _awLastFixAt = now;
+        _awFixes++;
+        Set("aid", "auto");
+    }
+
     /// <summary>
     /// Real-time Video &amp; A/V Sync Watchdog: runs on the mpv event thread at ~2Hz (0% UI cost).
     /// 1) Monitors real libmpv properties (`vo-configured`, `video-params/w`, `estimated-frame-number`, `avsync`, `core-idle`).
@@ -2128,6 +2214,7 @@ public sealed class MpvPlayer : IDisposable
         bool hasAvsync = mpv_get_property(ctx, "avsync", Format.Double, out double avsync) >= 0
             && !double.IsNaN(avsync) && !double.IsInfinity(avsync);
         int vw = Volatile.Read(ref _videoWidth);
+        if (vw <= 0 && _voConfigured && RefreshVideoSize(ctx)) vw = Volatile.Read(ref _videoWidth);
         bool voOk = _voConfigured && vw > 0;
 
         // Check for sustained severe A/V desync (>= 2.0s for >= 5.0s); use fast keyframe seek (never exact seek, which

@@ -32,6 +32,12 @@ internal static class GameMode
         "Code", "devenv", "rider64", "idea64", "WindowsTerminal", "cmd", "powershell", "pwsh", "conhost",
         "obs64", "obs32", "vlc", "mpv", "mpc-hc64", "PotPlayerMini64", "Spotify", "notepad", "notepad++",
         "WINWORD", "EXCEL", "POWERPNT", "Acrobat", "Photoshop", "AfterFX", "Premiere Pro", "blender",
+        // Screenshot tools: their capture overlay is a borderless fullscreen window for a second or two
+        "zipshot", "ShareX", "SnippingTool", "ScreenClippingHost", "Lightshot", "Flameshot", "Greenshot",
+        // Editors, launchers and work tools that live in game-library folders or run maximized
+        "UnrealEditor", "UnrealEditor-Cmd", "Unity", "Unity Hub", "Godot", "EpicGamesLauncher",
+        "steam", "steamwebhelper", "claude", "Antigravity", "Cursor", "Codex", "FluxCordP2P", "FluxChat",
+        "reaper", "houdini", "houdinifx", "houdinicore", "Figma", "qrenderdoc", "Resolve", "mstsc",
     };
 
     private static readonly string[] GamePathMarkers =
@@ -85,7 +91,7 @@ internal static class GameMode
 
         try
         {
-            bool detected = DetectForegroundGame(out string name);
+            bool detected = DetectForegroundGame(out string name, out nint game) && HidesFluxTube(game);
             if (detected)
             {
                 _missStreak = 0;
@@ -111,12 +117,9 @@ internal static class GameMode
         _gameName = on ? gameName : "";
         if (!changed) return;
 
-        try
-        {
-            using var p = Process.GetCurrentProcess();
-            p.PriorityClass = on ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
-        }
-        catch { }
+        // The process priority is left alone on purpose. BelowNormal put mpv's decode and audio-feed threads under
+        // every thread of the game: with all cores busy the WASAPI buffer ran dry and the sound cut out, in the one
+        // mode whose point is music while playing. The UI is already paced down to ~1 fps in the background.
 
         Paths.Log(on ? $"gamemode: ON ({gameName}) -> 0% GPU suspend" : "gamemode: OFF -> restored");
         App.Post(() =>
@@ -126,10 +129,23 @@ internal static class GameMode
         });
     }
 
-    private static bool DetectForegroundGame(out string gameName)
+    /// <summary>
+    /// The picture is only switched off when nobody can be looking at it: FluxTube is minimized or sits on the
+    /// monitor the game occupies. A video left playing on the other monitor stays on.
+    /// </summary>
+    private static bool HidesFluxTube(nint game)
+    {
+        nint own = App.Hwnd;
+        if (own == 0 || W.IsIconic(own)) return true;
+        nint a = MonitorFromWindow(game, 2 /*MONITOR_DEFAULTTONEAREST*/);
+        nint b = MonitorFromWindow(own, 2);
+        return a == 0 || b == 0 || a == b;
+    }
+
+    private static bool DetectForegroundGame(out string gameName, out nint fg)
     {
         gameName = "";
-        nint fg = GetForegroundWindow();
+        fg = GetForegroundWindow();
         if (fg == 0 || fg == App.Hwnd) return false;
 
         GetWindowThreadProcessId(fg, out uint pid);
@@ -192,16 +208,23 @@ internal static class GameMode
 
     private static bool IsWindowFullscreenOnMonitor(nint hwnd)
     {
+        // A maximized window overhangs its monitor by the frame width, so a size test alone called every
+        // maximized app a game. Borderless fullscreen means: not maximized, no caption, edges on the monitor edges.
+        if (IsZoomed(hwnd)) return false;
+        long style = GetWindowLongPtrW(hwnd, -16 /*GWL_STYLE*/);
+        long ex = GetWindowLongPtrW(hwnd, -20 /*GWL_EXSTYLE*/);
+        if ((style & 0x00C00000 /*WS_CAPTION*/) == 0x00C00000) return false;
+        // Capture overlays, on-screen tools and click-through layers are not games either
+        if ((ex & (0x00000080 /*WS_EX_TOOLWINDOW*/ | 0x00080000 /*WS_EX_LAYERED*/ | 0x08000000 /*WS_EX_NOACTIVATE*/)) != 0) return false;
         if (!GetWindowRect(hwnd, out var wr)) return false;
         nint mon = MonitorFromWindow(hwnd, 2 /*MONITOR_DEFAULTTONEAREST*/);
         if (mon == 0) return false;
         var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
         if (!GetMonitorInfoW(mon, ref mi)) return false;
-        int mw = mi.rcMonitor.Right - mi.rcMonitor.Left;
-        int mh = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
-        int ww = wr.Right - wr.Left;
-        int wh = wr.Bottom - wr.Top;
-        return mw > 0 && mh > 0 && ww >= mw - 4 && wh >= mh - 4;
+        var m = mi.rcMonitor;
+        if (m.Right - m.Left <= 0 || m.Bottom - m.Top <= 0) return false;
+        return Math.Abs(wr.Left - m.Left) <= 4 && Math.Abs(wr.Top - m.Top) <= 4
+            && Math.Abs(wr.Right - m.Right) <= 4 && Math.Abs(wr.Bottom - m.Bottom) <= 4;
     }
 
     private static string? TryGetProcessPath(uint pid)
@@ -241,6 +264,12 @@ internal static class GameMode
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetWindowLongPtrW(nint hWnd, int nIndex);
 
     [DllImport("user32.dll")]
     private static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);

@@ -1664,7 +1664,7 @@ public sealed class WatchPage : IPage
                 var vid = Shell.ExtractYouTubeId(l.Value);
                 if (vid == null) { W.Open(l.Value); break; }
                 var at = System.Text.RegularExpressions.Regex.Match(l.Value, @"[?&]t=(\d+)");
-                if (vid == Video.VideoId) { if (at.Success && mine) MpvPlayer.Instance.SeekAbsolute(int.Parse(at.Groups[1].Value)); }
+                if (vid == Video.VideoId) { if (at.Success && mine) if (int.TryParse(at.Groups[1].Value, out var atSec)) MpvPlayer.Instance.SeekAbsolute(atSec); }
                 else Shell.OpenVideo(new VideoItem { VideoId = vid }, "link");
                 break;
         }
@@ -1715,7 +1715,10 @@ public sealed class WatchPage : IPage
         var gen = _commentGen;
         _ = Task.Run(async () =>
         {
-            var (ok, err, delAct) = await InnerTube.Instance.CreateCommentAsync(createParams, text, vid);
+            // a network error used to leave "posting…" on forever: the request throws and nothing reset the flag
+            (bool ok, string? err, string? delAct) = (false, null, null);
+            try { (ok, err, delAct) = await InnerTube.Instance.CreateCommentAsync(createParams, text, vid); }
+            catch (Exception e) { err = e.Message; }
             App.Post(() =>
             {
                 _postingComment = false;

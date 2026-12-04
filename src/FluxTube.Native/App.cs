@@ -796,6 +796,10 @@ public static unsafe class App
                         // Synchronous present inside WM_SIZE eliminates black resize gutters completely!
                         Frame();
                         W.ValidateRect(h, null);
+                        // This frame usually asks for another one (text past the shaping budget, deferred thumbnail
+                        // uploads). Dropping that request left blank text and grey thumbnails after maximize or snap
+                        // until the mouse moved.
+                        if (UI.TakeAnimate() && !Gfx.Occluded) _animating = true;
                     }
                     return 0;
                 case W.WM_DPICHANGED:

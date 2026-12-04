@@ -132,6 +132,9 @@ public static class Ambient
     }
 
     /// <summary>Draws 13 pinpoint spatial GPU radial light fields around videoRect matching the exact edges of the current frame.</summary>
+    private static long _lastGlideAt;
+    private static bool _glideQueued;
+
     public static void Draw(R videoRect, string videoId, bool isShort = false)
     {
         if (!AppSettings.Current.AmbientMode || string.IsNullOrEmpty(videoId)) return;
@@ -173,7 +176,10 @@ public static class Ambient
         }
 
         // Silky per-zone exponential glide matching exact live video edges
-        float dt = (float)Math.Clamp(UI.Dt, 0.001, 0.05);
+        // Own clock: the glide is stepped at ~20 Hz when nothing else redraws (see below), so the frame delta is not it
+        long glideNow = Environment.TickCount64;
+        float dt = _lastGlideAt == 0 ? 0.016f : Math.Clamp((glideNow - _lastGlideAt) / 1000f, 0.001f, 0.12f);
+        _lastGlideAt = glideNow;
         float maxDelta = 0f;
         for (int i = 0; i < ZoneCount; i++)
         {
@@ -185,7 +191,15 @@ public static class Ambient
             float k = 1f - MathF.Exp(-dt * rate);
             _cur[i] = (c.R + (t.R - c.R) * k, c.G + (t.G - c.G) * k, c.B + (t.B - c.B) * k);
         }
-        if (maxDelta > 0.004f) UI.Animate();
+        // The picture changes all the time, so the glow never settles. Asking for the next frame on every frame kept
+        // the whole watch page redrawing at 60 fps for as long as a video played (a quarter of a core on the UI
+        // thread, measured). A soft glow needs ~20 steps a second; with the mouse moving the frames come anyway and
+        // the glide follows them at full rate.
+        if (maxDelta > 0.004f && !_glideQueued)
+        {
+            _glideQueued = true;
+            App.After(50, () => { _glideQueued = false; App.Invalidate(); });
+        }
 
         // Localized edge-faithful radial emitters: each edge casts the exact color of that edge of the video frame
         float baseAlpha = Th.Light ? 0.15f : (isShort ? 0.24f : 0.22f);

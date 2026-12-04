@@ -59,7 +59,7 @@ public static class UI
     public static int Id(string s, int i = 0) => HashCode.Combine(s, i);
     public static int Id(int a, int b) => HashCode.Combine(a, b);
 
-    public static void BeginFrame() { _cursorHand = 0; _middleOverLink = false; _anyScrollMoving = false; Sel.BeginFrame(); }
+    public static void BeginFrame() { _cursorHand = 0; _middleOverLink = false; _anyScrollMoving = false; _scrollDepth = 0; Sel.BeginFrame(); }
 
     /// <summary>The pointer is over something clickable that is not a plain Click rectangle.</summary>
     public static void Hand() => _cursorHand++;

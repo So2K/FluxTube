@@ -167,7 +167,7 @@ public sealed class StreamProxy
         };
         if (!string.IsNullOrWhiteSpace(prx))
         {
-            handler.Proxy = new WebProxy(prx);
+            handler.Proxy = DpiBypass.SafeProxy(prx);
             handler.UseProxy = true;
         }
         else
@@ -190,7 +190,7 @@ public sealed class StreamProxy
         };
         if (!string.IsNullOrWhiteSpace(prx))
         {
-            handler.Proxy = new WebProxy(prx);
+            handler.Proxy = DpiBypass.SafeProxy(prx);
             handler.UseProxy = true;
         }
         else
@@ -1150,7 +1150,7 @@ public sealed class StreamProxy
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);
 
                 var before = pos;
-                long chunkStartTick = Environment.TickCount64;
+                long readTicks = 0; // upstream read time only: time blocked on mpv's full buffer is not network speed
                 bool upstreamFailed = false;
                 try
                 {
@@ -1164,6 +1164,7 @@ public sealed class StreamProxy
                     {
                         int n;
                         idle.CancelAfter(idleTimeoutMs);
+                        long readStart = System.Diagnostics.Stopwatch.GetTimestamp();
                         try { n = await body.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, to - pos + 1)), idle.Token); }
                         catch (OperationCanceledException) when (!cts.IsCancellationRequested) { upstreamFailed = true; break; }
                         catch (Exception ex) when (ex is IOException or SocketException or HttpRequestException)
@@ -1173,6 +1174,9 @@ public sealed class StreamProxy
                             upstreamFailed = true;
                             break;
                         }
+                        // the idle timer guards the upstream read only; left armed it fires while mpv's buffer is full and kills a healthy response
+                        idle.CancelAfter(Timeout.Infinite);
+                        readTicks += System.Diagnostics.Stopwatch.GetTimestamp() - readStart;
                         if (n <= 0) break;
                         try { cache?.Write(pos, buf.AsSpan(0, n)); }
                         catch (IOException) { /* disk full or evicted: keep streaming cleanly without caching */ }
@@ -1194,7 +1198,7 @@ public sealed class StreamProxy
 
                 if (pos > before)
                 {
-                    long elapsedMs = Math.Max(1, Environment.TickCount64 - chunkStartTick);
+                    long elapsedMs = Math.Max(1, readTicks * 1000 / System.Diagnostics.Stopwatch.Frequency);
                     long gotBytes = pos - before;
                     Interlocked.Add(ref _sessionBytes, gotBytes);
                     long bps = gotBytes * 1000L / elapsedMs;

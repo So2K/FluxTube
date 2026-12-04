@@ -75,7 +75,7 @@ public static class Updater
         };
         if (!string.IsNullOrWhiteSpace(AppSettings.Current.Proxy))
         {
-            h.Proxy = new WebProxy(AppSettings.Current.Proxy);
+            h.Proxy = DpiBypass.SafeProxy(AppSettings.Current.Proxy);
             h.UseProxy = true;
         }
         var c = new HttpClient(h) { Timeout = TimeSpan.FromMinutes(15) };
@@ -416,7 +416,14 @@ public static class Updater
 
                 // Verify SHA-256 integrity before touching installed binaries!
                 var expectedSha = await expectedShaTask;
-                if (!string.IsNullOrEmpty(expectedSha))
+                // No published hash means no install. The check used to be skipped when SHA256SUMS.txt was missing or
+                // could not be fetched, so blocking that one URL was enough to get an unverified file run. Every
+                // release carries the sums file (release.yml, "Generate SHA256SUMS").
+                if (string.IsNullOrEmpty(expectedSha))
+                {
+                    try { File.Delete(part); } catch { }
+                    throw new InvalidOperationException(L.T("Не удалось получить контрольную сумму SHA-256, обновление не установлено", "Could not get the SHA-256 checksum, update not installed"));
+                }
                 {
                     App.Post(() => { Progress = 1; StatusText = L.T($"Проверяю целостность {ver} (SHA-256)…", $"Verifying {ver} (SHA-256)…"); });
                     await using var fs = File.OpenRead(part);

@@ -23,6 +23,25 @@ namespace FluxTube.Services;
 /// </summary>
 public static class DpiBypass
 {
+    /// <summary>
+    /// A proxy from text the user typed. "new WebProxy(text)" throws on anything that is not a URI, and the settings box
+    /// saves on every keystroke: one half-typed address made the InnerTube client fail to construct on the next start.
+    /// Null (no explicit proxy) for text that is not an http/https/socks address.
+    /// </summary>
+    public static System.Net.WebProxy? SafeProxy(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        try
+        {
+            var t = text.Trim();
+            if (!t.Contains("://", StringComparison.Ordinal)) t = "http://" + t;
+            if (!Uri.TryCreate(t, UriKind.Absolute, out var u) || string.IsNullOrEmpty(u.Host) || u.Port <= 0) return null;
+            if (u.Scheme is not ("http" or "https" or "socks4" or "socks4a" or "socks5")) return null;
+            return new System.Net.WebProxy(u);
+        }
+        catch { return null; }
+    }
+
     public static readonly string[] Modes = ["off", "zapret2", "zapret1", "byedpi", "goodbyedpi"];
 
     /// <summary>

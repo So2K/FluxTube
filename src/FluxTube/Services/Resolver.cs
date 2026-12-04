@@ -309,6 +309,8 @@ public sealed class Resolver
                     _onClickServer.TryRemove(videoId, out _);
                     Paths.Log($"resolve {videoId} {(s != null ? "ok" : "fail")} {sw.ElapsedMilliseconds} ms (click)");
                     Finish(videoId, tcs, s);
+                    // Forget() during the job replaced the pending entry: whoever waits on the new one must get this result too
+                    if (_pending.TryGetValue(videoId, out var later) && !ReferenceEquals(later, tcs)) Finish(videoId, later, s);
                 }
             });
         return tcs.Task;
