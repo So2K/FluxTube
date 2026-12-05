@@ -303,6 +303,11 @@ public sealed class InnerTube
             return d.S("storyboards", "playerStoryboardSpecRenderer", "spec")
                 ?? d.S("storyboards", "playerLiveStoryboardSpecRenderer", "spec");
         }
+        catch (OperationCanceledException)
+        {
+            Paths.LogVerbose($"innertube storyboard {videoId}: timed out");
+            return null;
+        }
         catch (Exception e)
         {
             Paths.Log($"innertube storyboard {videoId}: {e.Message}");

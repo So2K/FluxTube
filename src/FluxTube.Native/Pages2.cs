@@ -660,25 +660,48 @@ public sealed class SettingsPage : IPage
         _y += 30;
     }
 
-    private R Row(string label, string? hint = null, float h = 50, float reserveRight = 250, int hintLines = 1)
+    private R Row(string label, string? hint = null, float h = 50, float reserveRight = 250, int hintLines = 1, string? badge = null, uint badgeCol = 0)
     {
         var r = new R(_x, _y, _w, h);
         if (Visible(_y, h))
         {
             Gfx.FillFrosted(r, Th.Card, 10, opacity: 0.46f, border: true);
             float maxTextW = MathF.Max(120, _w - reserveRight);
-            var t = Gfx.Draw(label, _x + 16, _y + (hint == null ? (h - 19) / 2 : 8), 14, Th.Text, 400, maxTextW);
+            float badgeTotalW = 0;
+            TextRun? badgeRun = null;
+            if (!string.IsNullOrEmpty(badge))
+            {
+                badgeRun = Gfx.Text(badge, 11f, 600);
+                badgeTotalW = badgeRun.W + 14f + 8f;
+            }
+            float labelMaxW = MathF.Max(100, maxTextW - badgeTotalW);
+            float labelY = _y + (hint == null ? (h - 19) / 2 : 8);
+            var t = Gfx.Draw(label, _x + 16, labelY, 14, Th.Text, 400, labelMaxW);
+            if (badgeRun != null)
+            {
+                uint col = badgeCol != 0 ? badgeCol : Th.Warn;
+                float bx = _x + 16 + t.W + 8f;
+                float bh = 18f;
+                float bw = badgeRun.W + 14f;
+                if (bx + bw <= _x + _w - reserveRight + 16f)
+                {
+                    var br = new R(bx, labelY + (t.H - bh) * 0.5f, bw, bh);
+                    Gfx.Fill(br, Gfx.Fade(col, 0.16f), 9f);
+                    Gfx.Stroke(br, Gfx.Fade(col, 0.36f), 9f, 1f);
+                    Gfx.Draw(badgeRun, br.X + 7f, br.Y + (bh - badgeRun.H) * 0.5f, col);
+                }
+            }
             if (hint != null) Gfx.Draw(hint, _x + 16, _y + 8 + t.H + 1, 12, Th.Sub, 400, maxTextW, hintLines);
         }
         _y += h + 6;
         return r;
     }
 
-    private void ToggleRow(string key, string label, bool value, Action<bool> set, string? hint = null, string? kw = null)
+    private void ToggleRow(string key, string label, bool value, Action<bool> set, string? hint = null, string? kw = null, string? badge = null, uint badgeCol = 0)
     {
         if (!Matches(label, hint, kw)) return;
         EnsureCatHeader();
-        var r = Row(label, hint, hint == null ? 50 : 58, 90);
+        var r = Row(label, hint, hint == null ? 50 : 58, 90, badge: badge, badgeCol: badgeCol);
         if (Visible(r.Y, r.H) && UI.Toggle(UI.Id("set:" + key), new R(r.X, r.Y, r.W - 16, r.H), value)) { set(!value); Saved(); }
     }
 
@@ -1348,7 +1371,8 @@ public sealed class SettingsPage : IPage
             v => { s.AppleSmoothMotion = v; MpvPlayer.Instance.ApplySettings(); },
             L.T("Плавная GPU-интерполяция кадров и синхронизация с экраном как на iPhone / iPad ProMotion (убирает рывки 24/30 fps)",
                 "Smooth GPU frame interpolation & VSync display cadence like iPhone / iPad ProMotion (eliminates 24/30 fps judder)"),
-            "сглаживание интерполяция плавность кадры fps motion promotion apple ios vsync");
+            "сглаживание интерполяция плавность кадры fps motion promotion apple ios vsync лаги",
+            badge: L.T("Могут быть лаги в плеере", "May cause player lag"), badgeCol: Th.Warn);
         ToggleRow("suspvid", L.T("Не декодировать видео при сворачивании и в фоне", "Suspend video decode when minimized/hidden"), s.AutoSuspendVideoWhenHidden, v => s.AutoSuspendVideoWhenHidden = v, L.T("Когда окно свёрнуто или открыта другая вкладка, видео не рендерится (0% GPU), звук продолжает играть", "Suspends video decoding (0% GPU) when minimized or on another tab while audio continues"), "декодирование фон сворачивание gpu suspend decode background minimized");
         ToggleRow("shov", L.T("Подпись Shorts поверх видео при наведении", "Shorts title overlay on hover"), s.ShortsInfoOverlay, v => { s.ShortsInfoOverlay = v; Shell.PushPlayerState(); }, L.T("Включено: когда панель Shorts скрыта, канал и название появляются поверх видео при наведении.", "On: when the Shorts side panel is hidden, channel & title appear over the video on hover."), "шортс shorts подпись наведение overlay");
         ToggleRow("ap", L.T("Автовоспроизведение следующего", "Autoplay next video"), s.Autoplay, v => s.Autoplay = v, null, "автовоспроизведение следующее autoplay next");
@@ -2331,8 +2355,13 @@ public sealed class SettingsPage : IPage
                 var line = _devLogSnap[i];
                 bool keep = _devLogFilter switch
                 {
-                    1 => line.Contains("error", StringComparison.OrdinalIgnoreCase)
+                    1 => line.Contains("[ERR]", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("[WARN]", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("[CONFLICT]", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("[FATAL]", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("error", StringComparison.OrdinalIgnoreCase)
                          || line.Contains("fail", StringComparison.OrdinalIgnoreCase)
+                         || line.Contains("timed out", StringComparison.OrdinalIgnoreCase)
                          || line.Contains("empty", StringComparison.OrdinalIgnoreCase)
                          || line.Contains("died", StringComparison.OrdinalIgnoreCase)
                          || line.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase),
@@ -2366,9 +2395,9 @@ public sealed class SettingsPage : IPage
                     float ly = box.Y + 10f;
                     foreach (var line in filtered)
                     {
-                        uint col = (line.Contains("error", StringComparison.OrdinalIgnoreCase) || line.Contains("fail", StringComparison.OrdinalIgnoreCase) || line.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase))
+                        uint col = (line.Contains("[ERR]", StringComparison.OrdinalIgnoreCase) || line.Contains("[FATAL]", StringComparison.OrdinalIgnoreCase) || line.Contains("[CONFLICT]", StringComparison.OrdinalIgnoreCase) || line.Contains("[WARN]", StringComparison.OrdinalIgnoreCase) || line.Contains("error", StringComparison.OrdinalIgnoreCase) || line.Contains("fail", StringComparison.OrdinalIgnoreCase) || line.Contains("LOGIN_REQUIRED", StringComparison.OrdinalIgnoreCase))
                             ? Th.Warn
-                            : (line.Contains("frame ", StringComparison.OrdinalIgnoreCase) || line.Contains("ttff ", StringComparison.OrdinalIgnoreCase) || line.Contains("abr ", StringComparison.OrdinalIgnoreCase))
+                            : (line.Contains("frame ", StringComparison.OrdinalIgnoreCase) || line.Contains("ttff ", StringComparison.OrdinalIgnoreCase) || line.Contains("abr ", StringComparison.OrdinalIgnoreCase) || line.Contains("[DIAG]", StringComparison.OrdinalIgnoreCase))
                                 ? Th.Good
                                 : Th.Sub;
                         Gfx.Draw(line, box.X + 12f, ly, 11.5f, col, 400, box.W - 24f, 1);

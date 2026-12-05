@@ -57,7 +57,8 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
                 _proc = Process.Start(psi)!;
                 _in = _proc.StandardInput;
                 _in.AutoFlush = true;
-                _proc.ErrorDataReceived += (_, e) => { if (e.Data != null) Paths.Log($"ytsrv {name}: {e.Data}"); };
+                Paths.LogDiag("Resolver", $"ytsrv {name} started pid={_proc.Id} threads={threads} deno={(string.IsNullOrEmpty(Paths.Deno) ? "none" : "ok")}");
+                _proc.ErrorDataReceived += (_, e) => { if (e.Data != null) Paths.Log($"[WARN][ytsrv:{name}] {e.Data}"); };
                 _proc.BeginErrorReadLine();
                 var proc = _proc;
                 _ = Task.Run(async () =>
@@ -71,6 +72,12 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
                             if (n.S("id") is { } rid && _waiting.TryRemove(rid, out var w)) w.TrySetResult(n);
                         }
                         catch { }
+                    }
+                    if (!_waiting.IsEmpty)
+                    {
+                        int exitCode = -1;
+                        try { if (proc.HasExited) exitCode = proc.ExitCode; } catch { }
+                        Paths.LogConflict("Resolver", $"ytsrv {name} exited (code={exitCode}) with {_waiting.Count} pending job(s): {string.Join(", ", _waiting.Keys.Take(5))}");
                     }
                     foreach (var w in _waiting.Values) w.TrySetException(new IOException("resolver exited"));
                     _waiting.Clear();
@@ -87,7 +94,7 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
     }
 
     /// <summary>Sends a job and waits for its answer. tag only makes the request id readable in logs.</summary>
-    public async Task<JsonNode> Ask(JsonObject req, string tag, int timeoutSeconds = 40)
+    public async Task<JsonNode> Ask(JsonObject req, string tag, int timeoutSeconds = 25)
     {
         var rid = tag + "#" + name + Interlocked.Increment(ref _seq);
         req["id"] = rid;
@@ -96,7 +103,12 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
         try
         {
             lock (_lock) { _lastUse = Environment.TickCount64; _in!.WriteLine(req.ToJsonString()); }
-            return await w.Task.WaitAsync(TimeSpan.FromSeconds(timeoutSeconds));
+            try { return await w.Task.WaitAsync(TimeSpan.FromSeconds(timeoutSeconds)); }
+            catch (TimeoutException)
+            {
+                Paths.LogConflict("Resolver", $"ytsrv {name} timed out after {timeoutSeconds}s for {tag} (inFlight={_waiting.Count})");
+                throw new TimeoutException($"resolver {name} timed out after {timeoutSeconds}s");
+            }
         }
         finally { _waiting.TryRemove(rid, out _); }
     }
@@ -155,7 +167,8 @@ public sealed class Resolver
     private int _savePending;
     private static string LinkCachePath => Path.Combine(Paths.Data, "stream_links.json");
     private readonly SemaphoreSlim _slots = new(4, 4);
-    private readonly PyServer _click = new("click", 2, 6 * 60);
+    private readonly PyServer _click = new("click", 3, 6 * 60);
+    private readonly ConcurrentDictionary<string, Task<StreamInfo?>> _exactPending = new();
     // 4 separate GIL-free Python workers (1 thread each) -> 4x faster background prefetching with zero Python GIL contention!
     private readonly PyServer[] _bgPool = [new("bg0", 1, 3 * 60), new("bg1", 1, 3 * 60), new("bg2", 1, 3 * 60), new("bg3", 1, 3 * 60)];
     private readonly ConcurrentQueue<PyServer> _freeBg = new();
@@ -422,25 +435,34 @@ public sealed class Resolver
 
     /// <summary>
     /// A fresh link for exactly these formats: used to continue a stream that is partly in the disk cache
-    /// (a new link for the same itag continues the same file).
+    /// (a new link for the same itag continues the same file). Deduplicated per videoId+itags.
     /// </summary>
     public Task<StreamInfo?> GetExactAsync(string videoId, int vitag, int aitag)
-        => Task.Run(() => _click.Ensure() ? ViaServerAsync(_click, videoId, aitag > 0 ? $"{vitag}+{aitag}" : vitag.ToString()) : Task.FromResult<StreamInfo?>(null));
+    {
+        var fmt = aitag > 0 ? $"{vitag}+{aitag}" : vitag.ToString();
+        var key = $"{videoId}:{fmt}";
+        return _exactPending.GetOrAdd(key, k => Task.Run(async () =>
+        {
+            try { return _click.Ensure() ? await ViaServerAsync(_click, videoId, fmt, timeoutSeconds: 20).ConfigureAwait(false) : null; }
+            finally { _exactPending.TryRemove(k, out _); }
+        }));
+    }
 
     // ---------------- backends ----------------
 
-    private async Task<StreamInfo?> ViaServerAsync(PyServer srv, string id, string? format)
+    private async Task<StreamInfo?> ViaServerAsync(PyServer srv, string id, string? format, int timeoutSeconds = 25)
     {
         var req = new JsonObject
         {
             ["url"] = "https://www.youtube.com/watch?v=" + id,
             ["format"] = format ?? Format,
+            ["exact"] = format != null,
             ["cookies"] = CookieStore.IsLoggedIn ? Paths.Cookies : null,
             ["proxy"] = YtDlp.EffectiveProxy,
         };
         try
         {
-            var n = await srv.Ask(req, id);
+            var n = await srv.Ask(req, id, timeoutSeconds);
             if (n["ok"]?.GetValue<bool>() != true)
             {
                 var error = n.S("error") ?? "YouTube не вернул ссылку на видео";
@@ -449,6 +471,11 @@ public sealed class Resolver
                 return null;
             }
             return ToStream(id, n);
+        }
+        catch (TimeoutException e)
+        {
+            Paths.Log($"resolve {id}: {e.Message}");
+            return null;
         }
         catch (Exception e)
         {
@@ -576,7 +603,7 @@ public sealed class Resolver
         // If YouTube re-encoded this itag with a different byte length, drop stale cache cleanly instead of failing playback!
         if (proxy.LengthOf(id, vitag) is > 0 and var have && Clen(video) is > 0 and var got && have != got)
         {
-            Paths.Log($"resolve {id}: itag {vitag} length changed ({have} -> {got}), invalidating stale cache");
+            Paths.LogConflict("Resolver", $"{id}: itag {vitag} content-length mismatch ({have} -> {got}), invalidating stale cache");
             proxy.InvalidateItag(id, vitag);
         }
         double? ldb = null;

@@ -17,30 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Мгновенная загрузка видео без зависаний и очередей",
-            "Клик по любому ролику обходит фоновые очереди предзагрузки и отменяет лишние качки, параллельная гонка зеркал YouTube (GGC) мгновенно обходит повисшие узлы вместо ожидания 5–7 секунд, а окно и плеер прогреваются с первого кадра.",
-            "Instant Zero-Queue Video Start & GGC Failover",
-            "Video clicks bypass background prefetch queues and cancel competing downloads immediately, Happy-Eyeballs GGC hedging routes around stalled servers in milliseconds instead of 5–7s timeouts, and the player pre-warms at launch."),
+            "Исправлены зависания при загрузке видео и рефреш ссылок",
+            "Устранены 60–100-секундные зависания резолвера при сетевых таймаутах, шторм параллельных обновлений ссылок в прокси, повторные загрузки из кэша и ложные ошибки QuickStream (LOGIN_REQUIRED / TVHTML5).",
+            "Fixed Video Load Hangs & Stream Refresh Storms",
+            "Eliminated 60–100s resolver hangs on network timeouts, duplicate proxy link refresh storms, repeated cache reloads, and QuickStream LOGIN_REQUIRED/TVHTML5 retry loops."),
         new(
-            "Перехват YouTube из любого браузера (без расширений)",
-            "Когда в Chrome, Edge, Яндекс, Opera, Brave, Firefox и др. открывается youtube.com или youtu.be — FluxTube сам выходит на передний план, открывает ссылку у себя и закрывает дублирующую вкладку. Включено по умолчанию, можно выключить в Настройках.",
-            "Universal Browser YouTube Interceptor (Zero Extensions)",
-            "Opening youtube.com or youtu.be in Chrome, Edge, Yandex, Opera, Brave, Firefox, etc. automatically opens it in FluxTube and closes the duplicate browser tab. Enabled by default, toggleable in Settings."),
+            "Подробная диагностика конфликтов и ошибок в app.log",
+            "В журнал добавлены миллисекунды, потоки ([UI]/[T*]), теги [DIAG]/[WARN]/[CONFLICT]/[ERR]/[FATAL], стартовая проверка инструментов и перехват фоновых исключений. Живой фильтр во вкладке «Разработчикам» подсвечивает все конфликты.",
+            "Detailed Conflict & Error Diagnostics in app.log",
+            "Added millisecond timestamps, thread tags ([UI]/[T*]), [DIAG]/[WARN]/[CONFLICT]/[ERR]/[FATAL] markers, startup tool checks, and global background exception capture with live Developer tab highlighting."),
         new(
-            "+7 новых бит-эффектов и дрифт-машинка без врезаний",
-            "Добавлены «Ударная волна», «Киберсетка», «Импульс», «Синтвейв», «Калейдоскоп», «Плазма» и «Нейросеть» с мягким, комфортным для глаз свечением и сильной реакцией на бит. Машинка в «Дрифте» больше никогда не врезается в стены. Сверху вернулась удобная кнопка эффектов (ЛКМ — следующий, ПКМ — список).",
-            "+7 New Beat Effects & Zero-Crash Drift Car",
-            "Added Beat Shockwave, Cyber Grid, Pulse Rings, Synthwave, Kaleidoscope, Plasma, and Neural Web with eye-friendly glow and strong beat response. The Drift Car never hits walls, and the dedicated FX button is back on top."),
-        new(
-            "Тряска текста только на 300% и список всех биндов",
-            "Текст и кнопки больше не трясутся при обычной громкости — режим овердрайва включается только на 300%. В Настройках появился полный список всех горячих клавиш (биндов), а уведомление про FLAC-серверы больше не спамит.",
-            "300% Volume Text Overdrive & Keybinds List",
-            "Text stays rock-steady below 300% volume and only shakes in 300% overdrive. Added a complete Keyboard Shortcuts reference in Settings and silenced repeated offline FLAC notices."),
-        new(
-            "Игровой режим (0% GPU) и быстрые настройки по умолчанию",
-            "FluxTube сам определяет игры, снижает нагрузку на GPU до ~0% и оставляет звук. Компактная верхняя панель музыкальной сцены, «Адаптивная (видео)» тема и iOS-сглаживание включены сразу.",
-            "Auto Game Mode (0% GPU) & Fast Defaults",
-            "FluxTube auto-detects games to drop GPU usage to ~0% while keeping audio playing, with a sleek compact Music Stage header, Adaptive (Video) theme, and iOS Smooth Motion on by default."),
+            "Стабильность чата, превью, Game Mode и восстановления видео",
+            "Исправлен бесконечный цикл 400 Bad Request в лайв-чате, убран спам таймаутов storyboard, добавлены ShareX и лаунчеры в исключения Game Mode, а также устранены ложные срабатывания video restore nudge.",
+            "Live Chat, Storyboard, Game Mode & Video Restore Fixes",
+            "Fixed live chat 400 Bad Request loops, silenced storyboard timeout spam, excluded ShareX and game launchers from Game Mode, and eliminated false video restore nudges."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

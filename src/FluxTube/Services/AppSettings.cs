@@ -90,8 +90,8 @@ public sealed class AppSettings
     public bool TheaterMode { get; set; } = true;
     /// <summary>Video player OSC style ("flux" = FluxTube floating glass dock matching app style, "youtube" = classic YouTube edge bar), persisted across restarts.</summary>
     public string PlayerStyle { get; set; } = "youtube";
-    /// <summary>Apple iOS ProMotion-style smooth video motion (GPU temporal frame interpolation + VSync display-resample + Retina scaling).</summary>
-    public bool AppleSmoothMotion { get; set; } = true;
+    /// <summary>Apple iOS ProMotion-style smooth video motion (GPU temporal frame interpolation + VSync display-resample + Retina scaling). Off by default.</summary>
+    public bool AppleSmoothMotion { get; set; } = false;
     /// <summary>Enables the detailed Video &amp; Channel Analytics studio button with animated charts on WatchPage and ChannelPage.</summary>
     public bool AnalyticsEnabled { get; set; } = true;
     /// <summary>Seasonal overlay effect that can be applied on top of ANY theme: "none", "newyear" (snowflakes), or "halloween" (pumpkins).</summary>

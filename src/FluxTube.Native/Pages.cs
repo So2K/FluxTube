@@ -1534,24 +1534,38 @@ public sealed class WatchPage : IPage
                 }
                 catch (Exception e)
                 {
-                    Paths.Log("live chat poll: " + e.Message);
                     consecutiveErrors++;
+                    bool isBadReq = e.Message.Contains("400", StringComparison.Ordinal) || e.Message.Contains("Bad Request", StringComparison.OrdinalIgnoreCase);
+                    if (consecutiveErrors <= 3 || consecutiveErrors % 5 == 0)
+                        Paths.Log("live chat poll: " + e.Message);
                     // Auto-recover from transient YouTube 503 / expired continuation by fetching a fresh live chat token
-                    if (consecutiveErrors >= 2)
+                    if (consecutiveErrors == 2 || (isBadReq && consecutiveErrors == 4))
                     {
                         try
                         {
                             var fresh = await InnerTube.Instance.WatchAsync(vid).ConfigureAwait(false);
-                            if (gen == _chatGen && !string.IsNullOrEmpty(fresh.LiveChatToken))
+                            if (gen == _chatGen && !string.IsNullOrEmpty(fresh.LiveChatToken) && fresh.LiveChatToken != cur)
                             {
                                 cur = fresh.LiveChatToken;
                                 _chatToken = cur;
                                 consecutiveErrors = 0;
+                                continue;
+                            }
+                            if (gen == _chatGen && string.IsNullOrEmpty(fresh.LiveChatToken))
+                            {
+                                Paths.Log("live chat poll: chat ended or unavailable, stopping");
+                                break;
                             }
                         }
                         catch { }
                     }
-                    await Task.Delay(2000).ConfigureAwait(false);
+                    if (isBadReq && consecutiveErrors >= 5)
+                    {
+                        Paths.Log("live chat poll: repeated 400 Bad Request, stopping");
+                        break;
+                    }
+                    int backoffMs = Math.Min(30_000, 2000 * (1 << Math.Min(consecutiveErrors - 1, 4)));
+                    await Task.Delay(backoffMs).ConfigureAwait(false);
                 }
             }
         });
@@ -1642,8 +1656,12 @@ public sealed class WatchPage : IPage
             }
             catch (Exception e)
             {
-                Paths.Log("watch info: " + e);
-                App.Post(() => { if (gen != _infoGen) return; _infoLoading = false; _note = L.T("Описание и похожие не загрузились: ", "Failed to load description & related: ") + e.Message; App.Invalidate(); });
+                bool isNetOrTimeout = e is OperationCanceledException or TimeoutException or HttpRequestException;
+                Paths.Log("watch info: " + (isNetOrTimeout ? (e.InnerException?.Message ?? e.Message) : e.ToString()));
+                var uiErr = e is OperationCanceledException or TimeoutException
+                    ? L.T("Превышено время ожидания ответа YouTube", "YouTube request timed out")
+                    : (e.InnerException?.Message ?? e.Message);
+                App.Post(() => { if (gen != _infoGen) return; _infoLoading = false; _note = L.T("Описание и похожие не загрузились: ", "Failed to load description & related: ") + uiErr; App.Invalidate(); });
             }
         });
     }

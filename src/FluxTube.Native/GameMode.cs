@@ -33,10 +33,12 @@ internal static class GameMode
         "obs64", "obs32", "vlc", "mpv", "mpc-hc64", "PotPlayerMini64", "Spotify", "notepad", "notepad++",
         "WINWORD", "EXCEL", "POWERPNT", "Acrobat", "Photoshop", "AfterFX", "Premiere Pro", "blender",
         // Screenshot tools: their capture overlay is a borderless fullscreen window for a second or two
-        "zipshot", "ShareX", "SnippingTool", "ScreenClippingHost", "Lightshot", "Flameshot", "Greenshot",
+        "zipshot", "ShareX", "SnippingTool", "ScreenClippingHost", "Lightshot", "Flameshot", "Greenshot", "PicPick",
         // Editors, launchers and work tools that live in game-library folders or run maximized
         "UnrealEditor", "UnrealEditor-Cmd", "Unity", "Unity Hub", "Godot", "EpicGamesLauncher",
-        "steam", "steamwebhelper", "claude", "Antigravity", "Cursor", "Codex", "FluxCordP2P", "FluxChat",
+        "steam", "steamwebhelper", "launcher", "RiotClientUx", "RiotClientServices",
+        "Battle.net", "EADesktop", "upc", "GalaxyClient", "XboxPcApp",
+        "claude", "Antigravity", "Cursor", "Codex", "FluxCordP2P", "FluxChat",
         "reaper", "houdini", "houdinifx", "houdinicore", "Figma", "qrenderdoc", "Resolve", "mstsc",
     };
 

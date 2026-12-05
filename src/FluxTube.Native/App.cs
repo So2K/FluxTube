@@ -122,9 +122,21 @@ public static unsafe class App
     {
         if (args.Length >= 4 && args[0] == "--dpi-watchdog")
             return DpiBypass.RunElevatedWatchdog(args);
+        Paths.MarkUiThread();
+        AppDomain.CurrentDomain.UnhandledException += (_, ev) =>
+        {
+            if (ev.ExceptionObject is Exception ex) Paths.LogFatal($"AppDomain(terminating={ev.IsTerminating})", ex);
+            else Paths.Log($"[FATAL][AppDomain] terminating={ev.IsTerminating} obj={ev.ExceptionObject}");
+        };
+        TaskScheduler.UnobservedTaskException += (_, ev) =>
+        {
+            Paths.LogError("UnobservedTask", "background task faulted", ev.Exception);
+            ev.SetObserved();
+        };
         Paths.MigrateOldData();
         // Fast ~12ms URL router: forwards non-YouTube URLs straight to user's browser & routes YouTube URLs to open FluxTube!
         if (LinkRouter.TryHandleCliRoute(args)) return 0;
+        Paths.LogSessionHeader();
         // SustainedLowLatency prevents stop-the-world Gen2 GC pauses during 144Hz scrolling & Music Mode
         GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
         ConfigurePlaybackPriority();
@@ -136,7 +148,7 @@ public static unsafe class App
         }
         catch (Exception e)
         {
-            Paths.Log("FATAL: " + e);
+            Paths.LogFatal("Main", e);
             return 1;
         }
         finally
@@ -998,7 +1010,7 @@ public static unsafe class App
                     while (_posts.TryDequeue(out var a))
                     {
                         try { a(); }
-                        catch (Exception e) { Paths.Log("post: " + e); }
+                        catch (Exception e) { Paths.LogError("UI.Post", "callback threw", e); }
                     }
                     Invalidate();
                     return 0;
@@ -1018,7 +1030,7 @@ public static unsafe class App
                             var act = _timers[i].Act;
                             _timers.RemoveAt(i);
                             fired = true;
-                            try { act(); } catch (Exception e) { Paths.Log("timer: " + e); }
+                            try { act(); } catch (Exception e) { Paths.LogError("UI.Timer", "callback threw", e); }
                         }
                         RescheduleAfterTimer();
                         if (fired) Invalidate();

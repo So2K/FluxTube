@@ -35,10 +35,12 @@ public static class QuickStream
     private static long _visionBlockedUntil;
     private static long _questBlockedUntil;
     private static long _tvBlockedUntil;
+    private static long _netBackoffUntil;
     private static bool IsVisionBlocked => Environment.TickCount64 < Interlocked.Read(ref _visionBlockedUntil);
     private static bool IsQuestBlocked => Environment.TickCount64 < Interlocked.Read(ref _questBlockedUntil);
     private static bool IsTvBlocked => !CookieStore.IsLoggedIn || Environment.TickCount64 < Interlocked.Read(ref _tvBlockedUntil);
-    public static bool IsBlocked => IsVisionBlocked && IsQuestBlocked && IsTvBlocked;
+    private static bool IsNetBackedOff => Environment.TickCount64 < Interlocked.Read(ref _netBackoffUntil);
+    public static bool IsBlocked => IsNetBackedOff || (IsVisionBlocked && IsQuestBlocked && IsTvBlocked);
     private static readonly object _visitorLock = new();
     private static Task<string?>? _visitor;
     private static DateTime _visitorAt;
@@ -359,6 +361,7 @@ public static class QuickStream
         Interlocked.Exchange(ref _visionBlockedUntil, 0);
         Interlocked.Exchange(ref _questBlockedUntil, 0);
         Interlocked.Exchange(ref _tvBlockedUntil, 0);
+        Interlocked.Exchange(ref _netBackoffUntil, 0);
         try { if (File.Exists(QuickLinkCachePath)) File.Delete(QuickLinkCachePath); } catch { }
     } // quality or account changed
 
@@ -1117,6 +1120,8 @@ public static class QuickStream
     public static string? StoryboardSpec(string videoId) => _specs.TryGetValue(videoId, out var s) && s.Length > 0 ? s : null;
 
     private static readonly ConcurrentDictionary<string, Task> _specTasks = new();
+    private static readonly ConcurrentDictionary<string, long> _specFailUntil = new();
+    private static readonly ConcurrentDictionary<string, Task<StreamInfo?>> _exactTasks = new();
 
     /// <summary>
     /// Makes sure we know where the seek-bar frame previews are. A video played from the disk cache may never
@@ -1125,12 +1130,13 @@ public static class QuickStream
     public static Task EnsureSpecAsync(string videoId)
     {
         if (_specs.ContainsKey(videoId)) return Task.CompletedTask;
+        if (_specFailUntil.TryGetValue(videoId, out var until) && Environment.TickCount64 < until) return Task.CompletedTask;
         return _specTasks.GetOrAdd(videoId, id => Task.Run(async () =>
         {
             try
             {
                 string? spec = null;
-                if (!IsVisionBlocked)
+                if (!IsVisionBlocked && !IsNetBackedOff)
                 {
                     var visitor = await VisitorAsync();
                     if (visitor != null)
@@ -1150,6 +1156,7 @@ public static class QuickStream
                 {
                     TrimCache(_specs, 180);
                     _specs[id] = spec;
+                    _specFailUntil.TryRemove(id, out _);
                 }
                 else
                 {
@@ -1157,7 +1164,18 @@ public static class QuickStream
                     _specs[id] = "";
                 }
             }
-            catch (Exception e) { Paths.Log($"storyboard spec {id}: {e.Message}"); }
+            catch (OperationCanceledException)
+            {
+                TrimCache(_specFailUntil, 180);
+                _specFailUntil[id] = Environment.TickCount64 + 60_000;
+                Paths.LogVerbose($"storyboard spec {id}: timed out");
+            }
+            catch (Exception e)
+            {
+                TrimCache(_specFailUntil, 180);
+                _specFailUntil[id] = Environment.TickCount64 + 60_000;
+                Paths.Log($"storyboard spec {id}: {e.Message}");
+            }
             finally { _specTasks.TryRemove(id, out _); }
         }));
     }
@@ -1204,7 +1222,16 @@ public static class QuickStream
     /// <summary>
     /// A link for exactly these formats, for a stream that is partly in the disk cache: the same videoId+itag continues the same file.
     /// </summary>
-    public static Task<StreamInfo?> GetExactAsync(string videoId, int vitag, int aitag) => Task.Run(() => ResolveAsync(videoId, vitag, aitag, fastClick: true));
+    public static Task<StreamInfo?> GetExactAsync(string videoId, int vitag, int aitag)
+    {
+        if (IsBlocked) return Task.FromResult<StreamInfo?>(null);
+        var key = $"{videoId}:{vitag}:{aitag}";
+        return _exactTasks.GetOrAdd(key, k => Task.Run(async () =>
+        {
+            try { return await ResolveAsync(videoId, vitag, aitag, fastClick: true).ConfigureAwait(false); }
+            finally { _exactTasks.TryRemove(k, out _); }
+        }));
+    }
 
     private static long Num(JsonNode? f, string k)
     {
@@ -1274,12 +1301,14 @@ public static class QuickStream
             }
         }
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-        using var resp = await Http.SendAsync(req);
-        return JsonNode.Parse(await resp.Content.ReadAsStringAsync());
+        using var cts = new CancellationTokenSource(AppSettings.Current.SlowNetMode ? 9_000 : 5_500);
+        using var resp = await Http.SendAsync(req, cts.Token);
+        return JsonNode.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
     }
 
     private static async Task<StreamInfo?> ResolveAsync(string id, int wantV, int wantA, bool fastClick = false, TaskCompletionSource<StreamInfo?>? cutThroughTcs = null)
     {
+        if (IsBlocked) return null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
@@ -1287,13 +1316,22 @@ public static class QuickStream
             if (visitor == null) { Paths.Log($"quick {id}: no visitor id"); return null; }
             // Try whole-stream Vision -> Quest (anonymous) -> authenticated TVHTML5 (bypasses LOGIN_REQUIRED in ~200ms!)
             var clients = wantV == 0 ? new[] { Vision, Quest, Tv } : new[] { Vision, Tv };
+            bool triedAny = false;
             foreach (var client in clients)
             {
                 if (client == Vision && IsVisionBlocked) continue;
                 if (client == Quest && IsQuestBlocked) continue;
                 if (client == Tv && IsTvBlocked) continue;
+                triedAny = true;
                 JsonNode? n;
-                try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); } catch (Exception e) { Paths.Log($"quick {id} {client.Name}: {e.Message}"); continue; }
+                try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); }
+                catch (Exception e)
+                {
+                    Paths.LogError("QuickStream", $"{id} {client.Name} failed -> 15s net backoff", e);
+                    // Network timeout / socket block affects all clients equally: back off briefly instead of stalling 24s!
+                    Interlocked.Exchange(ref _netBackoffUntil, Environment.TickCount64 + 15_000);
+                    break;
+                }
                 if (n == null) continue;
                 var apiMs = sw.ElapsedMilliseconds;
                 var s = await FromResponse(client, id, n, wantV, wantA, previewMaxHeight: 0, fastClick: fastClick, cutThroughTcs: cutThroughTcs);
@@ -1302,9 +1340,9 @@ public static class QuickStream
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");
                     return s;
                 }
-                if (client == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 180_000);
+                if (client == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 5 * 60_000);
             }
-            Paths.Log($"quick {id}: no client gave a playable stream ({sw.ElapsedMilliseconds} ms)");
+            if (triedAny) Paths.Log($"quick {id}: no client gave a playable stream ({sw.ElapsedMilliseconds} ms)");
             return null;
         }
         catch (Exception e)
@@ -1345,13 +1383,20 @@ public static class QuickStream
         {
             var status = n.S("playabilityStatus", "status");
             var reason = n.S("playabilityStatus", "reason") ?? "";
-            if (status == "LOGIN_REQUIRED" && (reason.Contains("бот", StringComparison.OrdinalIgnoreCase)
-                || reason.Contains("bot", StringComparison.OrdinalIgnoreCase)))
+            bool isAgeGate = reason.Contains("age", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("возраст", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("18", StringComparison.OrdinalIgnoreCase);
+            if (status == "LOGIN_REQUIRED" && !isAgeGate)
             {
                 if (c == Vision) Interlocked.Exchange(ref _visionBlockedUntil, Environment.TickCount64 + 5 * 60_000);
-                else Interlocked.Exchange(ref _questBlockedUntil, Environment.TickCount64 + 5 * 60_000);
+                else if (c == Quest) Interlocked.Exchange(ref _questBlockedUntil, Environment.TickCount64 + 5 * 60_000);
+                else if (c == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 5 * 60_000);
+                Paths.LogConflict("QuickStream", $"{id} {c.Name}: {status} ({reason}) -> cooldown 5m");
             }
-            Paths.Log($"quick {id} {c.Name}: {status} {reason}");
+            else
+            {
+                Paths.LogWarn("QuickStream", $"{id} {c.Name}: {status} {reason}");
+            }
             return null;
         }
         if (n.S("storyboards", "playerStoryboardSpecRenderer", "spec") is { Length: > 0 } spec)

@@ -40,18 +40,36 @@ def emit(obj):
         sys.stdout.flush()
 
 
-def ydl_for(cookies, proxy, fmt, mark, fast):
+class _SilentLogger:
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): pass
+
+
+_SILENT_LOGGER = _SilentLogger()
+
+
+def _is_network_error(err_l):
+    return any(k in err_l for k in (
+        "timed out", "timeout", "transporterror", "connection",
+        "failed to resolve", "name or service", "unreachable",
+        "reset by peer", "access permissions", "proxyerror",
+    ))
+
+
+def ydl_for(cookies, proxy, fmt, mark, fast, silent=False):
     try:
         cookie_stamp = os.stat(cookies).st_mtime_ns if cookies else None
     except OSError:
         cookie_stamp = None
-    key = (cookies, cookie_stamp, proxy, fmt, mark, fast)
+    key = (cookies, cookie_stamp, proxy, fmt, mark, fast, silent)
     cache = getattr(local, "ydls", None)
     if cache is None:
         cache = local.ydls = {}
     if key in cache:
         return cache[key]
-    if len(cache) >= 8:
+    if len(cache) >= 12:
         cache.clear()
     opts = {
         "quiet": True,
@@ -62,10 +80,13 @@ def ydl_for(cookies, proxy, fmt, mark, fast):
         "mark_watched": mark,
         "cachedir": CACHE,
         "socket_timeout": 8,
-        "retries": 2,
+        "retries": 1,
+        "extractor_retries": 1,
         # Fast path skips HLS for low-latency VOD; full fallback keeps HLS enabled for LIVE streams & HLS-only videos!
         "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"] if fast else ["translated_subs"], "player_skip": FAST_SKIP if fast else []}},
     }
+    if silent:
+        opts["logger"] = _SILENT_LOGGER
     if cookies:
         opts["cookiefile"] = cookies
     if proxy:
@@ -86,10 +107,10 @@ def pick(info):
     return info, None
 
 
-def extract(job, fast, fmt_override=None, no_cookies=False):
+def extract(job, fast, fmt_override=None, no_cookies=False, silent=False):
     cookies = None if no_cookies else job.get("cookies")
     fmt = fmt_override or job.get("format") or "bv*[height<=?1080]+ba/b"
-    ydl = ydl_for(cookies, job.get("proxy"), fmt, bool(job.get("mark")), fast)
+    ydl = ydl_for(cookies, job.get("proxy"), fmt, bool(job.get("mark")), fast, silent=silent)
     return ydl.extract_info(job["url"], download=False)
 
 
@@ -97,18 +118,22 @@ def work():
     while True:
         job = jobs.get()
         t0 = time.time()
+        exact = bool(job.get("exact"))
         try:
             try:
-                info = extract(job, True)
+                # Suppress speculative stderr spam on the fast path; real failures are logged on the fallback.
+                info = extract(job, True, silent=True)
             except Exception as e:
                 err_l = str(e).lower()
-                # A full extraction cannot fix an account challenge; repeating it only delays the click.
-                if "sign in to confirm" in err_l or "not a bot" in err_l:
+                # A full extraction cannot fix an account challenge or a dead network; repeating it only blocks the worker.
+                if "sign in to confirm" in err_l or "not a bot" in err_l or _is_network_error(err_l):
                     raise
                 try:
-                    info = extract(job, False)  # full extraction (includes HLS for live / SABR-only videos!)
+                    info = extract(job, False, silent=not exact)  # full extraction (includes HLS for live / SABR-only videos!)
                 except Exception as e2:
                     err2_l = str(e2).lower()
+                    if _is_network_error(err2_l) or exact:
+                        raise
                     if "requested format is not available" in err2_l or "no video formats" in err2_l:
                         info = extract(job, False, fmt_override="bv*+ba/b")
                     elif job.get("cookies") and "private" not in err2_l and "members" not in err2_l and "age" not in err2_l:

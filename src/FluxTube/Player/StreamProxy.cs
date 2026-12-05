@@ -817,7 +817,7 @@ public sealed class StreamProxy
                 catch (Exception ex)
                 {
                     tcs.TrySetResult(false);
-                    if (!e.Fragile && e.Url != null && e.Retries > 0) Paths.Log("prefill: " + ex.Message);
+                    if (!e.Fragile && e.Url != null && e.Retries > 0) Paths.LogVerbose("prefill: " + ex.Message);
                 }
                 finally
                 {
@@ -963,42 +963,69 @@ public sealed class StreamProxy
         return await other.ConfigureAwait(false);
     }
 
+    private static readonly ConcurrentDictionary<string, Task<bool>> _refreshing = new();
+
     /// <summary>
     /// The link stopped working or stalled in the middle of a video: ask for a fresh link for the same
-    /// formats (QuickStream first, yt-dlp Resolver fallback). The answer lands in the same entries, so the stream carries on seamlessly.
+    /// formats (QuickStream first, yt-dlp Resolver fallback). Deduplicated per videoId so audio + video sockets share one refresh.
     /// </summary>
-    private static async Task<bool> RefreshLinkAsync(Entry e, bool force = false, bool preferResolver = false)
+    private static Task<bool> RefreshLinkAsync(Entry e, bool force = false, bool preferResolver = false)
     {
-        if (e.External) return false;
+        if (e.External) return Task.FromResult(false);
         var dot = e.Key.IndexOf('.');
-        var cooldown = force ? TimeSpan.FromSeconds(8) : TimeSpan.FromSeconds(25);
-        if (dot != 11 || DateTime.UtcNow - e.RefreshedAt < cooldown) return false;
-        e.RefreshedAt = DateTime.UtcNow;
+        if (dot != 11) return Task.FromResult(false);
         var id = e.Key[..dot];
+
+        if (_refreshing.TryGetValue(id, out var inflight))
+        {
+            Paths.LogVerbose($"[CONFLICT][Proxy] {e.Key}: joined in-flight link refresh for {id}");
+            return inflight;
+        }
+
+        var cooldown = force ? TimeSpan.FromSeconds(8) : TimeSpan.FromSeconds(25);
+        string? old;
+        lock (e)
+        {
+            if (DateTime.UtcNow - e.RefreshedAt < cooldown) return Task.FromResult(false);
+            e.RefreshedAt = DateTime.UtcNow;
+            old = e.Url;
+        }
+
         var known = Db.CacheVideo(id);
         int vitag = known?.Vitag ?? (int.TryParse(e.Key[(dot + 1)..], out var parsedItag) ? parsedItag : 0);
         int aitag = known?.Aitag ?? 0;
-        if (vitag <= 0) return false;
-        var old = e.Url;
-        try
+        if (vitag <= 0) return Task.FromResult(false);
+
+        return _refreshing.GetOrAdd(id, k => Task.Run(async () =>
         {
-            QuickStream.Forget(id);
-            StreamInfo? s = null;
-            if (!preferResolver && e.AuthFails < 2)
+            try
             {
-                try { s = await QuickStream.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(10)); }
-                catch { }
+                StreamInfo? s = null;
+                if (!preferResolver && e.AuthFails < 2 && !QuickStream.IsBlocked)
+                {
+                    QuickStream.Forget(id);
+                    try { s = await QuickStream.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false); }
+                    catch { }
+                }
+                if (s == null || e.Url == old)
+                {
+                    try { s = await Resolver.Instance.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false); }
+                    catch { }
+                }
+                bool got = s != null && e.Url != old;
+                Paths.Log($"proxy {e.Key}: link refreshed -> {(got ? "new link ok" : "no new link")}");
+                return got;
             }
-            if (s == null || e.Url == old)
+            catch (Exception ex)
             {
-                try { s = await Resolver.Instance.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(18)); }
-                catch { }
+                Paths.Log($"proxy {e.Key}: link refresh failed: {ex.Message}");
+                return false;
             }
-            bool got = s != null && e.Url != old;
-            Paths.Log($"proxy {e.Key}: link refreshed -> {(got ? "new link ok" : "no new link")}");
-            return got;
-        }
-        catch (Exception ex) { Paths.Log($"proxy {e.Key}: link refresh failed: {ex.Message}"); return false; }
+            finally
+            {
+                _refreshing.TryRemove(k, out _);
+            }
+        }));
     }
 
     private async Task<HttpResponseMessage> FetchAsync(Entry e, long from, long to, CancellationToken ct, bool starterOnly = false, bool mayRefresh = false, bool forceNewConnection = false, bool fastHedge = false)
@@ -1097,7 +1124,7 @@ public sealed class StreamProxy
                 Span<byte> hdr = stackalloc byte[16];
                 if (cache.Read(0, hdr) == 16 && !PlausibleStart(hdr))
                 {
-                    Paths.Log($"proxy {key}: cached start is not media data, fetching again");
+                    Paths.LogConflict("Proxy", $"{key}: cached start is not media data, invalidating cache");
                     cache.Invalidate();
                 }
             }
@@ -1233,7 +1260,7 @@ public sealed class StreamProxy
         }
         catch (HttpRequestException ex)
         {
-            Paths.Log("proxy request: " + ex.Message);
+            Paths.LogError("Proxy", $"request failed ({(user != null ? $"{user.VideoId}.{user.Itag}" : "untracked")}): {ex.Message}");
             // Notify PlaybackTracker if a non-external YouTube stream died mid-playback (prevents frozen/black video while --audio-file continues!)
             if (user != null && !isProbe)
             {
@@ -1242,7 +1269,7 @@ public sealed class StreamProxy
                     StreamDied?.Invoke(user.VideoId, ex.Message);
             }
         }
-        catch (Exception ex) { Paths.Log("proxy: " + ex.Message); }
+        catch (Exception ex) { Paths.LogError("Proxy", "unexpected serve error", ex); }
         finally
         {
             cts.Cancel();

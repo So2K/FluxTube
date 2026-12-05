@@ -62,7 +62,7 @@ public sealed class PlaybackTracker
             UiThread.Post(() =>
             {
                 if (IsLocal || Current == null || Current.VideoId != vid || _p.IsLiveStream || !_fileLoaded) return;
-                Paths.Log($"proxy stream died {vid} at {_p.TimePos:0.1}s ({reason}): triggering seamless recovery");
+                Paths.Log($"proxy stream died {vid} at {_p.TimePos:F1}s ({reason}): triggering seamless recovery");
                 OnLoadFailed("proxy stream died: " + reason);
             });
         };
@@ -87,6 +87,8 @@ public sealed class PlaybackTracker
     private int _retryCount;
     private int _bufGen;
     private string _lastPlayVia = "";
+    private string? _lastPlayId;
+    private long _lastPlayTick;
 
     /// <summary>Watchdog: if mpv gets stuck in paused-for-cache for >10s while playing, seamlessly refresh links and resume at the exact second.</summary>
     private void OnBufferingChanged(bool buffering)
@@ -120,7 +122,7 @@ public sealed class PlaybackTracker
             var pos = _timeValid && _p.TimePos > 0.5 ? _p.TimePos : _lastPos;
             if (!string.IsNullOrEmpty(_p.CurrentUrl))
             {
-                Paths.Log($"local video stall {v.VideoId} at {pos:0.1}s: reloading with software decode");
+                Paths.Log($"local video stall {v.VideoId} at {pos:F1}s: reloading with software decode");
                 _p.Load(_p.CurrentUrl, v.VideoId, pos, _p.Paused);
             }
             return;
@@ -137,14 +139,18 @@ public sealed class PlaybackTracker
         var v = Current;
         if (v == null || IsLocal) return;
         var id = v.VideoId;
-        Paths.Log($"load failed {id}: {msg}");
         var now = Environment.TickCount64;
         bool escalateToResolver = _lastPlayVia == "quick" || _retryCount >= 1;
         if (_retried == id)
         {
             // Allow immediate escalation from QuickStream -> full yt-dlp Resolver; throttle later repeats cleanly.
             long minGap = (_retryCount == 1 && _lastPlayVia == "quick") ? 1_200 : 12_000;
-            if (now - _retriedAt < minGap || _retryCount >= 3) { Retrying = false; return; }
+            if (now - _retriedAt < minGap || _retryCount >= 3)
+            {
+                Paths.LogError("Playback", $"load failed {id}: {msg} -> retry stopped (count={_retryCount}, gap={now - _retriedAt}ms, via={_lastPlayVia})");
+                Retrying = false;
+                return;
+            }
             _retryCount++;
         }
         else
@@ -152,6 +158,7 @@ public sealed class PlaybackTracker
             _retried = id;
             _retryCount = 1;
         }
+        Paths.LogConflict("Playback", $"load failed {id}: {msg} (attempt={_retryCount}, via={_lastPlayVia}, escalate={escalateToResolver})");
         _retriedAt = now;
         Retrying = true;
         var src = CurrentSource ?? "home";
@@ -174,6 +181,11 @@ public sealed class PlaybackTracker
 
     public void Play(VideoItem v, string source, double? startOverride = null, bool startPaused = false, bool bypassQuickStream = false)
     {
+        var playNow = Environment.TickCount64;
+        if (_lastPlayId == v.VideoId && playNow - _lastPlayTick < 1500 && !bypassQuickStream)
+            Paths.LogConflict("Playback", $"duplicate Play({v.VideoId}, source={source}) within {playNow - _lastPlayTick}ms (prevGen={_gen})");
+        _lastPlayId = v.VideoId;
+        _lastPlayTick = playNow;
         Flush();
         var gen = ++_gen;
         Interlocked.Increment(ref _losslessGen);
@@ -256,9 +268,12 @@ public sealed class PlaybackTracker
                 if (!cached.Complete)
                     _ = Task.Run(async () =>
                     {
+                        if (gen != Volatile.Read(ref _gen)) return;
                         // a link for the same formats fills the gaps: one direct request, well under a second
                         StreamInfo? link = null;
-                        try { link = await QuickStream.GetExactAsync(id, s.Vitag, s.Aitag); } catch { }
+                        if (!QuickStream.IsBlocked)
+                            try { link = await QuickStream.GetExactAsync(id, s.Vitag, s.Aitag); } catch { }
+                        if (gen != Volatile.Read(ref _gen)) return;
                         if (link != null)
                         {
                             if (link.LoudnessDb is { } ldbLink)
@@ -269,8 +284,11 @@ public sealed class PlaybackTracker
                         // those exact formats are not offered any more: take what is (direct request first, yt-dlp last)
                         // and carry on from the same position
                         StreamInfo? fresh = null;
-                        try { fresh = await QuickStream.GetAsync(id); } catch { }
+                        if (!QuickStream.IsBlocked)
+                            try { fresh = await QuickStream.GetAsync(id); } catch { }
+                        if (gen != Volatile.Read(ref _gen)) return;
                         if (fresh == null) try { fresh = await Resolver.Instance.GetAsync(id); } catch { }
+                        if (gen != Volatile.Read(ref _gen)) return;
                         Paths.Log($"play {id}: cached formats are gone, {(fresh != null ? "switching to current ones" : "no link available")} after {Elapsed():0} ms");
                         if (fresh == null)
                         {
@@ -325,8 +343,10 @@ public sealed class PlaybackTracker
                     }
                     else
                     {
+                        if (gen != Volatile.Read(ref _gen)) return;
                         StreamInfo? s = null;
                         try { s = await Resolver.Instance.GetAsync(id); } catch { }
+                        if (gen != Volatile.Read(ref _gen)) return;
                         UiThread.Post(() =>
                         {
                             if (gen != _gen) return;
