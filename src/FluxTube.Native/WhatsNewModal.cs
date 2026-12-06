@@ -17,20 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Исправлены зависания при загрузке видео и рефреш ссылок",
-            "Устранены 60–100-секундные зависания резолвера при сетевых таймаутах, шторм параллельных обновлений ссылок в прокси, повторные загрузки из кэша и ложные ошибки QuickStream (LOGIN_REQUIRED / TVHTML5).",
-            "Fixed Video Load Hangs & Stream Refresh Storms",
-            "Eliminated 60–100s resolver hangs on network timeouts, duplicate proxy link refresh storms, repeated cache reloads, and QuickStream LOGIN_REQUIRED/TVHTML5 retry loops."),
+            "Яркий авто-подбор темы и мощная реакция на бит",
+            "Возвращена более светлая и насыщенная палитра «Адаптивной (видео)» темы. В режиме «Только звук» тема больше не темнеет, сохраняет объёмную подсветку по обложке и ярко пульсирует в такт биту и дропам.",
+            "Brighter Adaptive Theme & Stronger Beat Reactivity",
+            "Restored the brighter, richer Adaptive (Video) palette. Audio-Only mode no longer darkens the app backdrop, preserves cover-matched spatial lighting, and pulses strongly with kicks and drops."),
         new(
-            "Подробная диагностика конфликтов и ошибок в app.log",
-            "В журнал добавлены миллисекунды, потоки ([UI]/[T*]), теги [DIAG]/[WARN]/[CONFLICT]/[ERR]/[FATAL], стартовая проверка инструментов и перехват фоновых исключений. Живой фильтр во вкладке «Разработчикам» подсвечивает все конфликты.",
-            "Detailed Conflict & Error Diagnostics in app.log",
-            "Added millisecond timestamps, thread tags ([UI]/[T*]), [DIAG]/[WARN]/[CONFLICT]/[ERR]/[FATAL] markers, startup tool checks, and global background exception capture with live Developer tab highlighting."),
+            "Обложка «ломает 4-ю стену» и идеальная вёрстка сцены",
+            "В режиме «Только звук» обложка больше не обрезается слева при тряске и свободно выходит за края контейнера. Текст справа выровнен с чистым отступом, отдельной строкой канала и мягкой подложкой для читаемости.",
+            "4th-Wall Cover Art & Clean Music Stage Layout",
+            "In Audio-Only mode, the shaking album cover is no longer clipped at the left edge and breaks cleanly past the stage border. The right-side title, channel, and controls now sit with generous spacing and crisp contrast."),
         new(
-            "Стабильность чата, превью, Game Mode и восстановления видео",
-            "Исправлен бесконечный цикл 400 Bad Request в лайв-чате, убран спам таймаутов storyboard, добавлены ShareX и лаунчеры в исключения Game Mode, а также устранены ложные срабатывания video restore nudge.",
-            "Live Chat, Storyboard, Game Mode & Video Restore Fixes",
-            "Fixed live chat 400 Bad Request loops, silenced storyboard timeout spam, excluded ShareX and game launchers from Game Mode, and eliminated false video restore nudges."),
+            "Прямые эфиры больше не сбрасываются в начало при Alt-Tab",
+            "Исправлено восстановление видео на LIVE/DVR-трансляциях после игрового режима и сворачивания: вместо seek 100% (который сбрасывал HLS-поток в самое начало) плеер безопасно возвращается на текущую позицию или живой край.",
+            "Fixed Live Stream Restart on Alt-Tab",
+            "Fixed LIVE/DVR video restore after Game Mode or minimizing: replaced unsafe 100% seek (which reset FFmpeg's HLS demuxer to segment 0) with a safe keyframe resync at the current position or live edge."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

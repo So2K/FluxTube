@@ -620,7 +620,8 @@ public sealed class MpvPlayer : IDisposable
         if (!HasMedia) return;
         if (IsLiveStream)
         {
-            Command("seek", "100", "absolute-percent");
+            ResyncLiveStream(targetPos);
+            if (!wasPaused) Set("pause", "no");
             return;
         }
         Command("seek", targetPos.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
@@ -681,6 +682,21 @@ public sealed class MpvPlayer : IDisposable
             Ui(() => VideoParamsChanged?.Invoke());
         }
         return true;
+    }
+
+    /// <summary>
+    /// Safely re-locks video on a live HLS/DVR stream without seeking to 100% (which overshoots the last segment
+    /// in FFmpeg's HLS demuxer and resets playback to segment 0 — the very start of the stream/DVR window).
+    /// </summary>
+    private void ResyncLiveStream(double currentPos)
+    {
+        double dur = Duration;
+        if (dur > 12.0)
+        {
+            double safeEdge = Math.Max(0, dur - 6.0);
+            double target = currentPos > 1.0 && currentPos < safeEdge ? currentPos : safeEdge;
+            Command("seek", target.ToString("0.###", CultureInfo.InvariantCulture), "absolute+keyframes");
+        }
     }
 
     private void ResetWatchdogState()
@@ -2288,7 +2304,7 @@ public sealed class MpvPlayer : IDisposable
             Paths.Log($"video watchdog [stage 1]: video frozen/missing at {tp:F1}s (vo={_voConfigured}, w={vw}, fnum={fnum}, avsync={(hasAvsync ? avsync.ToString("+0.00;-0.00", CultureInfo.InvariantCulture) : "n/a")}) -> soft re-sync");
             Set("vid", "auto");
             if (!IsLiveStream) SeekAbsolute(Math.Max(0, tp));
-            else Command("seek", "100", "absolute-percent");
+            else ResyncLiveStream(tp);
             var gen = Volatile.Read(ref _loadGen);
             Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) VideoRecoveredSoft?.Invoke(); });
         }
@@ -2304,7 +2320,7 @@ public sealed class MpvPlayer : IDisposable
             Set("vid", "auto");
             Set("hwdec", "no");
             if (!IsLiveStream) SeekAbsolute(Math.Max(0, tp));
-            else Command("seek", "100", "absolute-percent");
+            else ResyncLiveStream(tp);
             var gen = Volatile.Read(ref _loadGen);
             Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) VideoRecoveredSoft?.Invoke(); });
         }

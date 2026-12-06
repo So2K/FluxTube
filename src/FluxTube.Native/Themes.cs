@@ -32,7 +32,7 @@ public static class Themes
     public static readonly Theme[] BuiltIn =
     [
         new("FluxTube", "Свои", false, 0xFF0E0E11, 0xFF151519, 0xFF1C1C22, 0xFFF2F2F4, 0xFFA6A6B2, 0xFF6C6C78, 0xFFFF3355, 0xFFFFFFFF, 0xFF7B61FF),
-        new(AdaptiveVideoName, "Свои", false, 0xFF040406, 0xFF09090D, 0xFF101117, 0xFFF5F6FA, 0xFFA6A7B5, 0xFF6B6C7A, 0xFF7B61FF, 0xFFFFFFFF, 0xFFFF4DA6, DefaultBackdrop: "soft", DefaultNeonGlow: false),
+        new(AdaptiveVideoName, "Свои", false, 0xFF0E0E13, 0xFF15151C, 0xFF1D1D26, 0xFFF3F3F7, 0xFFA6A7B5, 0xFF6B6C7A, 0xFF7B61FF, 0xFFFFFFFF, 0xFFFF4DA6, DefaultBackdrop: "mesh", DefaultNeonGlow: true),
         new("Новогодняя", "Свои", false, 0xFF0A1220, 0xFF101C30, 0xFF172740, 0xFFF3F7FF, 0xFF9FB5D1, 0xFF647B99, 0xFFE63946, 0xFFFFFFFF, 0xFF56CFE1, DefaultEffect: "newyear"),
         new("Чёрно-оранжевая", "Свои", false, 0xFF000000, 0xFF121212, 0xFF1E1E1E, 0xFFFFFFFF, 0xFFC6C6C6, 0xFF8A8A8A, 0xFFFF9000, 0xFF000000, 0xFFFF5400),
         new("AMOLED", "Свои", false, 0xFF000000, 0xFF0A0A0A, 0xFF151515, 0xFFEDEDED, 0xFF9A9A9A, 0xFF5E5E5E, 0xFFFF3355, 0xFFFFFFFF, 0xFF9B6CFF),
@@ -333,42 +333,38 @@ public static class Themes
 
         uint nBrand = dom1 != 0 ? dom1 : 0xFFD2D6DDu;
         uint nBrand2 = dom2 != 0 ? dom2 : 0xFF9096A2u;
-        // dom1 = most popular scene color (for atmospheric background/surface wash)
-        // dom2 = best harmonious vibrant accent color from the video (for UI accent buttons/progress bar!)
-        uint popColor = isNeutral ? nBrand : BoostBrand(dom1);
-        uint accentColor = isNeutral ? nBrand : (dom2 != 0 ? BoostBrand(dom2) : popColor);
-        uint brand = accentColor;
-        uint brand2 = isNeutral ? nBrand2 : (dom2 != 0 && dom2 != dom1 ? popColor : ShiftHue(brand, 42f));
+        uint brand = isNeutral ? nBrand : BoostBrand(dom1);
+        uint brand2 = isNeutral ? nBrand2 : (dom2 != 0 && dom2 != dom1 ? BoostBrand(dom2) : ShiftHue(brand, 42f));
 
-        // 1. Flagship "Adaptive (Video)" theme — deep obsidian black canvas with rich live video accent pop!
+        // 1. Flagship "Adaptive (Video)" theme — full atmospheric real-time palette (deepens to obsidian on dark covers!)
         if (isFullAdaptive)
         {
-            float darkCover = Math.Clamp((0.32f - sceneLuma) / 0.26f, 0f, 1f);
+            float darkCover = Math.Clamp((0.28f - sceneLuma) / 0.24f, 0f, 1f);
             if (isNeutral)
             {
-                float lift = lumNorm * 0.025f * (1f - darkCover * 0.85f);
-                uint nBg = Gfx.Mix(Gfx.Mix(0xFF050507, 0xFF010102, darkCover), nBrand, 0.015f + lift * 0.5f);
-                uint nPanel = Gfx.Mix(Gfx.Mix(0xFF0A0B0E, 0xFF040406, darkCover), nBrand, 0.025f + lift * 0.6f);
-                uint nCard = Gfx.Mix(Gfx.Mix(0xFF111218, 0xFF090A0E, darkCover), nBrand, 0.035f + lift * 0.7f);
-                uint nText = 0xFFF5F6F8;
+                float lift = lumNorm * 0.045f * (1f - darkCover * 0.8f);
+                uint nBg = Gfx.Mix(Gfx.Mix(0xFF0F1013, 0xFF040406, darkCover), nBrand, 0.025f + lift * 0.6f);
+                uint nPanel = Gfx.Mix(Gfx.Mix(0xFF17181D, 0xFF08090C, darkCover), nBrand, 0.04f + lift * 0.7f);
+                uint nCard = Gfx.Mix(Gfx.Mix(0xFF21232A, 0xFF101116, darkCover), nBrand, 0.05f + lift * 0.8f);
+                uint nText = 0xFFF3F4F6;
                 uint nSub = 0xFFA4A8B2;
                 uint nDim = 0xFF6B707B;
-                uint nOnBrand = Luma(nBrand) > 0.56f ? 0xFF0A0B0E : 0xFFFFFFFF;
+                uint nOnBrand = Luma(nBrand) > 0.56f ? 0xFF101114 : 0xFFFFFFFF;
                 return baseTheme with { Bg = nBg, Panel = nPanel, Card = nCard, Text = nText, Sub = nSub, Dim = nDim, Brand = nBrand, OnBrand = nOnBrand, Brand2 = nBrand2 };
             }
 
-            float washMul = 1f - darkCover * 0.72f;
-            float kBg = (0.045f + lumNorm * 0.030f) * washMul;
-            float kPanel = (0.075f + lumNorm * 0.035f) * washMul;
-            float kCard = (0.105f + lumNorm * 0.045f) * washMul;
-            uint cardMix = Gfx.Mix(popColor, brand, 0.30f);
-            uint bg = Gfx.Mix(Gfx.Mix(0xFF040406, 0xFF010102, darkCover), popColor, kBg);
-            uint panel = Gfx.Mix(Gfx.Mix(0xFF09090D, 0xFF040406, darkCover), popColor, kPanel);
-            uint card = Gfx.Mix(Gfx.Mix(0xFF101117, 0xFF090A0E, darkCover), cardMix, kCard);
-            uint text = Gfx.Mix(0xFFF6F6FA, brand, 0.04f);
-            uint sub = Gfx.Mix(0xFFA3A5B6, brand, 0.18f * (1f - darkCover * 0.35f));
-            uint dim = Gfx.Mix(0xFF65687A, brand, 0.16f * (1f - darkCover * 0.35f));
-            uint onBrand = Luma(brand) > 0.59f ? 0xFF0A0B0E : 0xFFFFFFFF;
+            float washMul = 1f - darkCover * 0.68f;
+            float kBg = (0.11f + lumNorm * 0.06f) * washMul;
+            float kPanel = (0.16f + lumNorm * 0.07f) * washMul;
+            float kCard = (0.20f + lumNorm * 0.08f) * washMul;
+            uint cardMix = Gfx.Mix(brand, brand2, 0.26f);
+            uint bg = Gfx.Mix(Gfx.Mix(0xFF08080C, 0xFF030305, darkCover), brand, kBg);
+            uint panel = Gfx.Mix(Gfx.Mix(0xFF101118, 0xFF07070B, darkCover), brand, kPanel);
+            uint card = Gfx.Mix(Gfx.Mix(0xFF181924, 0xFF0E0F15, darkCover), cardMix, kCard);
+            uint text = Gfx.Mix(0xFFF5F5FA, brand, 0.05f);
+            uint sub = Gfx.Mix(0xFFA3A5B6, brand, 0.20f * (1f - darkCover * 0.35f));
+            uint dim = Gfx.Mix(0xFF65687A, brand, 0.18f * (1f - darkCover * 0.35f));
+            uint onBrand = Luma(brand) > 0.59f ? 0xFF0D0E12 : 0xFFFFFFFF;
             return baseTheme with { Bg = bg, Panel = panel, Card = card, Text = text, Sub = sub, Dim = dim, Brand = brand, OnBrand = onBrand, Brand2 = brand2 };
         }
 
@@ -400,15 +396,15 @@ public static class Themes
             return baseTheme with { Bg = bg, Panel = panel, Card = card, Sub = sub, Dim = dim, Brand = brand, OnBrand = onBrand, Brand2 = brand2 };
         }
 
-        // 4. Standard Dark themes — deep obsidian black canvas with rich live video accent pop
-        float dDarkCover = Math.Clamp((0.32f - sceneLuma) / 0.26f, 0f, 1f);
-        float dWash = 1f - dDarkCover * 0.68f;
+        // 4. Standard Dark themes — rich live video mood tinting while preserving theme contrast & structure
+        float dDarkCover = Math.Clamp((0.28f - sceneLuma) / 0.24f, 0f, 1f);
+        float dWash = 1f - dDarkCover * 0.62f;
         uint baseB2 = baseTheme.Brand2 != 0 ? baseTheme.Brand2 : ShiftHue(baseTheme.Brand, 42f);
-        uint effBrand = isNeutral ? nBrand : Gfx.Mix(brand, baseTheme.Brand, 0.08f);
-        uint effBrand2 = isNeutral ? nBrand2 : Gfx.Mix(brand2, baseB2, 0.08f);
-        uint targetBg = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF060608, 0xFF010102, dDarkCover), nBrand, 0.02f * dWash) : Gfx.Mix(Gfx.Mix(0xFF040407, 0xFF010102, dDarkCover), popColor, (0.055f + lumNorm * 0.03f) * dWash);
-        uint targetPanel = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF0B0C10, 0xFF040406, dDarkCover), nBrand, 0.03f * dWash) : Gfx.Mix(Gfx.Mix(0xFF0A0B0F, 0xFF040406, dDarkCover), popColor, (0.085f + lumNorm * 0.035f) * dWash);
-        uint targetCard = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF121319, 0xFF090A0E, dDarkCover), nBrand, 0.04f * dWash) : Gfx.Mix(Gfx.Mix(0xFF111218, 0xFF090A0E, dDarkCover), Gfx.Mix(popColor, effBrand, 0.30f), (0.11f + lumNorm * 0.045f) * dWash);
+        uint effBrand = isNeutral ? nBrand : Gfx.Mix(brand, baseTheme.Brand, 0.10f);
+        uint effBrand2 = isNeutral ? nBrand2 : Gfx.Mix(brand2, baseB2, 0.10f);
+        uint targetBg = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF101114, 0xFF040406, dDarkCover), nBrand, 0.03f * dWash) : Gfx.Mix(Gfx.Mix(0xFF0A0A0F, 0xFF030305, dDarkCover), effBrand, (0.12f + lumNorm * 0.06f) * dWash);
+        uint targetPanel = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF17181E, 0xFF08090C, dDarkCover), nBrand, 0.05f * dWash) : Gfx.Mix(Gfx.Mix(0xFF12131B, 0xFF07070B, dDarkCover), effBrand, (0.17f + lumNorm * 0.06f) * dWash);
+        uint targetCard = isNeutral ? Gfx.Mix(Gfx.Mix(0xFF20222A, 0xFF101116, dDarkCover), nBrand, 0.06f * dWash) : Gfx.Mix(Gfx.Mix(0xFF1B1C27, 0xFF0E0F15, dDarkCover), Gfx.Mix(effBrand, effBrand2, 0.25f), (0.21f + lumNorm * 0.07f) * dWash);
         uint dBg = Gfx.Mix(baseTheme.Bg, targetBg, 0.62f + dDarkCover * 0.26f);
         uint dPanel = Gfx.Mix(baseTheme.Panel, targetPanel, 0.65f + dDarkCover * 0.24f);
         uint dCard = Gfx.Mix(baseTheme.Card, targetCard, 0.65f + dDarkCover * 0.24f);
@@ -546,12 +542,29 @@ public static class Themes
                 _spTargetStrength = 0f;
             }
         }
-        // 2. Audio-only mode (or no active video stream) -> crisp thumbnail / cover art with real luminance!
+        // 2. Audio-only mode (or no active video stream) -> crisp thumbnail / cover art with real luminance + spatial lightfield!
         else if (!string.IsNullOrEmpty(vid))
         {
-            _spTargetStrength = 0f;
             if (MusicArt.TryGetColors(vid, out dom1, out dom2, out isNeutral, out avgLuma))
+            {
                 sourceKey = "thumb:" + vid;
+                uint c1 = isNeutral ? dom1 : BoostBrand(dom1);
+                uint c2 = isNeutral ? (dom2 != 0 ? dom2 : dom1) : (dom2 != 0 ? BoostBrand(dom2) : ShiftHue(c1, 42f));
+                SpatialGrid15 artGrid = default;
+                for (int row = 0; row < SpatialGrid15.Rows; row++)
+                {
+                    for (int col = 0; col < SpatialGrid15.Cols; col++)
+                    {
+                        float t = (col / (float)(SpatialGrid15.Cols - 1) * 0.65f) + (row / (float)(SpatialGrid15.Rows - 1) * 0.35f);
+                        artGrid[row * SpatialGrid15.Cols + col] = Gfx.Mix(c1, c2, t);
+                    }
+                }
+                SetSpatialTargetGrid(in artGrid, isNeutral ? 0.28f : 0.92f);
+            }
+            else
+            {
+                _spTargetStrength = 0f;
+            }
         }
         else
         {

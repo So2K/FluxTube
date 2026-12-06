@@ -2254,6 +2254,8 @@ public sealed class WatchPage : IPage
             videoX = Gfx.Snap(x0 + (mainW - videoW) * 0.5f);
         }
 
+        Action? drawMusicHeroOverlay = null;
+
         void DrawVideoBox(R video, R? clip)
         {
             var sOpt = AppSettings.Current;
@@ -2399,13 +2401,13 @@ public sealed class WatchPage : IPage
                 }
                 else if (art.BlurBmp != null)
                 {
-                    Gfx.ImageRoundedCover(art.BlurBmp, bgArtR, stageRad, (brightArt ? 0.56f : 0.78f) * fadeA);
-                    Gfx.FillVerticalFade(video, 0x030307, brightArt ? 0.56f : 0.42f, brightArt ? 0.74f : 0.64f, 0.95f);
+                    Gfx.ImageRoundedCover(art.BlurBmp, bgArtR, stageRad, (brightArt ? 0.74f : 0.88f) * fadeA);
+                    Gfx.FillVerticalFade(video, 0x030307, brightArt ? 0.36f : 0.26f, brightArt ? 0.54f : 0.46f, 0.84f);
                 }
                 else if (art.SharpBmp != null)
                 {
-                    Gfx.ImageRoundedCover(art.SharpBmp, bgArtR, stageRad, (brightArt ? 0.26f : 0.34f) * fadeA);
-                    Gfx.FillVerticalFade(video, 0x030307, 0.54f, 0.76f, 0.95f);
+                    Gfx.ImageRoundedCover(art.SharpBmp, bgArtR, stageRad, (brightArt ? 0.36f : 0.46f) * fadeA);
+                    Gfx.FillVerticalFade(video, 0x030307, 0.38f, 0.58f, 0.84f);
                 }
             }
             else
@@ -2420,19 +2422,20 @@ public sealed class WatchPage : IPage
             uint visCol2 = Gfx.Mix(dom2, 0xFF73D8EB, 0.32f);
             float d1r = ((dom1 >> 16) & 255) / 255f, d1g = ((dom1 >> 8) & 255) / 255f, d1b = (dom1 & 255) / 255f;
             float d2r = ((dom2 >> 16) & 255) / 255f, d2g = ((dom2 >> 8) & 255) / 255f, d2b = (dom2 & 255) / 255f;
+            float drop = isThisStagePlaying ? AudioAnalyzer.DropImpact : 0f;
             if (!fullArtMode)
             {
                 Gfx.RadialGlow(video.X + video.W * 0.24f, video.Y + video.H * 0.36f,
-                    video.W * (0.42f + bass * 0.14f), video.H * (0.50f + bass * 0.16f),
-                    d1r, d1g, d1b, 0.26f + bass * 0.22f, slot: 9);
+                    video.W * (0.44f + bass * 0.18f + kick * 0.10f), video.H * (0.52f + bass * 0.20f + kick * 0.12f),
+                    d1r, d1g, d1b, Math.Clamp(0.32f + bass * 0.34f + kick * 0.24f + drop * 0.18f, 0f, 0.82f), slot: 9);
                 Gfx.RadialGlow(video.X + video.W * 0.78f, video.Y + video.H * 0.48f,
-                    video.W * (0.38f + kick * 0.10f), video.H * (0.44f + kick * 0.12f),
-                    d2r, d2g, d2b, 0.18f + kick * 0.18f, slot: 10);
+                    video.W * (0.40f + kick * 0.16f + bass * 0.10f), video.H * (0.46f + kick * 0.18f + bass * 0.10f),
+                    d2r, d2g, d2b, Math.Clamp(0.24f + kick * 0.32f + bass * 0.18f + drop * 0.16f, 0f, 0.76f), slot: 10);
             }
             else
             {
                 Gfx.RadialGlow(video.X + video.W * 0.5f, video.Bottom - 110,
-                    video.W * 0.52f, 170f + bass * 50f, d1r, d1g, d1b, 0.18f + bass * 0.16f, slot: 9);
+                    video.W * (0.54f + kick * 0.12f), 180f + bass * 60f + kick * 36f, d1r, d1g, d1b, Math.Clamp(0.24f + bass * 0.24f + kick * 0.22f, 0f, 0.70f), slot: 9);
             }
 
             // Cover-matched Gaussian-blurred 2D fluid side fire + quiet-breakdown starlight fireflies
@@ -2442,12 +2445,12 @@ public sealed class WatchPage : IPage
             // Atmospheric dimming during quiet breakdowns & pre-drop buildup ("calm before the storm") + flash on drop
             float qDim = isThisStagePlaying ? AudioAnalyzer.QuietDim : 0f;
             float buildup = isThisStagePlaying ? AudioAnalyzer.BuildupLevel : 0f;
-            float qFlash = isThisStagePlaying ? MathF.Max(AudioAnalyzer.QuietFlash, AudioAnalyzer.DropImpact * 0.65f) : 0f;
-            float stormDim = Math.Clamp(qDim * 0.72f + buildup * 0.42f, 0f, 0.78f);
+            float qFlash = isThisStagePlaying ? MathF.Max(AudioAnalyzer.QuietFlash, drop * 0.80f) : 0f;
+            float stormDim = Math.Clamp(qDim * 0.42f + buildup * 0.26f, 0f, 0.46f);
             if (stormDim > 0.01f)
                 Gfx.Fill(video, Gfx.Fade(0xFF020206, stormDim), stageRad);
             if (qFlash > 0.01f)
-                Gfx.Fill(video, Gfx.Fade(Gfx.Mix(dom1, 0xFFFFFFFF, 0.62f), qFlash * 0.24f), stageRad);
+                Gfx.Fill(video, Gfx.Fade(Gfx.Mix(dom1, 0xFFFFFFFF, 0.62f), qFlash * 0.30f), stageRad);
             Gfx.PopRoundedClip(stageRoundClip);
 
             // Foreground stage clip (keeps DC.Target switches in DrawDancingText 100% free of active D2D layers!)
@@ -2922,7 +2925,8 @@ public sealed class WatchPage : IPage
                     float groupTop = heroTop + MathF.Max(0f, (heroH - groupH) * 0.5f);
                     float centerX = video.X + video.W * 0.5f;
                     var artR = new R(Gfx.Snap(centerX - artW * 0.5f), Gfx.Snap(groupTop - (artH - baseH) * 0.5f), artW, artH);
-                    DrawHeroCover(artR);
+                    if (artR.Bottom > r.Y && artR.Y < r.Bottom)
+                        drawMusicHeroOverlay = () => DrawHeroCover(artR);
 
                     float titleY = Gfx.Snap(groupTop + baseH + 14f);
                     float titleX = Gfx.Snap(centerX - MathF.Min(titleMeas.W, txtMaxW) * 0.5f);
@@ -2950,44 +2954,48 @@ public sealed class WatchPage : IPage
                 }
                 else
                 {
-                    // Classic Left-Aligned Hero: Large Cover on Left + Dancing Title, Big Play Button, Channel & TIDAL Badge on Right
+                    // Classic Left-Aligned Hero: Large Cover on Left (4th-wall unclipped!) + Clean 3-Tier Title / Channel / Controls on Right
                     float maxArtH = Math.Clamp(heroH - 14f, 118f, 250f);
-                    float maxArtW = MathF.Min(video.W * 0.40f, maxArtH * aspect);
+                    float maxArtW = MathF.Min(video.W * 0.39f, maxArtH * aspect);
                     float baseH = MathF.Min(maxArtH, maxArtW / aspect);
                     float baseW = baseH * aspect;
                     float artW = baseW * pulse, artH = baseH * pulse;
 
-                    float artBaseX = Gfx.Snap(video.X + 28f);
+                    float artBaseX = Gfx.Snap(video.X + 34f);
                     float artBaseY = Gfx.Snap(heroTop + (heroH - baseH) * 0.5f);
                     var artR = new R(Gfx.Snap(artBaseX - (artW - baseW) * 0.5f), Gfx.Snap(artBaseY - (artH - baseH) * 0.5f), artW, artH);
-                    DrawHeroCover(artR);
+                    if (artR.Bottom > r.Y && artR.Y < r.Bottom)
+                        drawMusicHeroOverlay = () => DrawHeroCover(artR);
 
-                    float colX = Gfx.Snap(artBaseX + baseW + 26f);
-                    float colW = MathF.Max(180f, video.Right - 28f - colX);
-                    float titleSize = video.W > 960 ? 24f : 20f;
+                    float colX = Gfx.Snap(artBaseX + baseW + 46f);
+                    float colW = MathF.Max(180f, video.Right - 36f - colX);
+                    float titleSize = video.W > 1100 ? 27f : (video.W > 860 ? 23f : 19.5f);
                     var titleMeas = Gfx.Text(Title, titleSize, 700, colW, 2);
-                    float playSz = 44f;
-                    float stackH = titleMeas.H + 14f + playSz;
-                    float stackY = Gfx.Snap(heroTop + MathF.Max(0f, (heroH - stackH) * 0.5f));
+                    var chMeas = Gfx.Text(chText, 15f, 500, colW, 1);
+                    float playSz = 46f;
+                    float stackH = titleMeas.H + 8f + chMeas.H + 16f + playSz;
+                    float stackY = Gfx.Snap(MathF.Max(heroTop + 4f, artBaseY + (baseH - stackH) * 0.5f));
+
+                    // Soft dark halo behind text so white title & channel stay razor-sharp even over bright Ferro/Fire effects
+                    Gfx.RadialGlow(colX + MathF.Min(colW, MathF.Max(titleMeas.W, 220f)) * 0.45f, stackY + stackH * 0.45f,
+                        MathF.Min(colW, 440f) * 0.65f, stackH * 0.90f, 0.01f, 0.01f, 0.02f, 0.34f, slot: 11);
 
                     DrawWaveText(Title, colX, stackY, titleSize, 0xFFFFFFFF, 700, colW, maxLines: 2, shadow: true, accentColor: dom1);
 
-                    float rowY = Gfx.Snap(stackY + titleMeas.H + 14f);
+                    float chY = Gfx.Snap(stackY + titleMeas.H + 8f);
+                    Gfx.DrawDancingText(chText, colX, chY, 15f, Gfx.Fade(0xFFFFFFFF, 0.88f), 500, colW, 1, shadow: true, amp: 0.78f);
+
+                    float rowY = Gfx.Snap(chY + chMeas.H + 16f);
                     var playR = new R(colX, rowY, playSz, playSz);
                     var tfPlay = MusicBounce.Push(playR, 0, amp: 1.28f, rotAmp: 0.80f);
                     bool overPlay = UI.Hover(playR);
-                    Gfx.Circle(playR.X + playSz * 0.5f, playR.Y + playSz * 0.5f, playSz * 0.5f + 3f, Gfx.Fade(dom1, 0.28f + kick * 0.26f));
+                    Gfx.Circle(playR.X + playSz * 0.5f, playR.Y + playSz * 0.5f, playSz * 0.5f + 3f, Gfx.Fade(dom1, 0.32f + kick * 0.30f));
                     Gfx.Circle(playR.X + playSz * 0.5f, playR.Y + playSz * 0.5f, playSz * 0.5f, overPlay ? Gfx.Mix(0xFFFFFFFF, Th.Brand, 0.18f) : 0xFFFFFFFF);
-                    Gfx.Icon(mpv.Paused ? Th.Play : Th.Pause, new R(playR.X + (mpv.Paused ? 1.8f : 0f), playR.Y, playSz, playSz), 18f, 0xFF08080E);
+                    Gfx.Icon(mpv.Paused ? Th.Play : Th.Pause, new R(playR.X + (mpv.Paused ? 1.8f : 0f), playR.Y, playSz, playSz), 18.5f, 0xFF08080E);
                     if (UI.Click(UI.Id("ms:bigplay", _infoScroll), playR)) mpv.TogglePause();
                     MusicBounce.Pop(tfPlay);
 
-                    float chX = playR.Right + 14f;
-                    float chMaxW = MathF.Max(80f, video.Right - 28f - chX - bdW - 12f);
-                    var chMeas = Gfx.Text(chText, 14f, 500, chMaxW, 1);
-                    float chY = rowY + (playSz - chMeas.H) * 0.5f;
-                    Gfx.DrawDancingText(chText, chX, chY, 14f, Gfx.Fade(0xFFFFFFFF, 0.88f), 500, chMaxW, 1, shadow: true, amp: 0.82f);
-                    DrawLosslessPill(chX + MathF.Min(chMeas.W, chMaxW) + 12f, rowY + (playSz - bdH) * 0.5f);
+                    DrawLosslessPill(playR.Right + 14f, rowY + (playSz - bdH) * 0.5f);
                 }
             }
             else
@@ -3170,8 +3178,11 @@ public sealed class WatchPage : IPage
                 UI.Animate();
             }
 
-            // Crisp stage border
-            Gfx.Stroke(video, Gfx.Fade(0xFFFFFFFF, 0.10f), stageRad, 1f);
+            // Crisp beat-reactive stage border
+            uint stageBorderCol = isThisStagePlaying && sOpt.MusicBassShake
+                ? Gfx.Fade(Gfx.Mix(dom1, Th.Brand, 0.45f), Math.Clamp(0.18f + kick * 0.44f + bass * 0.22f, 0.14f, 0.80f))
+                : Gfx.Fade(0xFFFFFFFF, 0.12f);
+            Gfx.Stroke(video, stageBorderCol, stageRad, isThisStagePlaying && sOpt.MusicBassShake ? 1.1f + kick * 1.4f : 1f);
             Gfx.PopClip();
         }
 
@@ -3418,16 +3429,28 @@ public sealed class WatchPage : IPage
             DrawRelated(new R(sx, sy, sideW, sh));
         }
 
+        Gfx.PopClip();
+
+        // 4th-wall Music Stage hero cover: rendered outside stage & page left/right clips so bass shake
+        // & neon spectrum rings break cleanly past the edges without ever clipping on the left!
+        if (drawMusicHeroOverlay != null)
+        {
+            Gfx.PushClip(new R(0, r.Y, Gfx.W, r.H));
+            drawMusicHeroOverlay();
+            Gfx.PopClip();
+        }
+
         // the share panel sits under the video, above everything else on the page
         if (SharePanel.Open)
         {
+            Gfx.PushClip(r);
             var px = Gfx.Snap(x0 + (mainW - SharePanel.W) / 2);
             var py = Gfx.Snap(Math.Clamp(video.Bottom + 10, r.Y + 12, MathF.Max(r.Y + 12, r.Bottom - SharePanel.H - 14)));
             UI.Modal = savedModal;
             SharePanel.Draw(new R(px, py, SharePanel.W, SharePanel.H));
+            Gfx.PopClip();
         }
 
-        Gfx.PopClip();
         UI.Modal = savedModal;
     }
 

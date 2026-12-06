@@ -1618,15 +1618,20 @@ public static unsafe class Gfx
             float bass = AudioAnalyzer.BassEnergy;
             float mid = AudioAnalyzer.MidEnergy;
             float hi = AudioAnalyzer.HighEnergy;
-            if (bass > 0.02f || mid > 0.02f)
+            float kick = MusicBounce.Kick;
+            float drop = AudioAnalyzer.DropImpact;
+            if (bass > 0.015f || mid > 0.015f || kick > 0.015f)
             {
                 float r1 = ((Th.Brand >> 16) & 255) / 255f, g1 = ((Th.Brand >> 8) & 255) / 255f, b1 = (Th.Brand & 255) / 255f;
                 uint c2 = Th.Brand2 != 0 ? Th.Brand2 : Th.Brand;
                 float r2 = ((c2 >> 16) & 255) / 255f, g2 = ((c2 >> 8) & 255) / 255f, b2 = (c2 & 255) / 255f;
-                float scaleMul = Th.Light ? 0.55f : 1.0f;
-                RadialGlow(w * 0.22f, h * 0.26f, w * (0.34f + bass * 0.26f), h * (0.36f + bass * 0.28f), r1, g1, b1, Math.Clamp(bass * 0.30f * scaleMul, 0f, 0.36f), slot: 15);
-                RadialGlow(w * 0.78f, h * 0.72f, w * (0.32f + mid * 0.24f), h * (0.34f + hi * 0.26f), r2, g2, b2, Math.Clamp((mid * 0.20f + hi * 0.14f) * scaleMul, 0f, 0.30f), slot: 16);
-                RadialGlow(w * 0.50f, h * 0.48f, w * (0.28f + bass * 0.30f), h * (0.26f + bass * 0.28f), (r1 + r2) * 0.5f, (g1 + g2) * 0.5f, (b1 + b2) * 0.5f, Math.Clamp(bass * bass * 0.22f * scaleMul, 0f, 0.26f), slot: 17);
+                float scaleMul = Th.Light ? 0.62f : 1.0f;
+                float pulseAlpha = Math.Clamp((kick * 0.085f + drop * 0.075f + bass * 0.035f) * scaleMul, 0f, 0.18f);
+                if (pulseAlpha > 0.004f)
+                    Fill(new R(0, 0, w, h), Fade(Mix(Th.Brand, c2, 0.35f), pulseAlpha));
+                RadialGlow(w * 0.20f, h * 0.24f, w * (0.38f + bass * 0.28f + kick * 0.16f), h * (0.40f + bass * 0.30f + kick * 0.18f), r1, g1, b1, Math.Clamp((bass * 0.44f + kick * 0.34f + drop * 0.22f) * scaleMul, 0f, 0.68f), slot: 15);
+                RadialGlow(w * 0.80f, h * 0.74f, w * (0.36f + mid * 0.26f + kick * 0.14f), h * (0.38f + hi * 0.28f + kick * 0.14f), r2, g2, b2, Math.Clamp((mid * 0.30f + hi * 0.20f + kick * 0.26f + drop * 0.18f) * scaleMul, 0f, 0.58f), slot: 16);
+                RadialGlow(w * 0.50f, h * 0.48f, w * (0.32f + bass * 0.32f + kick * 0.20f), h * (0.30f + bass * 0.30f + kick * 0.18f), (r1 + r2) * 0.5f, (g1 + g2) * 0.5f, (b1 + b2) * 0.5f, Math.Clamp((bass * bass * 0.34f + kick * 0.28f + drop * 0.24f) * scaleMul, 0f, 0.54f), slot: 17);
                 UI.Animate();
             }
         }
