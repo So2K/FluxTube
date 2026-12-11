@@ -898,11 +898,17 @@ public static unsafe class App
                     UI.LastInput = Environment.TickCount64;
                     Invalidate();
                     return 0;
+                case 0x0112 /*WM_SYSCOMMAND*/:
+                    // A lone Alt tap (typical after a cancelled Alt+Tab) put the window into menu mode: the next key was
+                    // swallowed or opened the system menu. Alt+Space (l = ' ') still works.
+                    if (((int)w & 0xFFF0) == 0xF100 && l == 0) return 0;
+                    break;
                 case W.WM_CAPTURECHANGED:
                 case W.WM_CANCELMODE:
                     if (UI.Down || UI.MiddleDown || UI.AutoScrollActive)
                     {
                         UI.Down = UI.MiddleDown = false;
+                        UI.CancelActive(); // a press cancelled by Alt+Tab must not fire as a click on the button under the cursor
                         UI.Released = true;
                         UI.StopAutoScroll();
                         Invalidate();
@@ -982,6 +988,9 @@ public static unsafe class App
                         bool repeat = (l.ToInt64() & (1L << 30)) != 0;
                         if (Shell.SpaceDown(repeat)) return 0;
                     }
+                    // A held key repeats: F flipped fullscreen back and forth, Esc left fullscreen and then closed the page,
+                    // M and K toggled many times. These act once per press.
+                    if ((l.ToInt64() & (1L << 30)) != 0 && (int)w is W.VK_ESCAPE or 'F' or 'M' or 'K' or 'T' or 'C' or W.VK_RETURN) return 0;
                     if (Shell.Key((int)w, W.KeyDown(W.VK_CONTROL), W.KeyDown(W.VK_MENU))) return 0;
                     break;
                 case W.WM_KEYUP:
@@ -1135,8 +1144,16 @@ internal static unsafe class VideoHost
         _cursorHidden = false;
     }
 
+    // A managed exception that leaves an unmanaged callback ends the process at once. The main WndProc has this guard;
+    // this one ran page code (search submit, navigation, player commands) without it.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     public static nint Proc(nint h, uint m, nuint w, nint l)
+    {
+        try { return ProcCore(h, m, w, l); }
+        catch (Exception ex) { Paths.LogError("VideoHost.Proc", "wndproc", ex); return W.DefWindowProcW(h, m, w, l); }
+    }
+
+    private static nint ProcCore(nint h, uint m, nuint w, nint l)
     {
         switch (m)
         {

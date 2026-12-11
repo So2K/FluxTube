@@ -348,7 +348,7 @@ public static class AudioDsp
             if (ir8d != null)
             {
                 var esc8 = ImpulseBank.EscapeForLavfi(ir8d);
-                return $"lavfi=[aformat=channel_layouts=stereo:sample_rates=48000,{svPrefix}apulsator=hz=0.14:width=1:amount=0.82,asplit=2[d8][w8];[w8]highpass=f=185:poles=2,adelay=24|24[wp8];amovie='{esc8}',aformat=channel_layouts=stereo:sample_rates=48000[ir8];[wp8][ir8]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m=1.22:c=1[rv8];[d8][rv8]amix=inputs=2:weights=0.92 0.48:normalize=0:duration=first]";
+                return $"lavfi=[aresample=48000:resampler=soxr:precision=28,aformat=channel_layouts=stereo,{svPrefix}apulsator=hz=0.14:width=1:amount=0.82,asplit=2[d8][w8];[w8]highpass=f=185:poles=2,adelay=24|24[wp8];amovie='{esc8}',aresample=48000:resampler=soxr:precision=28,aformat=channel_layouts=stereo[ir8];[wp8][ir8]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m=1.22:c=1[rv8];[d8][rv8]amix=inputs=2:weights=0.92 0.48:normalize=0:duration=first]";
             }
             return $"lavfi=[{svPrefix}apulsator=hz=0.14:width=1:amount=0.82]";
         }
@@ -370,7 +370,7 @@ public static class AudioDsp
         // 0. Guarantee clean stereo >=44.1kHz floating-point processing bus so 16kHz EQ / 17.5kHz DJ LPF never exceed Nyquist on 24kHz streams
         bool needsStereo48 = rev > 0.01f || s.PlayerAudio8D || bass >= 0.22f || exc > 0.02f || mod > 0.02f || s.FxHeadphone3D;
         if (needsStereo48)
-            pre.Add("aformat=channel_layouts=stereo:sample_rates=48000");
+            pre.Add("aresample=48000:resampler=soxr:precision=28,aformat=channel_layouts=stereo");
         else
             pre.Add("aformat=sample_rates=48000|44100|88200|96000|176400|192000");
 
@@ -552,7 +552,7 @@ public static class AudioDsp
                 var escIr = ImpulseBank.EscapeForLavfi(irPath);
                 string preChain = pre.Count > 0 ? string.Join(",", pre) + "," : "";
                 string postChain = post.Count > 0 ? "," + string.Join(",", post) : "";
-                return $"lavfi=[{preChain}asplit=2[dry][wet];[wet]highpass=f={hpHz}:poles=2,lowpass=f={lpHz}:poles=2,adelay={preMs}|{preMs}[wpre];amovie='{escIr}',aformat=channel_layouts=stereo:sample_rates=48000[ir];[wpre][ir]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m={F(wetWide)}:c=1[rv];[dry][rv]amix=inputs=2:weights={F(dryWeight)} {F(wetWeight)}:normalize=0:duration=first{postChain}]";
+                return $"lavfi=[{preChain}asplit=2[dry][wet];[wet]highpass=f={hpHz}:poles=2,lowpass=f={lpHz}:poles=2,adelay={preMs}|{preMs}[wpre];amovie='{escIr}',aresample=48000:resampler=soxr:precision=28,aformat=channel_layouts=stereo[ir];[wpre][ir]afir=dry=1:wet=1:irnorm=-1:minp=2048:maxp=8192,extrastereo=m={F(wetWide)}:c=1[rv];[dry][rv]amix=inputs=2:weights={F(dryWeight)} {F(wetWeight)}:normalize=0:duration=first{postChain}]";
             }
         }
 

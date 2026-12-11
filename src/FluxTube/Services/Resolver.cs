@@ -608,7 +608,7 @@ public sealed class Resolver
         }
         double? ldb = null;
         try { if (n["loudness_db"] is JsonValue lvDb && lvDb.TryGetValue<double>(out var ldVal) && !double.IsNaN(ldVal)) ldb = ldVal; } catch { }
-        ldb ??= QuickStream.LoudnessOf(id);
+        ldb ??= QuickStream.LoudnessOf(id) ?? Db.CacheVideo(id)?.LoudnessDb;
         // the cache index knows the video before any of its bytes land on disk (zero plays: cleaned up first)
         if (Db.CacheVideo(id) is not { } known || known.Vitag != vitag || known.Aitag != aitag)
             MediaCache.NoteSeen(id, AppSettings.Current.PlayerQuality, vitag, aitag, ldb);

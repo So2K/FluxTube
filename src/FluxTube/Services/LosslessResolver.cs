@@ -793,7 +793,7 @@ public static partial class LosslessResolver
                     double bps = len * 8.0 / cand.DurationSec;
                     if (bps > 2_116_800) sr = 96_000;
                 }
-                bool exact = ytDurSec <= 0 || cand.DurationSec <= 0 || diffSec <= 3.0;
+                bool exact = ytDurSec > 0 && cand.DurationSec > 0 && diffSec <= 3.0; // unknown length is not a match: it let another edit of the song replace the sound
                 return new LosslessMatch(
                     videoId, url, len, mime, "Monochrome",
                     cand.Title, string.Join(", ", cand.Artists),
@@ -897,7 +897,7 @@ public static partial class LosslessResolver
 
         int sr = (int)NumValue(data["sampleRate"]);
         if (sr <= 0) sr = 44_100;
-        bool exact = ytDurSec <= 0 || cand.DurationSec <= 0 || diffSec <= 3.0;
+        bool exact = ytDurSec > 0 && cand.DurationSec > 0 && diffSec <= 3.0; // unknown length is not a match: it let another edit of the song replace the sound
         return new LosslessMatch(
             videoId, streamUrl, 0, "audio/flac", "HiFi-API",
             cand.Title, string.Join(", ", cand.Artists),

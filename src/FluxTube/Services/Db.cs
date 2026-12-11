@@ -111,7 +111,13 @@ public static class Db
             if (!_writeQueue.IsEmpty)
             {
                 if (!_shuttingDown) Thread.Sleep(45); // coalesce scroll bursts (50 Seen cards -> 1 SQLite transaction!)
-                while (!_writeQueue.IsEmpty) FlushWriteBatch();
+                try { while (!_writeQueue.IsEmpty) FlushWriteBatch(); }
+                catch (Exception e)
+                {
+                    // BeginTransaction/Commit throw on a full disk or a locked file. Unhandled on this thread that ended the process.
+                    Paths.Log("db writer: " + e.Message);
+                    Thread.Sleep(1000);
+                }
             }
         }
     }

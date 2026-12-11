@@ -792,7 +792,7 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
             var page0 = new FeedPage_();
             page0.Items.AddRange(saved);
             if (Db.IsWarmed) Cards.WithProgress(page0);
-            else ThreadPool.QueueUserWorkItem(_ => { Cards.WithProgress(page0); App.Post(App.Invalidate); });
+            else ThreadPool.QueueUserWorkItem(_ => { try { Cards.WithProgress(page0); } catch (Exception e) { Paths.Log("bg progress: " + e.Message); } App.Post(App.Invalidate); });
             Append(page0);
             _fromDisk = true;
             _settleAt = UI.Now + 280; _settled = false;

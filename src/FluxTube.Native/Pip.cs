@@ -237,8 +237,16 @@ public static unsafe class Pip
         if (paused != _lastPaused && _bar != 0) { _lastPaused = paused; W.InvalidateRect(_bar, null, 0); }
     }
 
+    // A managed exception that leaves an unmanaged callback ends the process at once. The main WndProc has this guard;
+    // this one ran page code (search submit, navigation, player commands) without it.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint Proc(nint h, uint m, nuint w, nint l)
+    {
+        try { return ProcCore(h, m, w, l); }
+        catch (Exception ex) { Paths.LogError("Pip.Proc", "wndproc", ex); return W.DefWindowProcW(h, m, w, l); }
+    }
+
+    private static nint ProcCore(nint h, uint m, nuint w, nint l)
     {
         switch (m)
         {
@@ -277,8 +285,16 @@ public static unsafe class Pip
         return W.DefWindowProcW(h, m, w, l);
     }
 
+    // A managed exception that leaves an unmanaged callback ends the process at once. The main WndProc has this guard;
+    // this one ran page code (search submit, navigation, player commands) without it.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint BarProc(nint h, uint m, nuint w, nint l)
+    {
+        try { return BarProcCore(h, m, w, l); }
+        catch (Exception ex) { Paths.LogError("Pip.BarProc", "wndproc", ex); return W.DefWindowProcW(h, m, w, l); }
+    }
+
+    private static nint BarProcCore(nint h, uint m, nuint w, nint l)
     {
         switch (m)
         {

@@ -91,6 +91,7 @@ public static class UI
         => !BlockInput && r.Contains(MX, MY) && Gfx.Clip.Contains(MX, MY) && (Modal is not { } m || m.Contains(MX, MY));
 
     /// <summary>Press-inside then release-inside, like a real button.</summary>
+    public static void CancelActive() => _active = 0;
     public static bool Click(int id, R r, bool hand = true, bool playSfx = true)
     {
         var over = Hover(r);

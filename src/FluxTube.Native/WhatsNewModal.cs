@@ -17,20 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Яркий авто-подбор темы и мощная реакция на бит",
-            "Возвращена более светлая и насыщенная палитра «Адаптивной (видео)» темы. В режиме «Только звук» тема больше не темнеет, сохраняет объёмную подсветку по обложке и ярко пульсирует в такт биту и дропам.",
-            "Brighter Adaptive Theme & Stronger Beat Reactivity",
-            "Restored the brighter, richer Adaptive (Video) palette. Audio-Only mode no longer darkens the app backdrop, preserves cover-matched spatial lighting, and pulses strongly with kicks and drops."),
+            "Звук без скачков громкости и провалов",
+            "Часть роликов играла громче остальных и с перегрузом. Теперь громкость у них выравнивается так же, как у всех. При возврате на вкладку звук больше не отскакивает назад, а при разворачивании окна не прерывается.",
+            "Sound without level jumps and gaps",
+            "Some videos played louder than the rest and distorted. They are now levelled like all others. Sound no longer jumps back when you return to a tab and no longer breaks when you restore the window."),
         new(
-            "Обложка «ломает 4-ю стену» и идеальная вёрстка сцены",
-            "В режиме «Только звук» обложка больше не обрезается слева при тряске и свободно выходит за края контейнера. Текст справа выровнен с чистым отступом, отдельной строкой канала и мягкой подложкой для читаемости.",
-            "4th-Wall Cover Art & Clean Music Stage Layout",
-            "In Audio-Only mode, the shaking album cover is no longer clipped at the left edge and breaks cleanly past the stage border. The right-side title, channel, and controls now sit with generous spacing and crisp contrast."),
+            "Пробел и клавиши",
+            "В поиске курсор сразу сдвигается после пробела. Ускорение по удержанию пробела больше не залипает. Ctrl+T, Ctrl+W и Ctrl+Tab работают, когда курсор стоит в текстовом поле. В меню поля работают «Вырезать» и «Копировать».",
+            "Space and keys",
+            "In search the caret moves right after a space. Hold-Space speed-up no longer sticks. Ctrl+T, Ctrl+W and Ctrl+Tab work while a text box has focus. Cut and Copy work in the text box menu."),
         new(
-            "Прямые эфиры больше не сбрасываются в начало при Alt-Tab",
-            "Исправлено восстановление видео на LIVE/DVR-трансляциях после игрового режима и сворачивания: вместо seek 100% (который сбрасывал HLS-поток в самое начало) плеер безопасно возвращается на текущую позицию или живой край.",
-            "Fixed Live Stream Restart on Alt-Tab",
-            "Fixed LIVE/DVR video restore after Game Mode or minimizing: replaced unsafe 100% seek (which reset FFmpeg's HLS demuxer to segment 0) with a safe keyframe resync at the current position or live edge."),
+            "Меньше обрывов и вылетов",
+            "Приложение больше не закрывается из-за ошибки диска или базы. Офлайн-копия ролика не удаляется, когда пропал интернет. Если поток не удалось восстановить, появляется сообщение, а не застывший кадр.",
+            "Fewer breaks and crashes",
+            "The app no longer closes on a disk or database error. The offline copy of a video is kept when the network drops. If a stream cannot be recovered, you get a message, not a frozen frame."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

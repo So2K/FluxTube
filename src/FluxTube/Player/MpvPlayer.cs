@@ -73,6 +73,7 @@ public sealed class MpvPlayer : IDisposable
     private double _volTarget = -1;
     private string _lastAppliedAf = "";
     private double? _contentLoudnessDb;
+    private int _loudnessRampGen;
     private double _lastAppliedVolGainDb = double.NaN;
     private string? _losslessAudioUrl;
 
@@ -165,8 +166,25 @@ public sealed class MpvPlayer : IDisposable
     public void UpdateContentLoudness(string videoId, double loudnessDb)
     {
         if (CurrentVideoId != videoId) return;
-        _contentLoudnessDb = loudnessDb;
-        SyncVolumeGain(force: true);
+        double from = _contentLoudnessDb ?? 0.0;
+        if (!IsReady || Paused || Math.Abs(from - loudnessDb) < 1.0)
+        {
+            _contentLoudnessDb = loudnessDb;
+            SyncVolumeGain(force: true);
+            return;
+        }
+        // Loudness that arrives after the sound has started used to be applied in one step: a drop of up to 14 dB at once.
+        int ramp = Interlocked.Increment(ref _loudnessRampGen);
+        _ = Task.Run(async () =>
+        {
+            for (int i = 1; i <= 8; i++)
+            {
+                if (ramp != Volatile.Read(ref _loudnessRampGen) || CurrentVideoId != videoId) return;
+                _contentLoudnessDb = from + (loudnessDb - from) * i / 8.0;
+                SyncVolumeGain(force: true);
+                if (i < 8) await Task.Delay(22).ConfigureAwait(false);
+            }
+        });
     }
     private static Win32.WndProc? _wndProcKeep;
     private readonly object _sampleLock = new();
@@ -624,8 +642,11 @@ public sealed class MpvPlayer : IDisposable
             if (!wasPaused) Set("pause", "no");
             return;
         }
-        Command("seek", targetPos.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
-        if (!wasPaused) Set("pause", "no");
+        // mpv brings the picture back by itself (measured: 20 ms, frames advancing, avsync 0). A seek here flushed the
+        // audio chain, heard as a gap on every un-minimize and every end of Game Mode. Paused: no sound to break, and the
+        // seek is what puts a frame on screen.
+        if (wasPaused) Command("seek", targetPos.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+        else Set("pause", "no");
 
         // Self-healing check after VO/decoder initialization: if dual-demuxer DASH video + external audio/FLAC hesitated
         // while enabling vid=auto, perform one clean re-sync at current pos so audio & picture never stall.
@@ -797,6 +818,7 @@ public sealed class MpvPlayer : IDisposable
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
+        if (TakeExactStart() && startSeconds > 0.3) opts.Add("hr-seek=yes");
         if (_attachedSubVideoId == videoId && !string.IsNullOrEmpty(_attachedSubFile))
         {
             Set("sub-visibility", "yes");
@@ -866,7 +888,9 @@ public sealed class MpvPlayer : IDisposable
         MarkFrameDirty();
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
-        _contentLoudnessDb = s.LoudnessDb;
+        // A link from the yt-dlp path carries no loudness. Without the fallback the track played at 0 dB: up to 14 dB
+        // louder than the same video through the fast path, with Opus overs driven into the Windows limiter.
+        _contentLoudnessDb = s.LoudnessDb ?? ResolveLoadLoudnessDb(s.VideoId);
         _losslessAudioUrl = null;
         HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
         SyncVolumeGain(force: true);
@@ -890,6 +914,7 @@ public sealed class MpvPlayer : IDisposable
         // Never force start=0 on LIVE HLS streams — let mpv join at the real-time live edge!
         if (!s.IsLive)
             opts.Add("start=" + (startSeconds > 0.3 ? startSeconds.ToString("0.00", CultureInfo.InvariantCulture) : "0"));
+        if (TakeExactStart() && !s.IsLive && startSeconds > 0.3) opts.Add("hr-seek=yes");
         if (s.Audio != null) opts.Add("audio-file=" + Escaped(s.Audio));
         if (_attachedSubVideoId == s.VideoId && !string.IsNullOrEmpty(_attachedSubFile))
         {
@@ -1077,6 +1102,13 @@ public sealed class MpvPlayer : IDisposable
         Command("cycle", "pause");
     }
     public void SetPause(bool p) { Paused = p; Set("pause", p ? "yes" : "no"); }
+    /// <summary>
+    /// Set before a load that takes over from a background tab. The global hr-seek=no makes `start=` land on the previous
+    /// keyframe, so the sound jumped back by up to a whole GOP when a tab came to the front. One file only.
+    /// </summary>
+    public bool NextLoadExactStart;
+    private bool TakeExactStart() { bool v = NextLoadExactStart; NextLoadExactStart = false; return v; }
+    public void SeekExact(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+exact"); }
     public void SeekAbsolute(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes"); }
     /// <summary>Keyframe-aligned seek for SponsorBlock auto-skips: instant video+audio lock with zero frozen D3D11VA frames.</summary>
     public void SeekKeyframe(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
@@ -1875,8 +1907,8 @@ public sealed class MpvPlayer : IDisposable
             var ctx = Volatile.Read(ref _ctx);
             if (ctx == IntPtr.Zero) return;
             var evPtr = mpv_wait_event(ctx, 0.5);
-            CheckVideoWatchdog(ctx);
-            CheckAudioWatchdog(ctx);
+            try { CheckVideoWatchdog(ctx); CheckAudioWatchdog(ctx); }
+            catch (Exception e) { Paths.Log("watchdog: " + e.Message); } // this thread has no other guard: an exception here ended the app
             if (evPtr == IntPtr.Zero) continue;
             var ev = Marshal.PtrToStructure<MpvEvent>(evPtr);
             switch (ev.event_id)

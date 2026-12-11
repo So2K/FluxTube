@@ -697,6 +697,8 @@ public static unsafe class Gfx
     private static bool IsDeviceLost(int code)
         => code == unchecked((int)0x887A0005) // DXGI_ERROR_DEVICE_REMOVED
         || code == unchecked((int)0x887A0007) // DXGI_ERROR_DEVICE_RESET
+        || code == unchecked((int)0x887A0006) // DXGI_ERROR_DEVICE_HUNG
+        || code == unchecked((int)0x887A0020) // DXGI_ERROR_DRIVER_INTERNAL_ERROR
         || code == unchecked((int)0x8899000C) // D2DERR_RECREATE_TARGET
         || code == unchecked((int)0x88990015); // D2DERR_WRONG_RESOURCE_DOMAIN
 

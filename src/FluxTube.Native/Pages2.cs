@@ -1815,7 +1815,7 @@ public sealed class SettingsPage : IPage
         ToggleRow("sbd", L.T("Вырезать спонсорские вставки из скачанных файлов", "Remove SponsorBlock segments from downloads"), s.SponsorBlockOnDownload, v => s.SponsorBlockOnDownload = v, null, "спонсор загрузки скачать sponsorblock download");
 
         Section(L.T("Кэш просмотренного", "Media Cache"));
-        if (UI.Now - _cacheAt > 2000) { _cacheAt = UI.Now; ThreadPool.QueueUserWorkItem(_ => { _cacheBytes = MediaCache.TotalBytes(); App.WakeUi(); }); }
+        if (UI.Now - _cacheAt > 2000) { _cacheAt = UI.Now; ThreadPool.QueueUserWorkItem(_ => { try { _cacheBytes = MediaCache.TotalBytes(); } catch (Exception e) { Paths.Log("bg cache size: " + e.Message); } App.WakeUi(); }); }
         var lrTitle = L.T("Лимит на диске", "Disk limit");
         var lrHint = L.T("Часто включаемое (музыка) хранится долго; просмотренное один раз удаляется через неделю, а при переполнении уходит первым.", "Frequently replayed media (music) stays cached; one-off watches expire after a week or when full.");
         if (Matches(lrTitle, lrHint, "кэш кеш лимит диск память cache limit disk storage"))
@@ -1830,7 +1830,7 @@ public sealed class SettingsPage : IPage
                     Menus.Popup(CacheLimits.Select(mb => new MenuItem(CacheName(mb), () =>
                     {
                         s.CacheLimitMb = mb; Saved();
-                        ThreadPool.QueueUserWorkItem(_ => { if (mb == 0) MediaCache.Clear(); else MediaCache.Enforce(); });
+                        ThreadPool.QueueUserWorkItem(_ => { try { if (mb == 0) MediaCache.Clear(); else MediaCache.Enforce(); } catch (Exception e) { Paths.Log("bg cache limit: " + e.Message); } });
                     }, null, mb == s.CacheLimitMb)).ToList());
             }
         }
@@ -1846,7 +1846,7 @@ public sealed class SettingsPage : IPage
                 var clrLbl = L.T("Очистить", "Clear");
                 var cw2 = UI.PillWidth(null, clrLbl);
                 if (UI.Pill(UI.Id("set:cclear"), ur2.Right - cw2 - 14, ur2.Y + 12, 34, null, clrLbl, out _))
-                    ThreadPool.QueueUserWorkItem(_ => { MediaCache.Clear(); _cacheAt = 0; App.WakeUi(); });
+                    ThreadPool.QueueUserWorkItem(_ => { try { MediaCache.Clear(); } catch (Exception e) { Paths.Log("bg cache clear: " + e.Message); } _cacheAt = 0; App.WakeUi(); });
             }
         }
         ToggleRow("qs", L.T("Быстрый старт нового видео", "Instant video quick-start"), s.QuickStart, v => s.QuickStart = v, L.T("Прямой запрос потока без ожидания yt-dlp", "Direct stream lookup without waiting for yt-dlp"), "быстрый старт quick start yt-dlp speed");

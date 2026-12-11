@@ -296,10 +296,12 @@ public sealed unsafe class Edit
             var items = new List<MenuItem>();
             if (hasSel)
             {
-                items.Add(new(Services.L.T("Вырезать", "Cut"), () => W.SendMessageW(H, 0x0300 /*WM_CUT*/, 0, 0), icon: Th.Copy, shortcut: "Ctrl+X"));
-                items.Add(new(Services.L.T("Копировать", "Copy"), () => W.SendMessageW(H, 0x0301 /*WM_COPY*/, 0, 0), icon: Th.Copy, shortcut: "Ctrl+C"));
+                // Clicking a menu item takes focus away, and losing focus collapses the selection: Cut and Copy then had
+                // nothing to work on. Put the selection back first.
+                items.Add(new(Services.L.T("Вырезать", "Cut"), () => { Focus(selectAll: false); SetSelection(sa, sb); W.SendMessageW(H, 0x0300 /*WM_CUT*/, 0, 0); }, icon: Th.Copy, shortcut: "Ctrl+X"));
+                items.Add(new(Services.L.T("Копировать", "Copy"), () => { Focus(selectAll: false); SetSelection(sa, sb); W.SendMessageW(H, 0x0301 /*WM_COPY*/, 0, 0); }, icon: Th.Copy, shortcut: "Ctrl+C"));
             }
-            items.Add(new(Services.L.T("Вставить", "Paste"), () => { Focus(selectAll: false); W.SendMessageW(H, 0x0302 /*WM_PASTE*/, 0, 0); }, icon: Th.Link, shortcut: "Ctrl+V"));
+            items.Add(new(Services.L.T("Вставить", "Paste"), () => { Focus(selectAll: false); SetSelection(sa, sb); W.SendMessageW(H, 0x0302 /*WM_PASTE*/, 0, 0); }, icon: Th.Link, shortcut: "Ctrl+V"));
             if (txt.Length > 0)
             {
                 items.Add(MenuItem.Sep);
@@ -312,10 +314,13 @@ public sealed unsafe class Edit
 
         // Smooth horizontal scroll keeping caret visible inside the pill
         float caretX = 0f;
+        // DirectWrite's plain Width leaves out trailing spaces: with it a typed space did not move the caret until the
+        // next letter, so it looked as if the key had not worked and people pressed it again.
+        float fullW = layout == null ? 0f : (char.IsWhiteSpace(txt[^1]) ? MathF.Max(run!.W, layout.Metrics.WidthIncludingTrailingWhitespace) : run!.W);
         if (layout != null && txt.Length > 0)
         {
             int caretPos = Math.Clamp(selB, 0, txt.Length);
-            if (caretPos == txt.Length) caretX = run!.W;
+            if (caretPos == txt.Length) caretX = fullW;
             else
             {
                 layout.HitTestTextPosition((uint)caretPos, false, out var px, out _, out _);
@@ -326,7 +331,7 @@ public sealed unsafe class Edit
         {
             if (caretX - _scrollX > innerW - 4) _scrollX = caretX - (innerW - 4);
             if (caretX - _scrollX < 0) _scrollX = caretX;
-            float maxScr = MathF.Max(0, (run?.W ?? 0) - innerW + 4);
+            float maxScr = MathF.Max(0, fullW - innerW + 4);
             _scrollX = Math.Clamp(_scrollX, 0, maxScr);
         }
         else _scrollX = 0;
@@ -494,8 +499,16 @@ public sealed unsafe class Edit
         return b;
     }
 
+    // A managed exception that leaves an unmanaged callback ends the process at once. The main WndProc has this guard;
+    // this one ran page code (search submit, navigation, player commands) without it.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint Proc(nint h, uint m, nuint w, nint l)
+    {
+        try { return ProcCore(h, m, w, l); }
+        catch (Exception ex) { Services.Paths.LogError("Edit.Proc", "wndproc", ex); return W.CallWindowProcW(_oldProc, h, m, w, l); }
+    }
+
+    private static nint ProcCore(nint h, uint m, nuint w, nint l)
     {
         if (_all.TryGetValue(h, out var e))
         {
@@ -507,6 +520,13 @@ public sealed unsafe class Edit
                     Shell.Key('R', true, false);
                     return 0;
                 }
+                // Tab shortcuts died whenever a text box had focus, and Ctrl+T itself puts focus into the search box.
+                if (W.KeyDown(W.VK_CONTROL) && !W.KeyDown(W.VK_MENU))
+                {
+                    int k = (int)w;
+                    if ((k is 'T' or 'W' or 'B' or 9 or W.VK_PRIOR or W.VK_NEXT || k is >= '1' and <= '9') && Shell.Key(k, true, false)) return 0;
+                }
+                else if ((int)w == W.VK_F5 && Shell.Key(W.VK_F5, false, false)) return 0;
                 if ((int)w == 'A' && W.KeyDown(W.VK_CONTROL))
                 {
                     W.SendMessageW(h, 0x00B1 /*EM_SETSEL*/, 0, -1);
@@ -628,8 +648,16 @@ public static unsafe class Suggest
         return _items[_sel];
     }
 
+    // A managed exception that leaves an unmanaged callback ends the process at once. The main WndProc has this guard;
+    // this one ran page code (search submit, navigation, player commands) without it.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint Proc(nint h, uint m, nuint w, nint l)
+    {
+        try { return ProcCore(h, m, w, l); }
+        catch (Exception ex) { Services.Paths.LogError("Suggest.Proc", "wndproc", ex); return W.DefWindowProcW(h, m, w, l); }
+    }
+
+    private static nint ProcCore(nint h, uint m, nuint w, nint l)
     {
         switch (m)
         {

@@ -229,19 +229,19 @@ public static class BgPlayers
                 var effProxy = DpiBypass.GetEffectiveProxyForApp();
                 if (!string.IsNullOrEmpty(localFile))
                 {
-                    SetProp(ctx, "http-proxy", "");
+                    Cmd("set", "http-proxy", "");
                     Cmd("loadfile", localFile, "replace", "-1", startOpt);
                 }
                 else if (stream != null)
                 {
                     var target = stream.Audio ?? stream.Video;
                     bool isLocalProxy = target.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
-                    SetProp(ctx, "http-proxy", !isLocalProxy && !string.IsNullOrEmpty(effProxy) ? effProxy : "");
+                    Cmd("set", "http-proxy", !isLocalProxy && !string.IsNullOrEmpty(effProxy) ? effProxy : "");
                     Cmd("loadfile", target, "replace", "-1", startOpt);
                 }
                 else
                 {
-                    SetProp(ctx, "http-proxy", !string.IsNullOrEmpty(effProxy) ? effProxy : "");
+                    Cmd("set", "http-proxy", !string.IsNullOrEmpty(effProxy) ? effProxy : "");
                     Cmd("loadfile", fallbackUrl, "replace", "-1", startOpt);
                 }
                 Cmd("set", "pause", paused ? "yes" : "no");

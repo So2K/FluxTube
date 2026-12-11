@@ -502,6 +502,7 @@ public static class Shell
         });
     }
 
+    private static long _pendingBgHandoffAt;
     private static void CompleteIncomingBgHandoff()
     {
         var id = _pendingBgHandoff;
@@ -512,7 +513,7 @@ public static class Shell
         bool wantMute = App.Mute || _userMuted || (ownerTab is { CustomMuted: true });
         SetProgrammaticMute(wantMute);
         var live = BgPlayers.Stop(id, saveToDb: false);
-        if (live > 0.5 && Math.Abs(live - P.TimePos) > 1.2) P.SeekAbsolute(live);
+        if (live > 0.5 && Math.Abs(live - P.TimePos) > 1.2) P.SeekExact(live); // a keyframe seek landed on the same early keyframe again
     }
 
     private static void SaveTabPos(string videoId, double pos)
@@ -1493,7 +1494,10 @@ public static class Shell
         P.EndOfFile += OnEnded;
         P.TimeChanged += t =>
         {
-            if (_pendingBgHandoff != null && !P.Paused) CompleteIncomingBgHandoff();
+            // time-pos is reported as soon as the start seek is issued, before any audio is decoded. Completing the handoff
+            // here muted the background player too early: a hole in the sound on every return to a tab. PlaybackStarted
+            // does it at the right moment; this stays only as a late fallback.
+            if (_pendingBgHandoff != null && !P.Paused && Environment.TickCount64 - _pendingBgHandoffAt > 2500) CompleteIncomingBgHandoff();
             // Never allow VideoReady to stay stuck false while audio is actively playing with a valid video track!
             if (!VideoReady && P.VideoEnabled && (P.HasActiveVideo || (t > 0.2 && !P.Buffering)))
             {
@@ -1904,7 +1908,7 @@ public static class Shell
         if (fromBackground)
         {
             var pos = BgPlayers.GetTimePos(playKey);
-            if (pos > 0.3) exactStart = startPaused ? pos : pos + 0.038;
+            if (pos > 0.3) { exactStart = startPaused ? pos : pos + 0.038; P.NextLoadExactStart = true; }
             if (startPaused)
             {
                 BgPlayers.Stop(playKey, saveToDb: false);
@@ -1929,6 +1933,7 @@ public static class Shell
             _mainTabKey = tab?.Key;
             if (Pip.Active && forceReplacePip) Pip.UpdatePinned(v.VideoId, tab?.Key);
             _pendingBgHandoff = fromBackground ? playKey : null;
+            _pendingBgHandoffAt = Environment.TickCount64;
             _pendingBgVideoId = fromBackground ? v.VideoId : null;
 
             // Keep exact volume consistent across tab switches (never auto-unmute before handoff mute is configured!)
@@ -3536,8 +3541,12 @@ public static class Shell
 
     private static void CheckSpaceHold()
     {
+        // The key-up never reaches this window when focus moved to a text box or another control while Space was down.
+        // Without this check the hold timer then switched 2x speed on and nothing ever switched it off.
+        if (_spaceHeld && !W.KeyDown(W.VK_SPACE)) { CancelSpace2x(); return; }
         if (_spaceHeld && !_space2x && Environment.TickCount64 - _spaceDownAt >= 230)
             ActivateSpace2x();
+        if (_spaceHeld) App.After(120, CheckSpaceHold); // keep watching: 2x must end when the key does, wherever the key-up went
     }
 
     private static void ActivateSpace2x()

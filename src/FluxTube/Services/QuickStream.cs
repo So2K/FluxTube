@@ -295,7 +295,7 @@ public static class QuickStream
                     if (inf.Stolen != 0)
                     {
                         inf.CutThrough.TrySetResult(null);
-                        return _cache.TryGetValue(videoId, out var stolenT) ? await stolenT.ConfigureAwait(false) : null;
+                        return null; // the entry in _cache can still be this very task: awaiting it never returned and leaked a gate slot
                     }
                     // Drop superseded mouse-sweep hovers or defer while a foreground clicked video is opening Frame #1
                     if (_latestUrgentId != videoId || Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick))
@@ -338,7 +338,7 @@ public static class QuickStream
                 if (bgInf.Stolen != 0 || !Waiting.TryRemove(videoId, out _))
                 {
                     bgInf.CutThrough.TrySetResult(null);
-                    return _cache.TryGetValue(videoId, out var curT) ? await curT.ConfigureAwait(false) : null;
+                    return null; // see above
                 }
                 Interlocked.Exchange(ref bgInf.Started, 1);
                 var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: bgInf.CutThrough).ConfigureAwait(false);
@@ -1565,7 +1565,15 @@ public static class QuickStream
         {
             if (candidates.Count == 0) return null;
             var t0 = TryCandidateAsync(candidates[0], head);
-            if (candidates.Count == 1) return await t0.ConfigureAwait(false);
+            // candidate[0] failing while a click elsewhere owns the line means its prefill was cancelled, not that the format
+            // is bad. Falling through picked candidate[1] (AAC instead of Opus, or a lower video) and saved it for hours.
+            bool Preempted() => !fastClick && Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick);
+            if (candidates.Count == 1)
+            {
+                var only = await t0.ConfigureAwait(false);
+                if (only == null && Preempted()) throw new OperationCanceledException("background prefill preempted by a click");
+                return only;
+            }
 
             // Happy-Eyeballs candidate hedge: if candidate[0] hasn't delivered 16 KB within 700ms, race candidate[1] in parallel!
             int hedgeMs = AppSettings.Current.SlowNetMode ? 1400 : 700;
@@ -1573,6 +1581,7 @@ public static class QuickStream
             if (firstOrTimer == t0 && t0.IsCompletedSuccessfully && t0.Result != null)
                 return t0.Result;
 
+            if (t0.IsCompleted && Preempted()) throw new OperationCanceledException("background prefill preempted by a click");
             var t1 = TryCandidateAsync(candidates[1], head);
             if (t0.IsCompleted)
             {

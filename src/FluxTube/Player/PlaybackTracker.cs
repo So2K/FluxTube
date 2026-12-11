@@ -149,6 +149,12 @@ public sealed class PlaybackTracker
             {
                 Paths.LogError("Playback", $"load failed {id}: {msg} -> retry stopped (count={_retryCount}, gap={now - _retriedAt}ms, via={_lastPlayVia})");
                 Retrying = false;
+                if (_retryCount >= 3)
+                {
+                    // Given up for good: say so instead of leaving a frozen picture with no message.
+                    PlaybackUnavailable?.Invoke(L.T("Поток оборвался и не восстановился. Проверьте подключение и откройте видео ещё раз.",
+                                                    "The stream broke and could not be recovered. Check your connection and open the video again."));
+                }
                 return;
             }
             _retryCount++;
@@ -164,9 +170,12 @@ public sealed class PlaybackTracker
         var src = CurrentSource ?? "home";
         var resumeAt = _timeValid && _p.TimePos > 0.5 ? _p.TimePos : (_lastPos > 0.5 ? _lastPos : (double?)null);
         var gen = _gen;
+        // A dead link, a stall or no network says nothing about the bytes on disk. Dropping the cache here deleted the
+        // offline copy (and the downloaded FLAC) exactly when there was no network to fetch it again.
+        bool dropCache = !msg.StartsWith("proxy stream died", StringComparison.Ordinal) && msg != "prolonged buffer stall";
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            try { MediaCache.Drop(id); } catch (Exception e) { Paths.Log("drop cache: " + e.Message); }
+            if (dropCache) try { MediaCache.Drop(id); } catch (Exception e) { Paths.Log("drop cache: " + e.Message); }
             QuickStream.Forget(id);
             Resolver.Instance.Forget(id);
             StreamProxy.Instance.Forget(id);
@@ -186,6 +195,9 @@ public sealed class PlaybackTracker
             Paths.LogConflict("Playback", $"duplicate Play({v.VideoId}, source={source}) within {playNow - _lastPlayTick}ms (prevGen={_gen})");
         _lastPlayId = v.VideoId;
         _lastPlayTick = playNow;
+        // A Play long after the last failure is the user's, not a retry: start with a clean slate, or the next failure of
+        // this video stopped at once without a single attempt.
+        if (playNow - _retriedAt > 15_000) { _retried = null; _retryCount = 0; }
         Flush();
         var gen = ++_gen;
         Interlocked.Increment(ref _losslessGen);
@@ -245,6 +257,26 @@ public sealed class PlaybackTracker
                 IsPreview = ready.Preview;
                 LoadFull(ready, v.Title, start, startPaused);
                 Paths.Log($"play {id}: prefetched ({_lastPlayVia})");
+                if (ready.Preview)
+                {
+                    // Same follow-up as the cold path: this quick link serves only the beginning of the video. Without it
+                    // playback ran into the end of the preview, stalled and went through a full reload.
+                    var pv = ready;
+                    _ = Task.Run(async () =>
+                    {
+                        StreamInfo? full = null;
+                        try { full = await Resolver.Instance.GetExactAsync(id, pv.Vitag, pv.Aitag); } catch { }
+                        var same = full != null;
+                        if (!same) try { full = await Resolver.Instance.GetAsync(id); } catch { }
+                        UiThread.Post(() =>
+                        {
+                            if (gen != _gen) return;
+                            IsPreview = false;
+                            if (!same && full != null) LoadFull(full, v.Title, _timeValid ? _p.TimePos : _startPos, _p.Paused);
+                            CurrentChanged?.Invoke();
+                        });
+                    });
+                }
             }
             else if (cached != null)
             {
@@ -281,6 +313,11 @@ public sealed class PlaybackTracker
                             Paths.Log($"play {id}: link for the uncached parts ready after {Elapsed():0} ms");
                             return;
                         }
+                        // The direct request was skipped (backoff, clients blocked) or refused: yt-dlp can still give a link
+                        // for the very same formats. It lands in the same proxy entries, so nothing needs reloading.
+                        try { link = await Resolver.Instance.GetExactAsync(id, s.Vitag, s.Aitag); } catch { }
+                        if (gen != Volatile.Read(ref _gen)) return;
+                        if (link != null) return;
                         // those exact formats are not offered any more: take what is (direct request first, yt-dlp last)
                         // and carry on from the same position
                         StreamInfo? fresh = null;
@@ -298,6 +335,7 @@ public sealed class PlaybackTracker
                         UiThread.Post(() =>
                         {
                             if (gen != _gen) return;
+                            if (fresh.Vitag == s.Vitag && fresh.Aitag == s.Aitag && !fresh.Preview && !fresh.IsLive) return; // same streams: the proxy already has the new link
                             LoadFull(fresh, v.Title, _timeValid ? _p.TimePos : _startPos, _p.Paused);
                         });
                     });
@@ -408,6 +446,28 @@ public sealed class PlaybackTracker
     {
         _p.LoadStream(s, title, s.IsLive ? 0 : start, keepPause);
         if (s.IsLive) CurrentChanged?.Invoke();
+        if (!s.IsLive && !IsLocal && s.VideoId.Length == 11 && _p.ContentLoudnessDb == null)
+        {
+            // Loudness unknown (yt-dlp path, or the fast path was in a backoff): keep asking until YouTube answers, so the
+            // track does not stay at full level for its whole length.
+            var lid = s.VideoId;
+            var lgen = _gen;
+            _ = Task.Run(async () =>
+            {
+                foreach (var waitMs in new[] { 0, 2500, 8000, 17000 })
+                {
+                    if (waitMs > 0) await Task.Delay(waitMs).ConfigureAwait(false);
+                    if (lgen != _gen) return;
+                    double? ldb = null;
+                    try { ldb = await QuickStream.EnsureLoudnessAsync(lid).ConfigureAwait(false); } catch { }
+                    if (ldb is { } val)
+                    {
+                        UiThread.Post(() => { if (lgen == _gen) _p.UpdateContentLoudness(lid, val); });
+                        return;
+                    }
+                }
+            });
+        }
         if (_countedPlay != s.VideoId)
         {
             _countedPlay = s.VideoId;

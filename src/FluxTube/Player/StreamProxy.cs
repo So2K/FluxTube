@@ -111,6 +111,7 @@ public sealed class StreamProxy
         public required string Url;
         public Dictionary<string, string> Headers = new();
         public long FirstSq = -1;
+        public long UsedAt = Environment.TickCount64;
     }
 
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
@@ -272,7 +273,11 @@ public sealed class StreamProxy
         Start();
         var key = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(hlsUrl)))[..16].ToLowerInvariant();
         _dvr[key] = new LiveDvrEntry { Url = hlsUrl, Headers = new Dictionary<string, string>(headers) };
-        if (_dvr.Count > 32) _dvr.Clear();
+        // Clearing everything also threw away the playlist of the stream being watched: its next reload got a 404 and
+        // the broadcast stopped. Drop the entries nobody has asked for the longest instead.
+        if (_dvr.Count > 32)
+            foreach (var old in _dvr.Where(kv => kv.Key != key).OrderBy(kv => kv.Value.UsedAt).Take(_dvr.Count - 24).ToList())
+                _dvr.TryRemove(old.Key, out _);
         _dvr[key] = new LiveDvrEntry { Url = hlsUrl, Headers = new Dictionary<string, string>(headers) };
         return $"http://127.0.0.1:{_port}/dvr/{key}.m3u8";
     }
@@ -284,6 +289,7 @@ public sealed class StreamProxy
             await WriteAsync(net, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
+        d.UsedAt = Environment.TickCount64;
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, d.Url);
@@ -1069,7 +1075,15 @@ public sealed class StreamProxy
         {
             TcpClient c;
             try { c = await _listener!.AcceptTcpClientAsync(); }
-            catch { return; }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { return; } // listener stopped
+            catch (Exception ex)
+            {
+                // One failed accept (a client that reset before it was accepted, a moment without buffers) used to end the
+                // loop: the proxy stayed deaf and every video failed until the app was restarted.
+                Paths.Log("proxy accept failed, still listening: " + ex.Message);
+                await Task.Delay(50);
+                continue;
+            }
             _ = Task.Run(() => ServeAsync(c));
         }
     }
