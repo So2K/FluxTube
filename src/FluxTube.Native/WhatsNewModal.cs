@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Карточки на экране остаются готовыми",
+            "Соединения с серверами роликов, которые сейчас на экране, больше не закрываются, пока вы смотрите. Клик по такой карточке запускает видео примерно за десятую долю секунды.",
+            "Cards on screen stay ready",
+            "Connections to the servers of the videos on screen no longer close while you watch. A click on such a card starts the video in about a tenth of a second."),
+        new(
             "Продолжение просмотра открывается сразу",
             "Если ролик продолжается с места, где вы остановились, заранее подгружается именно это место, а не начало. Раньше такие ролики открывались заметно дольше остальных.",
             "Resumed videos open instantly",

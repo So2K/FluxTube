@@ -458,18 +458,18 @@ public static unsafe class App
                 var key = url[(url.LastIndexOf('/') + 1)..];
                 var dot = key.IndexOf('.');
                 var cs = MediaCache.Open(key[..dot], int.Parse(key[(dot + 1)..].Split('.')[0]), 1, "");
-                long off = 0;
+                long off = 0, nextOff = 0; int headN = 0;
                 if (cs != null)
                 {
                     var head = new byte[(int)Math.Min(cs.Covered(0), 512 * 1024)];
                     int n = cs.Read(0, head);
-                    off = Player.StreamProxy.SeekOffset(head.AsSpan(0, n), at, out _);
+                    off = Player.StreamProxy.SeekOffset(head.AsSpan(0, n), at, out nextOff); headN = n;
                 }
                 var probe = new byte[8];
                 int pn = cs != null && off > 0 ? cs.Read(off, probe) : 0;
                 bool cluster = pn >= 4 && probe[0] == 0x1F && probe[1] == 0x43 && probe[2] == 0xB6 && probe[3] == 0x75;
                 bool moof = pn >= 8 && probe[4] == (byte)'m' && probe[5] == (byte)'o' && probe[6] == (byte)'o' && probe[7] == (byte)'f';
-                sb.AppendLine($"{key}: offset {off}, cached {got / 1024} KB in {sw.ElapsedMilliseconds} ms, starts with {(cluster ? "Cluster" : moof ? "moof" : "UNKNOWN")}");
+                sb.AppendLine($"{key}: head {headN} B, offset {off}, next {nextOff}, cached {got / 1024} KB in {sw.ElapsedMilliseconds} ms, starts with {(cluster ? "Cluster" : moof ? "moof" : "UNKNOWN")}");
                 ok &= got > 0 && (cluster || moof);
             }
             sb.AppendLine(ok ? "RESULT PASS" : "RESULT FAIL");
@@ -484,8 +484,39 @@ public static unsafe class App
         }
     }
 
+    /// <summary>
+    /// --test-click-latency id1,id2,...: the click path without a window. Half the videos are warmed first (API answer +
+    /// open connection) and half are not; for each it measures the time from "click" until the first bytes of audio and
+    /// video are ready, and how many new connections that took.
+    /// </summary>
+    private static int TestClickLatency(string[] ids)
+    {
+        var sb = new System.Text.StringBuilder();
+        try
+        {
+            var warm = ids.Where((_, i) => i % 2 == 0).ToArray();
+            foreach (var id in warm) QuickStream.WarmApi(id);
+            int idle = int.TryParse(Environment.GetEnvironmentVariable("FLUX_TEST_IDLE_S"), out var ids_) ? ids_ : 4;
+            Thread.Sleep(idle * 1000); // long idle: checks that warmed cards keep open connections
+            foreach (var id in ids)
+            {
+                long c0 = Player.StreamProxy.NewConnections;
+                var sw = Stopwatch.StartNew();
+                var s = QuickStream.GetAsync(id).GetAwaiter().GetResult();
+                sb.AppendLine($"{id} {(warm.Contains(id) ? "warmed" : "cold  ")}: {(s == null ? "FAILED" : $"ready in {sw.ElapsedMilliseconds} ms")}, new connections {Player.StreamProxy.NewConnections - c0}");
+                QuickStream.ClearForegroundStarting();
+                Thread.Sleep(1500);
+            }
+        }
+        catch (Exception ex) { sb.AppendLine(ex.ToString()); }
+        File.WriteAllText(Path.Combine(Paths.Logs, "test-click.log"), sb.ToString());
+        return 0;
+    }
+
     private static int Run(string[] args)
     {
+        int tcl = Array.IndexOf(args, "--test-click-latency");
+        if (tcl >= 0 && args.Length > tcl + 1) return TestClickLatency(args[tcl + 1].Split(','));
         if (args.Contains("--test-loopback")) return AudioAnalyzer.SelfTestProcessLoopback();
         int tri = Array.IndexOf(args, "--test-resume-prefill");
         if (tri >= 0 && args.Length > tri + 2)

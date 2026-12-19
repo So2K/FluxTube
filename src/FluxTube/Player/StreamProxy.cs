@@ -181,6 +181,8 @@ public sealed class StreamProxy
         public string Mime = "application/octet-stream";
         public CachedStream? Cache;
         public int HeadBytes;
+        /// <summary>A block being cached away from the head (the resume point): a reader at that position waits for it instead of fetching it twice.</summary>
+        public (long From, long To, Task Done)? RangeFill;
         public byte[]? Head;       // only for streams that are not cached on disk
         public Task? HeadTask;
         public TaskCompletionSource<bool>? FirstChunkTcs;
@@ -250,6 +252,10 @@ public sealed class StreamProxy
         return val.Contains(':') || val.Contains("%3A", StringComparison.OrdinalIgnoreCase) ? 6 : 4;
     }
 
+    private static long _newConnections;
+    /// <summary>TCP connections opened to googlevideo so far (a request on a pooled connection opens none).</summary>
+    public static long NewConnections => Interlocked.Read(ref _newConnections);
+
     private static int _linkFamily;
     private static long _linkFamilyFlipTick;
 
@@ -294,7 +300,10 @@ public sealed class StreamProxy
                 var sock = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
                 try
                 {
+                    long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     await sock.ConnectAsync(new IPEndPoint(ip, ctx.DnsEndPoint.Port), token).ConfigureAwait(false);
+                    Interlocked.Increment(ref _newConnections);
+                    Paths.LogVerbose($"proxy: new connection to {ctx.DnsEndPoint.Host} (tcp {System.Diagnostics.Stopwatch.GetElapsedTime(c0).TotalMilliseconds:0} ms)");
                     return new NetworkStream(sock, ownsSocket: true);
                 }
                 catch (Exception ex)
@@ -391,7 +400,7 @@ public sealed class StreamProxy
     {
         if (_stopped || !Uri.TryCreate(url, UriKind.Absolute, out var u)) return;
         long now = Environment.TickCount64;
-        if (_preconnected.TryGetValue(u.Host, out var last) && now - last < 25_000) return;
+        if (_preconnected.TryGetValue(u.Host, out var last) && now - last < 18_000) return;
         if (_preconnected.Count > 64) _preconnected.Clear();
         _preconnected[u.Host] = now;
         NoteLinkFamily(url);
@@ -935,20 +944,33 @@ public sealed class StreamProxy
     {
         var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
         if (!_entries.TryGetValue(key, out var e)) return 0;
-        await PrefillAsync(localUrl).ConfigureAwait(false);
+        var headTask = PrefillAsync(localUrl);
         var cache = e.Cache;
         if (cache == null) return 0;
-        int headLen = (int)Math.Min(cache.Covered(0), 512 * 1024);
-        if (headLen < 64) return 0;
-        var head = new byte[headLen];
-        headLen = cache.Read(0, head);
-        long off = SeekOffset(head.AsSpan(0, headLen), seconds, out long next);
-        if (off <= 0) return 0;
-        long to = Math.Min(off + bytes, next > off ? next : off + bytes) - 1;
+        // the index sits in the first kilobytes: parse as soon as it is there instead of waiting for the whole head
+        long off = 0, next = 0;
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            int headLen = (int)Math.Min(cache.Covered(0), 512 * 1024);
+            if (headLen >= 64)
+            {
+                var head = new byte[headLen];
+                headLen = cache.Read(0, head);
+                off = SeekOffset(head.AsSpan(0, headLen), seconds, out next);
+                if (off > 0) break;
+            }
+            if (headTask.IsCompleted || waited.ElapsedMilliseconds > 8_000 || ct.IsCancellationRequested) return 0;
+            await Task.WhenAny(headTask, Task.Delay(15, ct)).ConfigureAwait(false);
+        }
+        // several blocks in a row: one block can be under a second of low-motion video, and playback reads on right after it
+        long to = off + Math.Max(bytes, next > off ? next - off : 0) - 1;
         if (e.Length > 0) to = Math.Min(to, e.Length - 1);
         long have = cache.Covered(off);
         if (have >= to - off + 1) return have;
         long from = off + have;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        e.RangeFill = (from, to, done.Task);
         try
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -970,6 +992,11 @@ public sealed class StreamProxy
             finally { System.Buffers.ArrayPool<byte>.Shared.Return(buf); }
         }
         catch { }
+        finally
+        {
+            done.TrySetResult();
+            if (e.RangeFill is { } rf && rf.Done == done.Task) e.RangeFill = null;
+        }
         return cache.Covered(off);
     }
 
@@ -1628,6 +1655,13 @@ public sealed class StreamProxy
                     int spins = 0;
                     while (cache.Covered(pos) == 0 && !htDisk.IsCompleted && spins++ < 250)
                         await Task.WhenAny(htDisk, Task.Delay(6, cts.Token));
+                }
+                // 0b. the same for a block being cached at the resume point
+                if (cache != null && cache.Covered(pos) == 0 && e.RangeFill is { } rfill && !rfill.Done.IsCompleted && pos >= rfill.From && pos <= rfill.To)
+                {
+                    int spins = 0;
+                    while (cache.Covered(pos) == 0 && !rfill.Done.IsCompleted && spins++ < 500)
+                        await Task.WhenAny(rfill.Done, Task.Delay(6, cts.Token));
                 }
                 // 1. whatever the disk has
                 var have = cache?.Covered(pos) ?? 0;

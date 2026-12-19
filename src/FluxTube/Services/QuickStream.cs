@@ -290,6 +290,37 @@ public static class QuickStream
 
     private static void ForgetApi(Client c, string id) => _apiCache.TryRemove(c.Name + ":" + id, out _);
 
+    // Cards warmed most recently (what is on screen now). Their hosts are re-connected every 20 s while the app is used,
+    // because idle connections get closed and a click on a card with a closed one pays TCP + TLS again (measured:
+    // 0.11-0.13 s ready with an open connection, 0.48-0.62 s without).
+    private static readonly LinkedList<(string Id, long At)> _recentWarm = new();
+    private static Timer? _keepWarmTimer;
+
+    private static void NoteWarm(string id)
+    {
+        lock (_recentWarm)
+        {
+            for (var node = _recentWarm.First; node != null; node = node.Next)
+                if (node.Value.Id == id) { _recentWarm.Remove(node); break; }
+            _recentWarm.AddFirst((id, Environment.TickCount64));
+            while (_recentWarm.Count > 16) _recentWarm.RemoveLast();
+        }
+        _keepWarmTimer ??= new Timer(_ => KeepWarm(), null, 20_000, 20_000);
+    }
+
+    private static void KeepWarm()
+    {
+        (string Id, long At)[] list;
+        lock (_recentWarm) list = _recentWarm.ToArray();
+        long now = Environment.TickCount64;
+        foreach (var (id, at) in list)
+        {
+            if (now - at > 180_000) continue; // nobody looked at these cards for 3 minutes
+            if (_apiCache.TryGetValue(Vision.Name + ":" + id, out var e) && now < e.Until && e.Task.IsCompletedSuccessfully && e.Task.Result is { } n)
+                PreconnectFor(n);
+        }
+    }
+
     /// <summary>
     /// Cheap readiness for a card the user may click: only the player API answer (a few KB) and open connections to its
     /// video host, no media bytes, so many cards can be ready without taking bandwidth from what is playing.
@@ -298,6 +329,7 @@ public static class QuickStream
     public static void WarmApi(string videoId)
     {
         if (videoId.Length != 11 || !AppSettings.Current.QuickStart || IsBlocked || IsVisionBlocked) return;
+        NoteWarm(videoId);
         if (_apiCache.TryGetValue(Vision.Name + ":" + videoId, out var e) && Environment.TickCount64 < e.Until && !e.Task.IsFaulted)
         {
             // already answered: only make sure its video host is still connected (idle connections close after a while)
@@ -354,18 +386,19 @@ public static class QuickStream
     /// A video that will continue from a saved position starts reading there, not at byte 0: the head prefetched above
     /// does not help it. Cache the keyframe block at the resume point too (video and audio), so its click is as instant.
     /// </summary>
-    internal static async Task PrefillResumePointAsync(StreamInfo s)
+    internal static async Task PrefillResumePointAsync(StreamInfo s, bool clicked = false)
     {
         try
         {
             if (s.IsLive || Db.ResumePosition(s.VideoId) is not { } at || at <= 0) return;
-            if (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick)) return;
+            if (!clicked && Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick)) return;
+            var rsw = System.Diagnostics.Stopwatch.StartNew();
             var proxy = FluxTube.Player.StreamProxy.Instance;
             bool slow = FluxTube.Player.NetProfile.Slow;
             var v = proxy.PrefillAtTimeAsync(s.Video, at, slow ? 512 * 1024 : 2 * 1024 * 1024);
             var a = s.Audio != null ? proxy.PrefillAtTimeAsync(s.Audio, at, 256 * 1024) : Task.FromResult(0L);
             await Task.WhenAll(v, a).ConfigureAwait(false);
-            Paths.LogVerbose($"quick {s.VideoId}: resume point {at:0}s cached ({v.Result / 1024} KB video, {a.Result / 1024} KB audio)");
+            Paths.LogVerbose($"quick {s.VideoId}: resume point {at:0}s cached ({v.Result / 1024} KB video, {a.Result / 1024} KB audio) in {rsw.ElapsedMilliseconds} ms{(clicked ? " after the click" : "")}");
         }
         catch { }
     }
@@ -1445,6 +1478,8 @@ public static class QuickStream
                 if (s == null) ForgetApi(client, id); // a refusal or dead links: ask again next time
                 if (s != null)
                 {
+                    // a click on a video that continues from the middle: its first read is the resume point, start that now
+                    if (fastClick && wantV == 0) _ = PrefillResumePointAsync(s, clicked: true);
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");
                     return s;
                 }
