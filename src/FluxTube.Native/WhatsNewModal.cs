@@ -17,6 +17,16 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Перевод комментариев",
+            "Комментарии на других языках сами переводятся на русский, когда появляются на экране. Под переводом видно, с какого он языка, и можно открыть оригинал. Кнопка «Перевод» над комментариями выключает это.",
+            "Comment translation",
+            "Comments in other languages are translated into English as they come on screen. Below the translation you see the source language and can open the original. The Translate button above the comments turns it off."),
+        new(
+            "Даты по-русски",
+            "Если язык контента YouTube английский, даты и просмотры раньше показывались как «4 months ago» и «1.2M». Теперь в комментариях и на карточках они на русском.",
+            "Dates in the interface language",
+            "With English as the YouTube content language, dates and views used to show as \"4 months ago\" and \"1.2M\" even in the Russian interface. They now follow the interface language."),
+        new(
             "Карточки на экране остаются готовыми",
             "Соединения с серверами роликов, которые сейчас на экране, больше не закрываются, пока вы смотрите. Клик по такой карточке запускает видео примерно за десятую долю секунды.",
             "Cards on screen stay ready",
