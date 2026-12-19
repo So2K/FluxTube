@@ -1132,6 +1132,8 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
                 int endIdx = Math.Min(_items.Count - 1, startIdx + 5);
                 for (int i = startIdx; i <= endIdx; i++)
                     QuickStream.Prefetch(_items[i].VideoId);
+                for (int i = endIdx + 1; i <= Math.Min(_items.Count - 1, startIdx + 11); i++)
+                    QuickStream.WarmApi(_items[i].VideoId);
             }
         }
     }
@@ -1637,6 +1639,12 @@ public sealed class WatchPage : IPage
                     if (PlaybackTracker.Instance.Current?.VideoId == id) PlaybackTracker.Instance.UpdateMeta(info.Title, info.Channel);
                     Shell.UpdateTabTitle("video", id, info.Title, info.Channel);
                     Shell.PushPlayerState();
+                    // the next clicks are usually here: their API answers and video hosts are ready in about a second, without media bytes
+                    App.After(700, () =>
+                    {
+                        if (gen != _infoGen || Shell.Current != this) return;
+                        for (int i = 0; i < Math.Min(12, _related.Count); i++) QuickStream.WarmApi(_related[i].VideoId);
+                    });
                     // Defer related-video prefetch until 2.2s after opening so 100% of bandwidth serves the active video's startup GOP!
                     App.After(2200, () =>
                     {

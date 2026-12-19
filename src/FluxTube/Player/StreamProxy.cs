@@ -357,11 +357,71 @@ public sealed class StreamProxy
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version11, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
 
+    private static long _directFailWindowStart, _directBlockedUntil;
+    private static int _directFailsInWindow;
+    private static readonly object _directLock = new();
+
+    /// <summary>Direct requests to googlevideo failed twice within a minute: the network probably blocks YouTube. Lasts 15 minutes.</summary>
+    internal static bool DirectLooksBlocked => Environment.TickCount64 < Interlocked.Read(ref _directBlockedUntil);
+
+    internal static void NoteDirectFailure()
+    {
+        bool switched = false;
+        lock (_directLock)
+        {
+            long now = Environment.TickCount64;
+            if (now - _directFailWindowStart > 60_000) { _directFailWindowStart = now; _directFailsInWindow = 0; }
+            if (++_directFailsInWindow >= 2)
+            {
+                switched = !DirectLooksBlocked;
+                Interlocked.Exchange(ref _directBlockedUntil, now + 15 * 60_000);
+            }
+        }
+        if (switched) Paths.Log("proxy: direct requests to googlevideo keep failing, adding the bypass route (DoH + TLS slicer) for 15 min");
+    }
+
+    private readonly ConcurrentDictionary<string, long> _preconnected = new();
+
+    /// <summary>
+    /// Opens connections to a googlevideo host before the click. A new connection costs TCP + TLS (two round trips,
+    /// 0.2-0.6 s on a VPN); a request on an open one is a single round trip. Two tiny requests leave two pooled
+    /// connections, one for the audio and one for the video of the next start. At most once per host per 25 s.
+    /// </summary>
+    public void Preconnect(string url)
+    {
+        if (_stopped || !Uri.TryCreate(url, UriKind.Absolute, out var u)) return;
+        long now = Environment.TickCount64;
+        if (_preconnected.TryGetValue(u.Host, out var last) && now - last < 25_000) return;
+        if (_preconnected.Count > 64) _preconnected.Clear();
+        _preconnected[u.Host] = now;
+        NoteLinkFamily(url);
+        var http = _http;
+        for (int i = 0; i < 2; i++)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                    using var cts = new CancellationTokenSource(5_000);
+                    using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                    await resp.Content.CopyToAsync(Stream.Null, cts.Token).ConfigureAwait(false);
+                }
+                catch { }
+            });
+        }
+    }
+
     private HttpClient GetHedgeClient()
     {
-        // When DpiBypassMode is off and DpiAutoHeal is on, hedge stalled googlevideo handshakes through the
-        // built-in zero-admin local DoH + Multi-Record TLS SNI Slicer so TSPU-blackholed GGC nodes recover in ~700ms!
-        if (AppSettings.Current.DpiAutoHeal && string.IsNullOrWhiteSpace(DpiBypass.GetEffectiveProxyForApp()))
+        // The DoH + TLS slicer leg is for networks that block YouTube. It runs when a bypass is on in Settings, or by
+        // itself once direct requests to googlevideo really fail (DirectLooksBlocked). On an open network it never starts:
+        // there it only added a slower duplicate of every late request.
+        var dpiMode = AppSettings.Current.DpiBypassMode;
+        bool bypassOn = !string.IsNullOrEmpty(dpiMode) && dpiMode != "off";
+        if (AppSettings.Current.DpiAutoHeal && (bypassOn || DirectLooksBlocked)
+            && string.IsNullOrWhiteSpace(DpiBypass.GetEffectiveProxyForApp()))
         {
             try
             {
@@ -1095,6 +1155,7 @@ public sealed class StreamProxy
 
         using var leg1Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var leg1 = SendAsync(_http, BuildRangeRequest(url, headers, from, to, http11: false), slow ? 6_500 : 2_600, leg1Cts.Token);
+        _ = leg1.ContinueWith(static t => { if (t.IsFaulted) NoteDirectFailure(); }, TaskContinuationOptions.ExecuteSynchronously);
         int hedgeDelayMs = NetProfile.HedgeDelayMs(slow ? 1_300 : 600);
 
         var firstOrDelay = await Task.WhenAny(leg1, Task.Delay(hedgeDelayMs, ct)).ConfigureAwait(false);

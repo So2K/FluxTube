@@ -267,10 +267,79 @@ public static class QuickStream
         }
     }
 
+    // Player API answers kept for a while (links stay valid for hours): a click on a card whose answer is already here
+    // skips the 0.15-0.25 s API round trip, and the card's googlevideo host is already connected.
+    private static readonly ConcurrentDictionary<string, (long Until, Task<JsonNode?> Task)> _apiCache = new();
+    private static readonly SemaphoreSlim ApiGate = new(3, 3);
+    private static readonly object _warmLock = new();
+    private static long _warmWindowStart;
+    private static int _warmInWindow;
+
+    private static Task<JsonNode?> PlayerCachedAsync(Client c, string id, string visitor)
+    {
+        var key = c.Name + ":" + id;
+        long now = Environment.TickCount64;
+        if (_apiCache.TryGetValue(key, out var e) && now < e.Until
+            && !(e.Task.IsCompleted && (!e.Task.IsCompletedSuccessfully || e.Task.Result == null)))
+            return e.Task;
+        var t = PlayerAsync(c, id, visitor);
+        TrimCache(_apiCache, 300);
+        _apiCache[key] = (now + 40 * 60_000, t);
+        return t;
+    }
+
+    private static void ForgetApi(Client c, string id) => _apiCache.TryRemove(c.Name + ":" + id, out _);
+
+    /// <summary>
+    /// Cheap readiness for a card the user may click: only the player API answer (a few KB) and open connections to its
+    /// video host, no media bytes, so many cards can be ready without taking bandwidth from what is playing.
+    /// Limited to 12 cards per 10 s, to look like a person browsing and not like a bot.
+    /// </summary>
+    public static void WarmApi(string videoId)
+    {
+        if (videoId.Length != 11 || !AppSettings.Current.QuickStart || IsBlocked || IsVisionBlocked) return;
+        if (TryGet(videoId) != null) return;
+        if (_apiCache.TryGetValue(Vision.Name + ":" + videoId, out var e) && Environment.TickCount64 < e.Until && !e.Task.IsFaulted) return;
+        lock (_warmLock)
+        {
+            long now = Environment.TickCount64;
+            if (now - _warmWindowStart > 10_000) { _warmWindowStart = now; _warmInWindow = 0; }
+            if (++_warmInWindow > 12) return;
+        }
+        _ = Task.Run(async () =>
+        {
+            await ApiGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (IsVisionBlocked) return;
+                var visitor = await VisitorAsync().ConfigureAwait(false);
+                if (visitor == null) return;
+                var n = await PlayerCachedAsync(Vision, videoId, visitor).ConfigureAwait(false);
+                if (n == null) return;
+                var status = n["playabilityStatus"]?["status"]?.GetValue<string>();
+                if (status != "OK")
+                {
+                    ForgetApi(Vision, videoId); // the click path decides what a refusal means
+                    return;
+                }
+                var fmts = n["streamingData"]?["adaptiveFormats"]?.AsArray();
+                if (fmts == null) return;
+                foreach (var f in fmts)
+                {
+                    var u = f?["url"]?.GetValue<string>();
+                    if (!string.IsNullOrEmpty(u)) { FluxTube.Player.StreamProxy.Instance.Preconnect(u); break; }
+                }
+            }
+            catch { }
+            finally { ApiGate.Release(); }
+        });
+    }
+
     /// <summary>Background hint (a card in view, or an urgent hovered/mouse-down card on its own express lane).</summary>
     public static void Prefetch(string videoId, bool urgent = false)
     {
         if (videoId.Length != 11) return;
+        WarmApi(videoId);
         if (!urgent && FluxTube.Player.NetProfile.Slow) return;
         if (!AppSettings.Current.QuickStart || IsBlocked)
         {
@@ -357,6 +426,7 @@ public static class QuickStream
     public static void Invalidate()
     {
         _cache.Clear();
+        _apiCache.Clear();
         _diskLinks.Clear();
         Interlocked.Exchange(ref _visionBlockedUntil, 0);
         Interlocked.Exchange(ref _questBlockedUntil, 0);
@@ -1324,7 +1394,7 @@ public static class QuickStream
                 if (client == Tv && IsTvBlocked) continue;
                 triedAny = true;
                 JsonNode? n;
-                try { n = await PlayerAsync(client, id, visitor, withCookies: client == Tv); }
+                try { n = client == Tv ? await PlayerAsync(client, id, visitor, withCookies: true) : await PlayerCachedAsync(client, id, visitor); }
                 catch (Exception e)
                 {
                     Paths.LogError("QuickStream", $"{id} {client.Name} failed -> 15s net backoff", e);
@@ -1332,9 +1402,10 @@ public static class QuickStream
                     Interlocked.Exchange(ref _netBackoffUntil, Environment.TickCount64 + 15_000);
                     break;
                 }
-                if (n == null) continue;
+                if (n == null) { ForgetApi(client, id); continue; }
                 var apiMs = sw.ElapsedMilliseconds;
                 var s = await FromResponse(client, id, n, wantV, wantA, previewMaxHeight: 0, fastClick: fastClick, cutThroughTcs: cutThroughTcs);
+                if (s == null) ForgetApi(client, id); // a refusal or dead links: ask again next time
                 if (s != null)
                 {
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");

@@ -228,6 +228,14 @@ public static unsafe class App
             Check("NetProfileAuto", npLive && npToSlowBySpeed && npToSlowByLatency && npStaysFast && npFewSamples && npMiddleStaysSlow && npMiddleStaysFast && npBackToFast,
                 $"live switch={npLive} (events={npEvents}), slow<5Mbps={npToSlowBySpeed}, slow>900ms={npToSlowByLatency}, fast stays={npStaysFast}, needs samples={npFewSamples}, 7.5Mbps keeps slow={npMiddleStaysSlow}/keeps fast={npMiddleStaysFast}, back at 18Mbps={npBackToFast}");
 
+            // 2d. The bypass route stays off on an open network and turns on by itself after direct failures
+            bool byBefore = Player.StreamProxy.DirectLooksBlocked;
+            Player.StreamProxy.NoteDirectFailure();
+            bool byOne = Player.StreamProxy.DirectLooksBlocked;
+            Player.StreamProxy.NoteDirectFailure();
+            bool byTwo = Player.StreamProxy.DirectLooksBlocked;
+            Check("BypassOnlyWhenBlocked", !byBefore && !byOne && byTwo, $"before={byBefore}, after 1 failure={byOne}, after 2={byTwo}");
+
             // 3. RFC 8484 Wireformat DoH + Local ByeDPI PQ TLS-Slicer HTTPS tunnel
             var dohIps = DpiBypass.ResolveDohAsync("www.youtube.com", CancellationToken.None).GetAwaiter().GetResult();
             Check("DohWireformat", dohIps.Length > 0, $"resolved {dohIps.Length} IP(s): {string.Join(", ", dohIps.Take(3).Select(x => x.ToString()))}");

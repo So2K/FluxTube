@@ -17,6 +17,16 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Ролики под видео и на главной готовы до клика",
+            "Пока вы смотрите, приложение заранее узнаёт ссылки на соседние ролики и открывает соединения с их серверами. По клику остаётся только скачать первые кадры.",
+            "Videos below the player and on Home are ready before you click",
+            "While you watch, the app gets the links of nearby videos and opens connections to their servers in advance. A click only has to fetch the first frames."),
+        new(
+            "Обход блокировок включается только когда нужен",
+            "Обход блокировок YouTube больше не дублирует запросы в открытой сети. Он включается сам, если прямые запросы к видео не проходят, или когда вы включили его в настройках.",
+            "Censorship bypass only when it is needed",
+            "The YouTube bypass no longer duplicates requests on an open network. It turns on by itself when direct video requests fail, or when you turn it on in Settings."),
+        new(
             "Запасной путь запуска стал быстрее",
             "Когда YouTube требует подтвердить, что вы не бот (часто бывает с VPN), ролики открываются запасным путём. Раньше он занимал 2-3 секунды на ролик, теперь около половины секунды.",
             "The fallback start path is faster",
