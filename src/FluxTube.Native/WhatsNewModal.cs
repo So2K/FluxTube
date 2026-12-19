@@ -17,20 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Звук без скачков громкости и провалов",
-            "Часть роликов играла громче остальных и с перегрузом. Теперь громкость у них выравнивается так же, как у всех. При возврате на вкладку звук больше не отскакивает назад, а при разворачивании окна не прерывается.",
-            "Sound without level jumps and gaps",
-            "Some videos played louder than the rest and distorted. They are now levelled like all others. Sound no longer jumps back when you return to a tab and no longer breaks when you restore the window."),
+            "Видео снова стартует быстро с VPN и IPv6",
+            "С включённым VPN или WARP ролики открывались по 4-14 секунд, перемотка подвисала. Приложение скачивало видео не по тому адресу, к которому YouTube привязал ссылку, и получало медленный запасной сервер. Теперь адрес совпадает.",
+            "Videos start fast again with a VPN and IPv6",
+            "With a VPN or WARP on, videos took 4-14 seconds to open and seeking stalled. The app fetched video from a different address than the one YouTube tied the link to and was sent to a slow fallback server. The address now matches."),
         new(
-            "Пробел и клавиши",
-            "В поиске курсор сразу сдвигается после пробела. Ускорение по удержанию пробела больше не залипает. Ctrl+T, Ctrl+W и Ctrl+Tab работают, когда курсор стоит в текстовом поле. В меню поля работают «Вырезать» и «Копировать».",
-            "Space and keys",
-            "In search the caret moves right after a space. Hold-Space speed-up no longer sticks. Ctrl+T, Ctrl+W and Ctrl+Tab work while a text box has focus. Cut and Copy work in the text box menu."),
+            "Качество больше не падает само",
+            "Если первые данные ролика приходили медленно, карточка запоминала упрощённый вариант, и видео потом открывалось в худшем качестве. Теперь такой вариант берётся только по клику и только когда иначе не выходит.",
+            "Quality no longer drops by itself",
+            "When the first data of a video arrived slowly, the card kept a simplified variant and the video later opened in lower quality. That variant is now used only on a click and only when nothing else works."),
         new(
-            "Меньше обрывов и вылетов",
-            "Приложение больше не закрывается из-за ошибки диска или базы. Офлайн-копия ролика не удаляется, когда пропал интернет. Если поток не удалось восстановить, появляется сообщение, а не застывший кадр.",
-            "Fewer breaks and crashes",
-            "The app no longer closes on a disk or database error. The offline copy of a video is kept when the network drops. If a stream cannot be recovered, you get a message, not a frozen frame."),
+            "Кадры на шкале перемотки",
+            "На Windows без кодека WebP (LTSC, N-редакции) при наведении на шкалу не было кадров: YouTube перешёл на этот формат. Теперь они показываются и там.",
+            "Frames on the seek bar",
+            "On Windows without the WebP codec (LTSC, N editions) the seek bar showed no frames on hover: YouTube switched to that format. They now show there too."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>

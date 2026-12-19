@@ -1340,7 +1340,8 @@ public static class QuickStream
                     Paths.Log($"quick {id} ok {sw.ElapsedMilliseconds} ms ({client.Name} api {apiMs} ms, itags {s.Vitag}+{s.Aitag}{(s.Preview ? ", beginning only" : "")}{(fastClick ? ", cut-through" : "")})");
                     return s;
                 }
-                if (client == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 5 * 60_000);
+                // only a click proves it: a background prefetch also comes back empty when its first bytes were slow
+                if (client == Tv && fastClick) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 5 * 60_000);
             }
             if (triedAny) Paths.Log($"quick {id}: no client gave a playable stream ({sw.ElapsedMilliseconds} ms)");
             return null;
@@ -1386,12 +1387,18 @@ public static class QuickStream
             bool isAgeGate = reason.Contains("age", StringComparison.OrdinalIgnoreCase)
                 || reason.Contains("возраст", StringComparison.OrdinalIgnoreCase)
                 || reason.Contains("18", StringComparison.OrdinalIgnoreCase);
-            if (status == "LOGIN_REQUIRED" && !isAgeGate)
+            // Only the bot check concerns the whole client. "Please sign in" on a private or members-only video is about that
+            // one video: it used to switch both fast clients off for 5 minutes, and every other video started the slow way.
+            bool isBotCheck = reason.Contains("bot", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("не бот", StringComparison.OrdinalIgnoreCase);
+            if (status == "LOGIN_REQUIRED" && !isAgeGate && isBotCheck)
             {
                 if (c == Vision) Interlocked.Exchange(ref _visionBlockedUntil, Environment.TickCount64 + 5 * 60_000);
                 else if (c == Quest) Interlocked.Exchange(ref _questBlockedUntil, Environment.TickCount64 + 5 * 60_000);
                 else if (c == Tv) Interlocked.Exchange(ref _tvBlockedUntil, Environment.TickCount64 + 5 * 60_000);
                 Paths.LogConflict("QuickStream", $"{id} {c.Name}: {status} ({reason}) -> cooldown 5m");
+                // the check is tied to the visitor id as much as to the address: come back after the pause as a new visitor
+                lock (_visitorLock) _visitor = null;
             }
             else
             {
@@ -1613,6 +1620,16 @@ public static class QuickStream
         var v = videoTask.Result;
         if (a == null || (v == null && !audioOnly))
         {
+            // A background prefetch whose first bytes did not arrive (a click took the line, a slow moment) must not settle for
+            // the HLS variant: that link stayed with the card for hours and the video then opened in a lower quality.
+            if (!fastClick)
+            {
+                if (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick))
+                    throw new OperationCanceledException("background prefill preempted by a click");
+                return null;
+            }
+            if (wantV == 0 && !string.IsNullOrEmpty(hlsUrl))
+                Paths.Log($"quick {id} {c.Name}: first bytes of the chosen formats did not arrive, playing the HLS variant");
             if (wantV == 0 && !string.IsNullOrEmpty(hlsUrl))
                 return new StreamInfo(id, hlsUrl, null, headers, title, dur, DateTime.UtcNow) { LoudnessDb = ExtractLoudnessDb(null, n) };
             return null;

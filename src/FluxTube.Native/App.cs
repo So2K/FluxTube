@@ -199,6 +199,16 @@ public static unsafe class App
             SimdSearch.VerifySelfTest();
             Check("SimdSearch", true, $"backend='{SimdSearch.ActiveBackend}', Cyrillic/Ukrainian/Latin/CJK/Emoji parity OK");
 
+            // 2b. A googlevideo link is fetched over the address family it is bound to (the other one gets a 302 to a slow node)
+            int famQ6 = Player.StreamProxy.UrlIpFamily("https://rr2---sn-x.googlevideo.com/videoplayback?expire=1&ei=a&ip=2a00%3A1450%3A4001%3A%3A2&id=o-A&itag=251");
+            int famQ6Raw = Player.StreamProxy.UrlIpFamily("https://rr2---sn-x.googlevideo.com/videoplayback?ip=2a00:1450::2&itag=251");
+            int famQ4 = Player.StreamProxy.UrlIpFamily("https://rr2---sn-x.googlevideo.com/videoplayback?expire=1&ip=203.0.113.7&itag=251");
+            int famP6 = Player.StreamProxy.UrlIpFamily("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/ip/2a00%3A1450%3A%3A2/id/x/file/index.m3u8");
+            int famP4 = Player.StreamProxy.UrlIpFamily("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/ip/203.0.113.7/id/x/file/index.m3u8");
+            int famNone = Player.StreamProxy.UrlIpFamily("https://example.com/a.flac?clip=1&zip=2");
+            Check("LinkAddressFamily", famQ6 == 6 && famQ6Raw == 6 && famQ4 == 4 && famP6 == 6 && famP4 == 4 && famNone == 0,
+                $"query v6={famQ6}/{famQ6Raw} v4={famQ4}, path v6={famP6} v4={famP4}, none={famNone}");
+
             // 3. RFC 8484 Wireformat DoH + Local ByeDPI PQ TLS-Slicer HTTPS tunnel
             var dohIps = DpiBypass.ResolveDohAsync("www.youtube.com", CancellationToken.None).GetAwaiter().GetResult();
             Check("DohWireformat", dohIps.Length > 0, $"resolved {dohIps.Length} IP(s): {string.Join(", ", dohIps.Take(3).Select(x => x.ToString()))}");

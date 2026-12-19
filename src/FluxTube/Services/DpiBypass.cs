@@ -1434,6 +1434,9 @@ public static class DpiBypass
         return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(3.5) };
     }
 
+    /// <summary>Set by StreamProxy: the current googlevideo links are bound to an IPv6 client address.</summary>
+    public static volatile bool PreferIPv6Upstream;
+
     private static async Task<(TcpClient? Client, bool ViaCiadpi)> ConnectUpstreamAsync(string host, int port, CancellationToken ct)
     {
         // Resolve via encrypted DoH first (even if chaining through ciadpi, so ISP UDP-53 poisoning is 100% bypassed!)
@@ -1464,6 +1467,9 @@ public static class DpiBypass
         }
 
         if (ips.Length == 0) return (null, false);
+        // googlevideo links are bound to the family the player request used: reaching the node over the other one gets a 302
+        if (PreferIPv6Upstream && ips.Length > 1 && host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase))
+            ips = [.. ips.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6), .. ips.Where(a => a.AddressFamily != AddressFamily.InterNetworkV6)];
         var connected = await HappyEyeballsConnectAsync(ips, port, ct).ConfigureAwait(false);
         if (connected != null) return (connected, false);
 

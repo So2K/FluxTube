@@ -407,19 +407,88 @@ public static class Storyboard
         }
     }
 
+    private static volatile bool _webpViaFfmpegFailed, _webpNoted;
+
+    private static bool IsWebp(byte[] d) => d.Length > 16 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' && d[8] == 'W' && d[9] == 'E' && d[10] == 'B' && d[11] == 'P';
+
+    private static byte[] DecodeSheet(byte[] data, out Vortice.Mathematics.SizeI size)
+    {
+        var wic = Wic.Factory;
+        using var stream = wic.CreateStream(data);
+        using var decoder = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
+        using var frame = decoder.GetFrame(0);
+        size = frame.Size;
+        using var conv = wic.CreateFormatConverter();
+        conv.Initialize(frame, PixelFormat.Format32bppBGRA);
+        return Copy(conv, size.Width, size.Height);
+    }
+
+    /// <summary>WebP to BMP through the bundled ffmpeg (stdin to stdout, nothing on disk). Null when ffmpeg is missing or fails.</summary>
+    private static async Task<byte[]?> WebpToBmpAsync(byte[] webp)
+    {
+        var ff = Paths.Ffmpeg;
+        if (ff == null) return null;
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(ff)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            foreach (var arg in new[] { "-v", "error", "-nostdin", "-f", "webp_pipe", "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe", "-c:v", "bmp", "pipe:1" })
+                psi.ArgumentList.Add(arg);
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p == null) return null;
+            using var cts = new CancellationTokenSource(8000);
+            using var reg = cts.Token.Register(() => { try { p.Kill(); } catch { } });
+            _ = p.StandardError.ReadToEndAsync();
+            var feed = Task.Run(async () =>
+            {
+                try { await p.StandardInput.BaseStream.WriteAsync(webp); } catch { }
+                try { p.StandardInput.Close(); } catch { }
+            });
+            using var ms = new MemoryStream(1 << 20);
+            await p.StandardOutput.BaseStream.CopyToAsync(ms).ConfigureAwait(false);
+            await feed.ConfigureAwait(false);
+            await p.WaitForExitAsync().ConfigureAwait(false);
+            if (ms.Length <= 54) return null;
+            var bmp = ms.ToArray();
+            // a BMP says how long it is: a cut-off one (ffmpeg stopped early) must not reach the decoder
+            if (bmp[0] != 'B' || bmp[1] != 'M' || BitConverter.ToUInt32(bmp, 2) != (uint)bmp.Length)
+            {
+                Paths.Log($"storyboard webp via ffmpeg: incomplete image ({bmp.Length} of {BitConverter.ToUInt32(bmp, 2)} bytes, exit {p.ExitCode}, timed out={cts.IsCancellationRequested})");
+                return null;
+            }
+            return bmp;
+        }
+        catch (Exception e)
+        {
+            Paths.Log("storyboard webp via ffmpeg: " + e.Message);
+            return null;
+        }
+    }
+
     private static async Task LoadSheet(string videoId, Book book, int sheet, bool notifySeekBar)
     {
         try
         {
             var data = await _http.GetByteArrayAsync(book.Url.Replace("$M", sheet.ToString()));
-            var wic = Wic.Factory;
-            using var stream = wic.CreateStream(data);
-            using var decoder = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
-            using var frame = decoder.GetFrame(0);
-            var size = frame.Size;
-            using var conv = wic.CreateFormatConverter();
-            conv.Initialize(frame, PixelFormat.Format32bppBGRA);
-            var px = Copy(conv, size.Width, size.Height);
+            byte[] px;
+            Vortice.Mathematics.SizeI size;
+            try { px = DecodeSheet(data, out size); }
+            catch (Exception) when (IsWebp(data) && !_webpViaFfmpegFailed)
+            {
+                // YouTube serves newer storyboards as WebP under a .jpg name. Windows without the WebP codec (LTSC, N editions,
+                // a removed Store extension) cannot decode it: the seek bar showed no preview frames at all.
+                var bmp = await WebpToBmpAsync(data).ConfigureAwait(false) ?? await WebpToBmpAsync(data).ConfigureAwait(false);
+                if (bmp == null)
+                {
+                    if (Paths.Ffmpeg == null) _webpViaFfmpegFailed = true; // nothing to decode with: do not try again for every sheet
+                    throw;
+                }
+                px = DecodeSheet(bmp, out size);
+                if (!_webpNoted) { _webpNoted = true; Paths.Log("storyboard: no system WebP codec, decoding sheets through ffmpeg"); }
+            }
             SharpenMild(px, size.Width, size.Height);
             lock (book.Order)
             {

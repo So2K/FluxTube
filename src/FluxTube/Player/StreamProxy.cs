@@ -124,14 +124,76 @@ public sealed class StreamProxy
     private TcpListener? _listener;
     private int _port;
 
-    private static async ValueTask<Stream> ConnectIpv4FirstAsync(SocketsHttpConnectionContext ctx, CancellationToken token)
+    /// <summary>
+    /// 6 when a googlevideo link is bound to an IPv6 client address (its <c>ip=</c> parameter), 4 for IPv4, 0 when it says nothing.
+    /// YouTube signs the link for the address the player request came from. Fetching it from the other family is answered with
+    /// a 302 to a far fallback node: the headers took 2.5 s instead of 0.3 s and the body crawled, so starts took 4-14 s.
+    /// </summary>
+    internal static int UrlIpFamily(string? url)
+    {
+        if (string.IsNullOrEmpty(url)) return 0;
+        ReadOnlySpan<char> val = default;
+        int q = url.IndexOf('?');
+        int i = q;
+        while (q >= 0)
+        {
+            i = url.IndexOf("ip=", i + 1, StringComparison.Ordinal);
+            if (i < 0) break;
+            if (url[i - 1] is not ('?' or '&')) continue;
+            int end = url.IndexOf('&', i);
+            val = end < 0 ? url.AsSpan(i + 3) : url.AsSpan(i + 3, end - i - 3);
+            break;
+        }
+        if (val.IsEmpty)
+        {
+            // HLS manifests and segments carry it in the path: /ip/<address>/
+            int p = url.IndexOf("/ip/", StringComparison.Ordinal);
+            if (p < 0 || (q >= 0 && p > q)) return 0;
+            int end = url.IndexOf('/', p + 4);
+            val = end < 0 ? url.AsSpan(p + 4) : url.AsSpan(p + 4, end - p - 4);
+        }
+        if (val.IsEmpty) return 0;
+        return val.Contains(':') || val.Contains("%3A", StringComparison.OrdinalIgnoreCase) ? 6 : 4;
+    }
+
+    private static int _linkFamily;
+    private static long _linkFamilyFlipTick;
+
+    /// <summary>Remembers which family the current links are bound to; when it changes, pooled sockets of the old family are dropped.</summary>
+    private void NoteLinkFamily(string url)
+    {
+        int fam = UrlIpFamily(url);
+        if (fam == 0) return;
+        int prev = Volatile.Read(ref _linkFamily);
+        if (prev == fam) return;
+        long now = Environment.TickCount64;
+        // links of both families can be around for a while (saved ones from before a network change): do not rebuild on every request
+        if (prev != 0 && now - Interlocked.Read(ref _linkFamilyFlipTick) < 20_000) return;
+        if (Interlocked.CompareExchange(ref _linkFamily, fam, prev) != prev) return;
+        Interlocked.Exchange(ref _linkFamilyFlipTick, now);
+        DpiBypass.PreferIPv6Upstream = fam == 6;
+        if (prev != 0)
+        {
+            Paths.Log($"proxy: links are now bound to IPv{fam} (were IPv{prev}), reconnecting on that family");
+            _http = MakeStreamHttpClient();
+            _hedgeDirectHttp = MakeHedgeDirectClient();
+        }
+        else if (fam == 6) Paths.Log("proxy: links are bound to IPv6, connecting to googlevideo over IPv6 first");
+    }
+
+    private static async ValueTask<Stream> ConnectLinkFamilyFirstAsync(SocketsHttpConnectionContext ctx, CancellationToken token)
     {
         IPAddress[] addrs = await Dns.GetHostAddressesAsync(ctx.DnsEndPoint.Host, token).ConfigureAwait(false);
         Exception? last = null;
-        // Try IPv4 first, then IPv6, so broken/unrouted ISP IPv6 never stalls GGC handshakes for 2-4s
+        // The family the link is bound to goes first. With no hint: IPv4 first, so broken/unrouted ISP IPv6 never stalls
+        // GGC handshakes for 2-4s. An IPv6-bound link proves IPv6 works: the player request that produced it went over it.
+        int fam = UrlIpFamily(ctx.InitialRequestMessage.RequestUri?.OriginalString);
+        if (fam == 0) fam = Volatile.Read(ref _linkFamily);
+        var first = fam == 6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+        var second = fam == 6 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
         for (int pass = 0; pass < 2; pass++)
         {
-            var wantFamily = pass == 0 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
+            var wantFamily = pass == 0 ? first : second;
             foreach (var ip in addrs)
             {
                 if (ip.AddressFamily != wantFamily) continue;
@@ -173,7 +235,7 @@ public sealed class StreamProxy
         }
         else
         {
-            handler.ConnectCallback = ConnectIpv4FirstAsync;
+            handler.ConnectCallback = ConnectLinkFamilyFirstAsync;
         }
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
@@ -196,7 +258,7 @@ public sealed class StreamProxy
         }
         else
         {
-            handler.ConnectCallback = ConnectIpv4FirstAsync;
+            handler.ConnectCallback = ConnectLinkFamilyFirstAsync;
         }
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version11, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
@@ -864,8 +926,11 @@ public sealed class StreamProxy
         }
     }
 
+    private volatile bool _stopped;
+
     public void Dispose()
     {
+        _stopped = true;
         try { _listener?.Stop(); } catch { }
     }
 
@@ -917,6 +982,7 @@ public sealed class StreamProxy
     private async Task<HttpResponseMessage> SendHedgedAsync(string url, Dictionary<string, string> headers, long from, long to, bool allowHedge, bool forceNewConnection, CancellationToken ct)
     {
         bool slow = AppSettings.Current.SlowNetMode;
+        NoteLinkFamily(url);
         if (!allowHedge || forceNewConnection)
         {
             int tmo = slow ? 9_000 : 3_600;
@@ -1076,6 +1142,7 @@ public sealed class StreamProxy
             TcpClient c;
             try { c = await _listener!.AcceptTcpClientAsync(); }
             catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { return; } // listener stopped
+            catch (SocketException) when (_stopped) { return; } // listener stopped while waiting (app exit)
             catch (Exception ex)
             {
                 // One failed accept (a client that reset before it was accepted, a moment without buffers) used to end the
