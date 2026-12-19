@@ -17,10 +17,10 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Перевод комментариев",
-            "Комментарии на других языках сами переводятся на русский, когда появляются на экране. Под переводом видно, с какого он языка, и можно открыть оригинал. Кнопка «Перевод» над комментариями выключает это.",
-            "Comment translation",
-            "Comments in other languages are translated into English as they come on screen. Below the translation you see the source language and can open the original. The Translate button above the comments turns it off."),
+            "Перевод комментариев по кнопке",
+            "Под комментарием на другом языке есть кнопка «Перевести». После перевода она становится «Показать оригинал». Сами по себе комментарии больше не переводятся; перевести все сразу можно кнопкой над списком.",
+            "Translate comments with a button",
+            "A comment in another language has a Translate button. After translation it turns into Show original. Comments are no longer translated on their own; the button above the list translates all of them at once."),
         new(
             "Даты по-русски",
             "Если язык контента YouTube английский, даты и просмотры раньше показывались как «4 months ago» и «1.2M». Теперь в комментариях и на карточках они на русском.",
