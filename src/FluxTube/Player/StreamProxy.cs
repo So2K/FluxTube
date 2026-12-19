@@ -316,7 +316,7 @@ public sealed class StreamProxy
             MaxConnectionsPerServer = 24,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(3),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(110),
             ConnectTimeout = TimeSpan.FromSeconds(4),
             KeepAlivePingDelay = TimeSpan.FromSeconds(15),
             KeepAlivePingTimeout = TimeSpan.FromSeconds(5),
@@ -924,6 +924,231 @@ public sealed class StreamProxy
     {
         StartPrefillCore(localUrl, foreground: false, out var ht, out _);
         return ht;
+    }
+
+    /// <summary>
+    /// For a video that will resume in the middle: puts the bytes at the resume point into the disk cache, so the click is
+    /// served from disk like a start from the beginning. The byte offset comes from the stream's own index (WebM Cues or
+    /// MP4 sidx), which sits in the head that is prefilled first. Returns the number of bytes cached at that point.
+    /// </summary>
+    public async Task<long> PrefillAtTimeAsync(string localUrl, double seconds, int bytes, CancellationToken ct = default)
+    {
+        var key = localUrl[(localUrl.LastIndexOf('/') + 1)..];
+        if (!_entries.TryGetValue(key, out var e)) return 0;
+        await PrefillAsync(localUrl).ConfigureAwait(false);
+        var cache = e.Cache;
+        if (cache == null) return 0;
+        int headLen = (int)Math.Min(cache.Covered(0), 512 * 1024);
+        if (headLen < 64) return 0;
+        var head = new byte[headLen];
+        headLen = cache.Read(0, head);
+        long off = SeekOffset(head.AsSpan(0, headLen), seconds, out long next);
+        if (off <= 0) return 0;
+        long to = Math.Min(off + bytes, next > off ? next : off + bytes) - 1;
+        if (e.Length > 0) to = Math.Min(to, e.Length - 1);
+        long have = cache.Covered(off);
+        if (have >= to - off + 1) return have;
+        long from = off + have;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(10_000);
+            using var resp = await FetchAsync(e, from, to, limit.Token).ConfigureAwait(false);
+            if (resp.StatusCode != HttpStatusCode.PartialContent) return 0;
+            await using var body = await resp.Content.ReadAsStreamAsync(limit.Token).ConfigureAwait(false);
+            var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
+            {
+                long pos = from;
+                int n;
+                while (pos <= to && (n = await body.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, to - pos + 1)), limit.Token).ConfigureAwait(false)) > 0)
+                {
+                    cache.Write(pos, buf.AsSpan(0, n));
+                    pos += n;
+                }
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(buf); }
+        }
+        catch { }
+        return cache.Covered(off);
+    }
+
+    /// <summary>Byte offset of the keyframe cluster/subsegment that holds <paramref name="seconds"/>, from WebM Cues or an MP4 sidx in the head. 0 when unknown.</summary>
+    internal static long SeekOffset(ReadOnlySpan<byte> head, double seconds, out long nextOffset)
+    {
+        nextOffset = 0;
+        try
+        {
+            if (head.Length >= 4 && head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3) return WebmSeek(head, seconds, out nextOffset);
+            if (head.Length >= 8 && head[4] == (byte)'f' && head[5] == (byte)'t' && head[6] == (byte)'y' && head[7] == (byte)'p') return Mp4Seek(head, seconds, out nextOffset);
+        }
+        catch { }
+        return 0;
+    }
+
+    private static bool EbmlId(ReadOnlySpan<byte> b, ref int p, out uint id)
+    {
+        id = 0;
+        if (p >= b.Length) return false;
+        byte f = b[p];
+        int len = f >= 0x80 ? 1 : f >= 0x40 ? 2 : f >= 0x20 ? 3 : f >= 0x10 ? 4 : 0;
+        if (len == 0 || p + len > b.Length) return false;
+        for (int i = 0; i < len; i++) id = (id << 8) | b[p + i];
+        p += len;
+        return true;
+    }
+
+    private static bool EbmlSize(ReadOnlySpan<byte> b, ref int p, out long size)
+    {
+        size = 0;
+        if (p >= b.Length) return false;
+        byte f = b[p];
+        int len = 1;
+        while (len <= 8 && (f & (0x80 >> (len - 1))) == 0) len++;
+        if (len > 8 || p + len > b.Length) return false;
+        long v = f & (0xFF >> len);
+        bool allOnes = v == (0xFF >> len);
+        for (int i = 1; i < len; i++) { v = (v << 8) | b[p + i]; if (b[p + i] != 0xFF) allOnes = false; }
+        p += len;
+        size = allOnes ? -1 : v; // -1: unknown size (a live segment)
+        return true;
+    }
+
+    private static long EbmlUInt(ReadOnlySpan<byte> b, int p, long size)
+    {
+        long v = 0;
+        for (int i = 0; i < size && i < 8; i++) v = (v << 8) | b[p + i];
+        return v;
+    }
+
+    private static long WebmSeek(ReadOnlySpan<byte> b, double seconds, out long nextOffset)
+    {
+        nextOffset = 0;
+        int p = 0;
+        if (!EbmlId(b, ref p, out var id) || id != 0x1A45DFA3 || !EbmlSize(b, ref p, out var sz) || sz < 0) return 0;
+        p += (int)sz;
+        if (!EbmlId(b, ref p, out id) || id != 0x18538067 || !EbmlSize(b, ref p, out _)) return 0;
+        long segData = p;
+        long scale = 1_000_000; // TimecodeScale default: 1 ms
+        while (p < b.Length)
+        {
+            int at = p;
+            if (!EbmlId(b, ref p, out id) || !EbmlSize(b, ref p, out sz) || sz < 0) return 0;
+            if (id == 0x1F43B675) return 0; // a cluster before the cues: the index is not in the head
+            if (id == 0x1549A966) // Info
+            {
+                int q = p, end = (int)Math.Min(b.Length, p + sz);
+                while (q < end)
+                {
+                    if (!EbmlId(b, ref q, out var cid) || !EbmlSize(b, ref q, out var csz) || csz < 0) break;
+                    if (cid == 0x2AD7B1 && q + csz <= b.Length) scale = EbmlUInt(b, q, csz);
+                    q += (int)csz;
+                }
+            }
+            else if (id == 0x1C53BB6B) // Cues
+            {
+                if (p + sz > b.Length) return 0;
+                long best = 0, after = 0;
+                double target = seconds * 1e9 / Math.Max(1, scale);
+                int q = p, end = (int)(p + sz);
+                while (q < end)
+                {
+                    if (!EbmlId(b, ref q, out var cid) || !EbmlSize(b, ref q, out var csz) || csz < 0) break;
+                    int cpEnd = (int)(q + csz);
+                    if (cid == 0xBB)
+                    {
+                        long time = -1, pos = -1;
+                        int r = q;
+                        while (r < cpEnd)
+                        {
+                            if (!EbmlId(b, ref r, out var eid) || !EbmlSize(b, ref r, out var esz) || esz < 0) break;
+                            if (eid == 0xB3) time = EbmlUInt(b, r, esz);
+                            else if (eid == 0xB7)
+                            {
+                                int t = r, tEnd = (int)(r + esz);
+                                while (t < tEnd)
+                                {
+                                    if (!EbmlId(b, ref t, out var tid) || !EbmlSize(b, ref t, out var tsz) || tsz < 0) break;
+                                    if (tid == 0xF1 && pos < 0) pos = EbmlUInt(b, t, tsz);
+                                    t += (int)tsz;
+                                }
+                            }
+                            r += (int)esz;
+                        }
+                        if (time >= 0 && pos >= 0)
+                        {
+                            if (time <= target) best = segData + pos;
+                            else if (after == 0) after = segData + pos;
+                        }
+                    }
+                    q = cpEnd;
+                }
+                nextOffset = after;
+                return best;
+            }
+            p = at;
+            if (!EbmlId(b, ref p, out _) || !EbmlSize(b, ref p, out sz)) return 0;
+            p += (int)sz;
+        }
+        return 0;
+    }
+
+    private static long Mp4Seek(ReadOnlySpan<byte> b, double seconds, out long nextOffset)
+    {
+        nextOffset = 0;
+        long p = 0;
+        while (p + 8 <= b.Length)
+        {
+            long size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(b[(int)p..]);
+            var type = b.Slice((int)p + 4, 4);
+            int hdr = 8;
+            if (size == 1)
+            {
+                if (p + 16 > b.Length) return 0;
+                size = (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(b[((int)p + 8)..]);
+                hdr = 16;
+            }
+            if (size < hdr) return 0;
+            if (type.SequenceEqual("moof"u8) || type.SequenceEqual("mdat"u8)) return 0; // media before the index
+            if (type.SequenceEqual("sidx"u8))
+            {
+                if (p + size > b.Length) return 0;
+                var x = b.Slice((int)p + hdr, (int)size - hdr);
+                int version = x[0];
+                int q = 4 + 4; // version+flags, reference_ID
+                long timescale = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(x[q..]); q += 4;
+                long ept, first;
+                if (version == 0)
+                {
+                    ept = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(x[q..]); first = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(x[(q + 4)..]); q += 8;
+                }
+                else
+                {
+                    ept = (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(x[q..]); first = (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(x[(q + 8)..]); q += 16;
+                }
+                q += 2;
+                int count = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(x[q..]); q += 2;
+                if (timescale <= 0) return 0;
+                long off = p + size + first;
+                double t = (double)ept / timescale;
+                for (int i = 0; i < count && q + 12 <= x.Length; i++, q += 12)
+                {
+                    uint refWord = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(x[q..]);
+                    long rsize = refWord & 0x7FFFFFFF;
+                    double dur = (double)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(x[(q + 4)..]) / timescale;
+                    if (seconds < t + dur)
+                    {
+                        nextOffset = off + rsize;
+                        return off;
+                    }
+                    off += rsize;
+                    t += dur;
+                }
+                return 0;
+            }
+            p += size;
+        }
+        return 0;
     }
 
     /// <summary>

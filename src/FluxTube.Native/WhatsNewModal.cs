@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Продолжение просмотра открывается сразу",
+            "Если ролик продолжается с места, где вы остановились, заранее подгружается именно это место, а не начало. Раньше такие ролики открывались заметно дольше остальных.",
+            "Resumed videos open instantly",
+            "When a video continues from where you stopped, the app now loads that point in advance instead of the beginning. Such videos used to open noticeably slower than the rest."),
+        new(
             "Ролики под видео и на главной готовы до клика",
             "Пока вы смотрите, приложение заранее узнаёт ссылки на соседние ролики и открывает соединения с их серверами. По клику остаётся только скачать первые кадры.",
             "Videos below the player and on Home are ready before you click",

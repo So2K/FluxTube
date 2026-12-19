@@ -293,18 +293,23 @@ public static class QuickStream
     /// <summary>
     /// Cheap readiness for a card the user may click: only the player API answer (a few KB) and open connections to its
     /// video host, no media bytes, so many cards can be ready without taking bandwidth from what is playing.
-    /// Limited to 12 cards per 10 s, to look like a person browsing and not like a bot.
+    /// Limited to 24 new cards per 10 s, to look like a person browsing and not like a bot.
     /// </summary>
     public static void WarmApi(string videoId)
     {
         if (videoId.Length != 11 || !AppSettings.Current.QuickStart || IsBlocked || IsVisionBlocked) return;
+        if (_apiCache.TryGetValue(Vision.Name + ":" + videoId, out var e) && Environment.TickCount64 < e.Until && !e.Task.IsFaulted)
+        {
+            // already answered: only make sure its video host is still connected (idle connections close after a while)
+            if (e.Task.IsCompletedSuccessfully && e.Task.Result is { } known) PreconnectFor(known);
+            return;
+        }
         if (TryGet(videoId) != null) return;
-        if (_apiCache.TryGetValue(Vision.Name + ":" + videoId, out var e) && Environment.TickCount64 < e.Until && !e.Task.IsFaulted) return;
         lock (_warmLock)
         {
             long now = Environment.TickCount64;
             if (now - _warmWindowStart > 10_000) { _warmWindowStart = now; _warmInWindow = 0; }
-            if (++_warmInWindow > 12) return;
+            if (++_warmInWindow > 24) return;
         }
         _ = Task.Run(async () =>
         {
@@ -322,17 +327,47 @@ public static class QuickStream
                     ForgetApi(Vision, videoId); // the click path decides what a refusal means
                     return;
                 }
-                var fmts = n["streamingData"]?["adaptiveFormats"]?.AsArray();
-                if (fmts == null) return;
-                foreach (var f in fmts)
-                {
-                    var u = f?["url"]?.GetValue<string>();
-                    if (!string.IsNullOrEmpty(u)) { FluxTube.Player.StreamProxy.Instance.Preconnect(u); break; }
-                }
+                PreconnectFor(n);
             }
             catch { }
             finally { ApiGate.Release(); }
         });
+    }
+
+    private static void PreconnectFor(JsonNode n)
+    {
+        try
+        {
+            if (n["playabilityStatus"]?["status"]?.GetValue<string>() != "OK") return;
+            var fmts = n["streamingData"]?["adaptiveFormats"]?.AsArray();
+            if (fmts == null) return;
+            foreach (var f in fmts)
+            {
+                var u = f?["url"]?.GetValue<string>();
+                if (!string.IsNullOrEmpty(u)) { FluxTube.Player.StreamProxy.Instance.Preconnect(u); break; }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// A video that will continue from a saved position starts reading there, not at byte 0: the head prefetched above
+    /// does not help it. Cache the keyframe block at the resume point too (video and audio), so its click is as instant.
+    /// </summary>
+    internal static async Task PrefillResumePointAsync(StreamInfo s)
+    {
+        try
+        {
+            if (s.IsLive || Db.ResumePosition(s.VideoId) is not { } at || at <= 0) return;
+            if (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick)) return;
+            var proxy = FluxTube.Player.StreamProxy.Instance;
+            bool slow = FluxTube.Player.NetProfile.Slow;
+            var v = proxy.PrefillAtTimeAsync(s.Video, at, slow ? 512 * 1024 : 2 * 1024 * 1024);
+            var a = s.Audio != null ? proxy.PrefillAtTimeAsync(s.Audio, at, 256 * 1024) : Task.FromResult(0L);
+            await Task.WhenAll(v, a).ConfigureAwait(false);
+            Paths.LogVerbose($"quick {s.VideoId}: resume point {at:0}s cached ({v.Result / 1024} KB video, {a.Result / 1024} KB audio)");
+        }
+        catch { }
     }
 
     /// <summary>Background hint (a card in view, or an urgent hovered/mouse-down card on its own express lane).</summary>
@@ -378,6 +413,7 @@ public static class QuickStream
                     var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: inf.CutThrough).ConfigureAwait(false);
                     inf.CutThrough.TrySetResult(s);
                     if (s == null) Resolver.Instance.Prefetch(videoId, urgent: true);
+                    else await PrefillResumePointAsync(s).ConfigureAwait(false);
                     return s;
                 }
                 finally
@@ -413,6 +449,7 @@ public static class QuickStream
                 var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: bgInf.CutThrough).ConfigureAwait(false);
                 bgInf.CutThrough.TrySetResult(s);
                 if (s == null) Resolver.Instance.Prefetch(videoId, urgent: false);
+                else await PrefillResumePointAsync(s).ConfigureAwait(false);
                 return s;
             }
             finally
