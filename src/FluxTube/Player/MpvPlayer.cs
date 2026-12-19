@@ -476,7 +476,7 @@ public sealed class MpvPlayer : IDisposable
     }
 
     private static (string MaxFwd, string MaxBack) DemuxerBudgetFor(AppSettings s) =>
-        s.SlowNetMode
+        NetProfile.Slow
             ? ("14MiB", "6MiB")
             : s.PlayerQuality is "best" or "4320" or "2160" or "1440"
                 ? ("64MiB", "24MiB")
@@ -531,6 +531,15 @@ public sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>Pushes current settings (quality, cookies, proxy, DSP EQ/FX...) into mpv asynchronously.</summary>
+    /// <summary>Only the read-ahead budget (the network profile changed): nothing that could touch sound or picture.</summary>
+    public void ApplyNetBudget()
+    {
+        if (!IsReady) return;
+        var (maxFwd, maxBack) = DemuxerBudgetFor(AppSettings.Current);
+        Set("demuxer-max-bytes", maxFwd);
+        Set("demuxer-max-back-bytes", maxBack);
+    }
+
     public void ApplySettings()
     {
         if (!IsReady) return;

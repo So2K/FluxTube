@@ -271,7 +271,7 @@ public static class QuickStream
     public static void Prefetch(string videoId, bool urgent = false)
     {
         if (videoId.Length != 11) return;
-        if (!urgent && AppSettings.Current.SlowNetMode) return;
+        if (!urgent && FluxTube.Player.NetProfile.Slow) return;
         if (!AppSettings.Current.QuickStart || IsBlocked)
         {
             Resolver.Instance.Prefetch(videoId, urgent: urgent);
@@ -1301,7 +1301,7 @@ public static class QuickStream
             }
         }
         req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-        using var cts = new CancellationTokenSource(AppSettings.Current.SlowNetMode ? 9_000 : 5_500);
+        using var cts = new CancellationTokenSource(FluxTube.Player.NetProfile.Slow ? 9_000 : 5_500);
         using var resp = await Http.SendAsync(req, cts.Token);
         return JsonNode.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
     }
@@ -1583,7 +1583,7 @@ public static class QuickStream
             }
 
             // Happy-Eyeballs candidate hedge: if candidate[0] hasn't delivered 16 KB within 700ms, race candidate[1] in parallel!
-            int hedgeMs = AppSettings.Current.SlowNetMode ? 1400 : 700;
+            int hedgeMs = FluxTube.Player.NetProfile.Slow ? 1400 : 700;
             var firstOrTimer = await Task.WhenAny(t0, Task.Delay(hedgeMs)).ConfigureAwait(false);
             if (firstOrTimer == t0 && t0.IsCompletedSuccessfully && t0.Result != null)
                 return t0.Result;
@@ -1612,8 +1612,10 @@ public static class QuickStream
             return null;
         }
 
-        int vHead = cap >= 1440 ? 1536 * 1024 : 1024 * 1024;
-        var audioTask = StartFirstPacketAsync(audios, 192 * 1024);
+        // on a slow line a 1.5 MB head per card takes seconds and competes with the video that is playing
+        bool slowLine = FluxTube.Player.NetProfile.Slow;
+        int vHead = slowLine ? 384 * 1024 : cap >= 1440 ? 1536 * 1024 : 1024 * 1024;
+        var audioTask = StartFirstPacketAsync(audios, slowLine ? 96 * 1024 : 192 * 1024);
         var videoTask = audioOnly ? Task.FromResult<(string Local, string RawUrl, int Itag, double? LoudnessDb)?>(null) : StartFirstPacketAsync(videos, vHead);
         await Task.WhenAll(audioTask, videoTask).ConfigureAwait(false);
         var a = audioTask.Result;

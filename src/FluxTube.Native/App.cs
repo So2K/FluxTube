@@ -209,6 +209,25 @@ public static unsafe class App
             Check("LinkAddressFamily", famQ6 == 6 && famQ6Raw == 6 && famQ4 == 4 && famP6 == 6 && famP4 == 4 && famNone == 0,
                 $"query v6={famQ6}/{famQ6Raw} v4={famQ4}, path v6={famP6} v4={famP4}, none={famNone}");
 
+            // 2c. The network profile: a slow line switches to careful loading, a fast one back, and the two do not flip in between
+            bool npToSlowBySpeed = Player.NetProfile.Decide(false, 3.2, 5, 300, 8);
+            bool npToSlowByLatency = Player.NetProfile.Decide(false, 40, 5, 1400, 8);
+            bool npStaysFast = !Player.NetProfile.Decide(false, 22, 5, 320, 8);
+            bool npFewSamples = !Player.NetProfile.Decide(false, 1.0, 2, 3000, 3);
+            bool npMiddleStaysSlow = Player.NetProfile.Decide(true, 7.5, 5, 400, 8);
+            bool npMiddleStaysFast = !Player.NetProfile.Decide(false, 7.5, 5, 400, 8);
+            bool npBackToFast = !Player.NetProfile.Decide(true, 18, 5, 380, 8);
+            // and through the real entry points: a run of slow chunks flips the live profile and announces it once
+            int npEvents = 0; bool npEventSlow = false;
+            void NpChanged(bool slow, double mbps, double lat) { npEvents++; npEventSlow = slow; }
+            bool npWasSlow = Player.NetProfile.AutoSlow;
+            Player.NetProfile.Changed += NpChanged;
+            for (int i = 0; i < 16; i++) Player.NetProfile.ObserveThroughput(2.0);
+            Player.NetProfile.Changed -= NpChanged;
+            bool npLive = Player.NetProfile.AutoSlow && (npWasSlow || !AppSettings.Current.NetAuto ? npEvents == 0 : npEvents == 1 && npEventSlow) && Player.NetProfile.HedgeDelayMs(600) >= 600;
+            Check("NetProfileAuto", npLive && npToSlowBySpeed && npToSlowByLatency && npStaysFast && npFewSamples && npMiddleStaysSlow && npMiddleStaysFast && npBackToFast,
+                $"live switch={npLive} (events={npEvents}), slow<5Mbps={npToSlowBySpeed}, slow>900ms={npToSlowByLatency}, fast stays={npStaysFast}, needs samples={npFewSamples}, 7.5Mbps keeps slow={npMiddleStaysSlow}/keeps fast={npMiddleStaysFast}, back at 18Mbps={npBackToFast}");
+
             // 3. RFC 8484 Wireformat DoH + Local ByeDPI PQ TLS-Slicer HTTPS tunnel
             var dohIps = DpiBypass.ResolveDohAsync("www.youtube.com", CancellationToken.None).GetAwaiter().GetResult();
             Check("DohWireformat", dohIps.Length > 0, $"resolved {dohIps.Length} IP(s): {string.Join(", ", dohIps.Take(3).Select(x => x.ToString()))}");

@@ -260,7 +260,7 @@ public static class Paths
             if (Deno == null && Node == null)
                 LogWarn("Tools", "Neither deno.exe nor node.exe found on PATH — YouTube JS n-challenges may fail!");
             var proxy = global::FluxTube.Services.YtDlp.EffectiveProxy;
-            LogDiag("Config", $"quality={s.PlayerQuality} quickStart={s.QuickStart} abr={s.AbrFastStart} slowNet={s.SlowNetMode} dpi={s.DpiBypassMode}(preset={s.DpiPresetIndex},autoHeal={s.DpiAutoHeal},blockQuic={s.DpiBlockQuic}) proxy={(string.IsNullOrEmpty(proxy) ? "direct" : proxy)} gameMode={s.AutoGameMode} verbose={s.DevVerboseLog}");
+            LogDiag("Config", $"quality={s.PlayerQuality} quickStart={s.QuickStart} abr={s.AbrFastStart} slowNet={s.SlowNetMode} netAuto={s.NetAuto}(lastSlow={s.NetAutoSlow}) dpi={s.DpiBypassMode}(preset={s.DpiPresetIndex},autoHeal={s.DpiAutoHeal},blockQuic={s.DpiBlockQuic}) proxy={(string.IsNullOrEmpty(proxy) ? "direct" : proxy)} gameMode={s.AutoGameMode} verbose={s.DevVerboseLog}");
         }
         catch (Exception e) { LogWarn("Session", "header failed: " + e.Message); }
     }

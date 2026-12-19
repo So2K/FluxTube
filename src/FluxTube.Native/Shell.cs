@@ -1449,6 +1449,20 @@ public static class Shell
             if (AppSettings.Current.DevPerfOverlay)
                 App.Post(() => Toast(L.T($"Старт видео: {ms} мс ({via})", $"Video start: {ms} ms ({via})"), ms <= 400 ? Th.Good : Th.Brand, 2600));
         };
+        FluxTube.Player.NetProfile.Changed += (slow, mbps, latMs) => App.Post(() =>
+        {
+            // remembered, so the next launch starts with the tuning that fits this line
+            AppSettings.Current.NetAutoSlow = slow;
+            AppSettings.Current.SaveAsync(400);
+            P.ApplyNetBudget();
+            if (AppSettings.Current.SlowNetMode) return; // careful tuning is forced in Settings: nothing changes for the user
+            string spd = mbps < 0.1 ? "<0.1" : mbps.ToString("0.0");
+            if (slow)
+                Toast(L.T($"Интернет медленный (~{spd} Мбит/с). Включил бережную загрузку, вернётся сама",
+                          $"Slow internet (~{spd} Mbps). Careful loading is on and will switch back by itself"), Th.Warn, 4600);
+            else
+                Toast(L.T("Интернет снова быстрый. Вернул быструю загрузку", "Internet is fast again. Fast loading is back"), Th.Good, 3200);
+        });
         StreamProxy.NetworkSpeedSuggestion += (suggestSlow, mbps) => App.Post(() =>
         {
             if (suggestSlow && !AppSettings.Current.SlowNetMode)

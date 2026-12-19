@@ -337,7 +337,7 @@ public sealed class InnerTube
         JsonNode? d = Interlocked.Exchange(ref _bootInitialData, null);
         d ??= await PostAsync("browse", new JsonObject { ["browseId"] = "FEwhat_to_watch" }, Origin + "/", ct);
         var page = ParseFeed(d);
-        if (page.Items.Count == 0 && !AppSettings.Current.SlowNetMode)
+        if (page.Items.Count == 0 && !FluxTube.Player.NetProfile.Slow)
         {
             // Fallback: if FEwhat_to_watch returned empty (e.g. cold anonymous guest without visitor history), try homepage HTML once
             await _bootLock.WaitAsync(ct);

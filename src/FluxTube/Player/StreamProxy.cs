@@ -8,6 +8,98 @@ using FluxTube.Services;
 namespace FluxTube.Player;
 
 /// <summary>
+/// One measured picture of the line, used everywhere a timeout, a chunk size or a prefetch was tuned by hand.
+/// The numbers that make a fast line instant (600 ms hedges, 2.6 s timeouts, 1.5 MB prefetched per card) make a slow
+/// line worse: every request gets doubled, good answers are cut off as timeouts, prefetch eats the playing video's
+/// bandwidth. So the app measures download speed and answer time itself and switches between the two tunings.
+/// "Slow internet mode" in Settings still forces the careful one.
+/// </summary>
+public static class NetProfile
+{
+    private static readonly object L = new();
+    private static double _mbps, _latMs;
+    private static int _nT, _nL;
+    private static long _switchedTick = long.MinValue / 2;
+    private static volatile bool _autoSlow = AppSettings.Current.NetAutoSlow;
+
+    /// <summary>(slow, Mbps, answer ms): the measured profile changed.</summary>
+    public static event Action<bool, double, double>? Changed;
+
+    public static bool AutoSlow => _autoSlow;
+    public static double Mbps { get { lock (L) return _mbps; } }
+    public static double LatencyMs { get { lock (L) return _latMs; } }
+
+    /// <summary>The careful tuning is in effect: forced in Settings, or measured.</summary>
+    public static bool Slow
+    {
+        get { var s = AppSettings.Current; return s.SlowNetMode || (s.NetAuto && _autoSlow); }
+    }
+
+    /// <summary>A second parallel request goes out only after an answer is clearly late for this line, never earlier than <paramref name="floorMs"/>.</summary>
+    public static int HedgeDelayMs(int floorMs)
+    {
+        double lat; int n;
+        lock (L) { lat = _latMs; n = _nL; }
+        if (n < 4) return floorMs;
+        return (int)Math.Clamp(lat * 2.2, floorMs, 2_000);
+    }
+
+    /// <summary>Speed of one connection while it was really reading (128 KB or more).</summary>
+    public static void ObserveThroughput(double mbps)
+    {
+        if (!(mbps > 0)) return;
+        lock (L)
+        {
+            _mbps = _nT == 0 ? mbps : _mbps + (mbps - _mbps) * 0.25;
+            if (_nT < 1000) _nT++;
+        }
+        Evaluate();
+    }
+
+    /// <summary>Time from sending a googlevideo request to its response headers.</summary>
+    public static void ObserveLatency(double ms)
+    {
+        if (!(ms > 0)) return;
+        lock (L)
+        {
+            _latMs = _nL == 0 ? ms : _latMs + (ms - _latMs) * 0.2;
+            if (_nL < 1000) _nL++;
+        }
+        Evaluate();
+    }
+
+    internal static bool Decide(bool slowNow, double mbps, int nT, double latMs, int nL)
+    {
+        // into careful: one connection under 5 Mbit/s, or answers that take about a second
+        // back to fast: clearly more than that (10 Mbit/s and answers under 0.55 s), so the two do not flip back and forth
+        bool looksSlow = (nT >= 3 && mbps < 5.0) || (nL >= 4 && latMs > 900);
+        bool looksFast = nT >= 3 && mbps > 10.0 && (nL < 4 || latMs < 550);
+        if (!slowNow) return looksSlow;
+        return !looksFast;
+    }
+
+    private static void Evaluate()
+    {
+        bool now, was; double mbps, lat;
+        lock (L)
+        {
+            was = _autoSlow;
+            long tick = Environment.TickCount64;
+            if (tick - _switchedTick < 45_000) return; // stay a while after a switch
+            now = Decide(was, _mbps, _nT, _latMs, _nL);
+            if (now == was) return;
+            _autoSlow = now;
+            _switchedTick = tick;
+            _nT = Math.Min(_nT, 1); _nL = Math.Min(_nL, 1); // the next decision needs fresh samples
+            mbps = _mbps; lat = _latMs;
+        }
+        Paths.Log($"net profile: {(now ? "careful (slow line)" : "fast")} - {mbps:0.0} Mbit/s per connection, answers in {lat:0} ms{(AppSettings.Current.NetAuto ? "" : " (auto switching is off in Settings)")}");
+        if (!AppSettings.Current.NetAuto) return;
+        try { Changed?.Invoke(now, mbps, lat); } catch { }
+    }
+}
+
+/// <summary>
 /// Local HTTP server between mpv and googlevideo. It does what yt-dlp's downloader does:
 ///  - waits for the link's available_at (before it YouTube answers 403);
 ///  - asks only for bounded ranges (open-ended requests are throttled to ~0.1 MB/s, 10 MB ranges come at 30+ MB/s);
@@ -40,9 +132,11 @@ public sealed class StreamProxy
         long bps = bytes * 1000L / elapsedMs;
         double mbps = bps * 8.0 / 1_000_000.0;
         Volatile.Write(ref _lastMbps, mbps);
+        NetProfile.ObserveThroughput(mbps);
+        if (AppSettings.Current.NetAuto) return; // the profile switches by itself: no "click to enable" prompts
         long now = Environment.TickCount64;
 
-        if (!AppSettings.Current.SlowNetMode)
+        if (!NetProfile.Slow)
         {
             _fastStreak = 0;
             if (bps < 550_000) // < ~4.4 Mbps
@@ -956,8 +1050,18 @@ public sealed class StreamProxy
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(timeoutMs);
-        try { return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new HttpRequestException("googlevideo did not answer"); }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
+            NetProfile.ObserveLatency(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
+            return resp;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            NetProfile.ObserveLatency(timeoutMs); // no answer within the limit counts as a very slow answer
+            throw new HttpRequestException("googlevideo did not answer");
+        }
     }
 
     private static HttpRequestMessage BuildRangeRequest(string url, Dictionary<string, string> headers, long from, long to, bool http11, bool closeConn = false)
@@ -981,7 +1085,7 @@ public sealed class StreamProxy
     /// </summary>
     private async Task<HttpResponseMessage> SendHedgedAsync(string url, Dictionary<string, string> headers, long from, long to, bool allowHedge, bool forceNewConnection, CancellationToken ct)
     {
-        bool slow = AppSettings.Current.SlowNetMode;
+        bool slow = NetProfile.Slow;
         NoteLinkFamily(url);
         if (!allowHedge || forceNewConnection)
         {
@@ -991,7 +1095,7 @@ public sealed class StreamProxy
 
         using var leg1Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var leg1 = SendAsync(_http, BuildRangeRequest(url, headers, from, to, http11: false), slow ? 6_500 : 2_600, leg1Cts.Token);
-        int hedgeDelayMs = slow ? 1_300 : 600;
+        int hedgeDelayMs = NetProfile.HedgeDelayMs(slow ? 1_300 : 600);
 
         var firstOrDelay = await Task.WhenAny(leg1, Task.Delay(hedgeDelayMs, ct)).ConfigureAwait(false);
         if (firstOrDelay == leg1 && leg1.IsCompletedSuccessfully)
@@ -1229,7 +1333,7 @@ public sealed class StreamProxy
             var first = true;
             var stalls = 0;
             var upstreamErrors = 0;
-            long adaptiveChunk = AppSettings.Current.SlowNetMode ? 256 * 1024 : Math.Min(e.Chunk, 1536 * 1024);
+            long adaptiveChunk = NetProfile.Slow ? 256 * 1024 : Math.Min(e.Chunk, 1536 * 1024);
             while (pos <= end)
             {
                 // 0. If PrefillAsync is actively streaming into cache right at `pos`, follow behind its write cursor instead of opening a duplicate socket!
@@ -1251,8 +1355,8 @@ public sealed class StreamProxy
                     continue;
                 }
                 // 2. adaptive chunk sizing: tiny 256 KB first chunk on mid-stream seeks for instant keyframe TTFB, full 1.5 MB stream on start=0 so 4K60 keyframes never pay 4 sequential RTTs!
-                long maxChunk = AppSettings.Current.SlowNetMode ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
-                var size = first ? Math.Min(maxChunk, (start > 0 || AppSettings.Current.SlowNetMode) ? 256 * 1024 : 1536 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
+                long maxChunk = NetProfile.Slow ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
+                var size = first ? Math.Min(maxChunk, (start > 0 || NetProfile.Slow) ? 256 * 1024 : 1536 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
                 if (cache != null) to = Math.Min(to, cache.NextStart(pos) - 1);
@@ -1267,7 +1371,7 @@ public sealed class StreamProxy
                     if (resp.StatusCode != HttpStatusCode.PartialContent && pos != 0) throw new HttpRequestException($"range ignored ({(int)resp.StatusCode})");
                     await using var body = await resp.Content.ReadAsStreamAsync(cts.Token);
                     using var idle = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-                    int idleTimeoutMs = e.External ? 14_000 : (AppSettings.Current.SlowNetMode ? 10_000 : 6_000);
+                    int idleTimeoutMs = e.External ? 14_000 : (NetProfile.Slow ? 10_000 : 6_000);
                     while (pos <= to)
                     {
                         int n;

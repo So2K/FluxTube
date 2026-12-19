@@ -259,6 +259,10 @@ public sealed class AppSettings
     public bool DpiBlockQuic { get; set; } = true;
     /// <summary>Slow internet / data-saver mode: lighter thumbnails, fewer parallel requests, adaptive small initial chunks, pauses speculative prefetch.</summary>
     public bool SlowNetMode { get; set; } = false;
+    /// <summary>Measure the line and switch between the fast and the careful network tuning automatically (SlowNetMode still forces careful).</summary>
+    public bool NetAuto { get; set; } = true;
+    /// <summary>What the measurement said last time, so the next launch starts with the right tuning.</summary>
+    public bool NetAutoSlow { get; set; } = false;
     /// <summary>Seamless ABR fast start (ON by default): loads first frames 2 tiers lower (&lt;=720p) on uncached videos (&gt;90s), then upgrades video track in background without audio interruption.</summary>
     public bool AbrFastStart { get; set; } = true;
     /// <summary>Developer option: enables verbose diagnostic logging for video loading, DPI bypass, subtitles, and errors.</summary>

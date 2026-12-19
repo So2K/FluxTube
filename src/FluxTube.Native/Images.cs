@@ -521,7 +521,7 @@ public static partial class Images
         return MathF.Max(0.05f, t * (2 - t));
     }
 
-    private static int EffectiveMaxParallel => AppSettings.Current.SlowNetMode ? 3 : MaxParallel;
+    private static int EffectiveMaxParallel => FluxTube.Player.NetProfile.Slow ? 3 : MaxParallel;
 
     private static void Enqueue(Img img)
     {
@@ -533,7 +533,7 @@ public static partial class Images
     private static List<string> BuildCandidates(string url)
     {
         var list = new List<string>(5);
-        bool slowNet = AppSettings.Current.SlowNetMode;
+        bool slowNet = FluxTube.Player.NetProfile.Slow;
         // Handle YouTube thumbnail fallback chain (including ?sqp=... query suffixes and vi_webp/*.webp!)
         if (url.Contains("ytimg.com/", StringComparison.OrdinalIgnoreCase))
         {

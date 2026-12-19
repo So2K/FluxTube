@@ -100,7 +100,24 @@ public sealed class PlaybackTracker
         var posAtStart = _timeValid ? _p.TimePos : _startPos;
         _ = Task.Run(async () =>
         {
-            await Task.Delay(10_000);
+            // A line slower than the video keeps buffering for a long time while data still arrives. Reloading then throws
+            // the buffered part away and starts over: on a slow connection that became an endless loop. Only a link that
+            // delivers (almost) nothing for 10 s is treated as dead.
+            long bytesBefore = StreamProxy.SessionBytes;
+            for (int round = 0; ; round++)
+            {
+                await Task.Delay(10_000);
+                if (bg != Volatile.Read(ref _bufGen) || gen != _gen) return;
+                long bytesNow = StreamProxy.SessionBytes;
+                bool flowing = bytesNow - bytesBefore >= 192 * 1024;
+                bytesBefore = bytesNow;
+                if (flowing && round < 12)
+                {
+                    if (round == 0) Paths.Log($"buffering {id}: data is arriving, the line is slower than the video; waiting instead of reloading");
+                    continue;
+                }
+                break;
+            }
             UiThread.Post(() =>
             {
                 if (bg != Volatile.Read(ref _bufGen) || gen != _gen || Current?.VideoId != id || IsLocal) return;

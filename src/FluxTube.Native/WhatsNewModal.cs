@@ -17,20 +17,20 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
-            "Видео снова стартует быстро с VPN и IPv6",
-            "С включённым VPN или WARP ролики открывались по 4-14 секунд, перемотка подвисала. Приложение скачивало видео не по тому адресу, к которому YouTube привязал ссылку, и получало медленный запасной сервер. Теперь адрес совпадает.",
-            "Videos start fast again with a VPN and IPv6",
-            "With a VPN or WARP on, videos took 4-14 seconds to open and seeking stalled. The app fetched video from a different address than the one YouTube tied the link to and was sent to a slow fallback server. The address now matches."),
+            "Сам подстраивается под скорость интернета",
+            "Раньше загрузка была настроена под один тип сети: на быстром интернете летала, на медленном рвалась, и наоборот. Теперь приложение измеряет скорость и само выбирает быструю или бережную загрузку. Включать ничего не нужно.",
+            "Adapts to your internet speed by itself",
+            "Loading used to be tuned for one kind of network: instant on a fast line, breaking on a slow one, or the other way round. The app now measures the line and picks fast or careful loading by itself. Nothing to switch on."),
         new(
-            "Качество больше не падает само",
-            "Если первые данные ролика приходили медленно, карточка запоминала упрощённый вариант, и видео потом открывалось в худшем качестве. Теперь такой вариант берётся только по клику и только когда иначе не выходит.",
-            "Quality no longer drops by itself",
-            "When the first data of a video arrived slowly, the card kept a simplified variant and the video later opened in lower quality. That variant is now used only on a click and only when nothing else works."),
+            "Медленный интернет больше не сбрасывает видео",
+            "Если ролик тяжелее, чем тянет сеть, приложение ждёт данные и продолжает с того же места. Раньше через 10 секунд оно перезагружало поток и начинало заново.",
+            "A slow line no longer restarts the video",
+            "When a video is heavier than the line can carry, the app waits for data and continues from the same place. It used to reload the stream after 10 seconds and start over."),
         new(
-            "Кадры на шкале перемотки",
-            "На Windows без кодека WebP (LTSC, N-редакции) при наведении на шкалу не было кадров: YouTube перешёл на этот формат. Теперь они показываются и там.",
-            "Frames on the seek bar",
-            "On Windows without the WebP codec (LTSC, N editions) the seek bar showed no frames on hover: YouTube switched to that format. They now show there too."),
+            "Быстрый старт с VPN и кадры на шкале",
+            "С VPN или WARP ролики открывались по 4-14 секунд, теперь как обычно. Качество больше не падает само после медленного старта. На Windows без кодека WebP снова видны кадры при наведении на шкалу перемотки.",
+            "Fast starts with a VPN, frames on the seek bar",
+            "With a VPN or WARP videos took 4-14 seconds to open, now they start as usual. Quality no longer drops by itself after a slow start. On Windows without the WebP codec the seek bar shows frames on hover again."),
     ];
 
     /// <summary>Shows the modal once if the user hasn't seen the current version yet.</summary>
