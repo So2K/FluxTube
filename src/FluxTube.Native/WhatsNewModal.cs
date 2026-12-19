@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Запасной путь запуска стал быстрее",
+            "Когда YouTube требует подтвердить, что вы не бот (часто бывает с VPN), ролики открываются запасным путём. Он больше не скачивает страницу ролика и стартует примерно на секунду быстрее.",
+            "The fallback start path is faster",
+            "When YouTube asks to confirm you are not a bot (common with a VPN), videos open through the fallback path. It no longer downloads the watch page and starts about a second sooner."),
+        new(
             "Сам подстраивается под скорость интернета",
             "Раньше загрузка была настроена под один тип сети: на быстром интернете летала, на медленном рвалась, и наоборот. Теперь приложение измеряет скорость и само выбирает быструю или бережную загрузку. Включать ничего не нужно.",
             "Adapts to your internet speed by itself",

@@ -31,6 +31,9 @@ DENO = sys.argv[2] if len(sys.argv) > 2 else ""
 THREADS = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 2
 # the watch page, its initial data and the client configs are ~1.5 MB and 2-3 round trips we do not need for stream links
 FAST_SKIP = ["webpage", "initial_data", "configs"]
+# Signed-in extraction needs the player script address, which only the client config (0.2 s) carries. The watch page
+# (about 1 s of every resolve) is not needed for it: with FAST_SKIP a signed-in resolve failed at once and fell back to the full one.
+MID_SKIP = ["webpage", "initial_data"]
 
 
 def emit(obj):
@@ -83,7 +86,7 @@ def ydl_for(cookies, proxy, fmt, mark, fast, silent=False):
         "retries": 1,
         "extractor_retries": 1,
         # Fast path skips HLS for low-latency VOD; full fallback keeps HLS enabled for LIVE streams & HLS-only videos!
-        "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"] if fast else ["translated_subs"], "player_skip": FAST_SKIP if fast else []}},
+        "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"] if fast else ["translated_subs"], "player_skip": (MID_SKIP if fast == "mid" else FAST_SKIP) if fast else []}},
     }
     if silent:
         opts["logger"] = _SILENT_LOGGER
@@ -129,7 +132,12 @@ def work():
                 if "sign in to confirm" in err_l or "not a bot" in err_l or _is_network_error(err_l):
                     raise
                 try:
-                    info = extract(job, False, silent=not exact)  # full extraction (includes HLS for live / SABR-only videos!)
+                    try:
+                        info = extract(job, "mid", silent=True)  # no watch page: about a second faster than the full one
+                    except Exception as em:
+                        if _is_network_error(str(em).lower()):
+                            raise
+                        info = extract(job, False, silent=not exact)  # full extraction (includes HLS for live / SABR-only videos!)
                 except Exception as e2:
                     err2_l = str(e2).lower()
                     if _is_network_error(err2_l) or exact:
