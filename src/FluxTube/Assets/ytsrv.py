@@ -23,6 +23,167 @@ try:
 except Exception:
     pass
 
+
+# --- One JavaScript solver kept alive -------------------------------------------------------------------------------
+# yt-dlp starts a new deno process for every video and evaluates the whole 2.5 MB player script in it: about a second
+# per resolve, the largest single part. The same solver in one long-lived process, with the evaluated player kept
+# between calls, answers in about a millisecond. Any failure falls back to yt-dlp's own one-shot run.
+_JSD_TAIL = r"""
+const __players = new Map();
+const __dec = new TextDecoder(); const __enc = new TextEncoder();
+let __buf = "";
+function __reply(o) { Deno.stdout.writeSync(__enc.encode(JSON.stringify(o) + "\n")); }
+for await (const chunk of Deno.stdin.readable) {
+  __buf += __dec.decode(chunk, { stream: true });
+  let i;
+  while ((i = __buf.indexOf("\n")) >= 0) {
+    const line = __buf.slice(0, i); __buf = __buf.slice(i + 1);
+    if (!line) continue;
+    try {
+      const m = JSON.parse(line);
+      if (m.player != null) { __players.clear(); __players.set(m.key, { type: m.type, player: m.player }); }
+      const p = __players.get(m.key);
+      if (!p) { __reply({ type: "need_player" }); continue; }
+      const input = p.type === "preprocessed" ? { type: "preprocessed", preprocessed_player: p.player, requests: m.requests }
+                                              : { type: "player", player: p.player, requests: m.requests, output_preprocessed: true };
+      const out = jsc.default(input);
+      if (out.preprocessed_player) { __players.set(m.key, { type: "preprocessed", player: out.preprocessed_player }); }
+      __reply(out);
+    } catch (e) { __reply({ type: "error", error: String(e && e.stack || e) }); }
+  }
+}
+"""
+
+
+class _JsDaemon:
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+        self.known = set()
+        self.path = None
+
+    def _start(self, jcp):
+        import re
+        import subprocess
+        import tempfile
+        core = jcp._core_script.code
+        # keep the evaluated player between calls (pattern of the minified solver; without a match it still saves the process start)
+        m = re.search(r'let (\w+)=e\.type==="player"\?(\w+)\(e\.player\):e\.preprocessed_player,(\w+)=(\w+)\(\1\)', core)
+        if m:
+            r, f, n, pf = m.groups()
+            core = (core[:m.start()]
+                    + f'let {r}=e.type==="player"?{f}(e.player):e.preprocessed_player,'
+                    + f'{n}=(globalThis.__fx??=new Map).get({r})??(globalThis.__fx.clear(),globalThis.__fx.set({r},{pf}({r})),globalThis.__fx.get({r}))'
+                    + core[m.end():])
+        src = (jcp._lib_script.code
+               + '\nfunction require(name) { const result = (lib?.lib ?? lib)[name]; if (!result) { throw `Missing library: ${name}`; } return result; }\n'
+               + core + '\n' + _JSD_TAIL)
+        # one file per solver version, shared by every resolver process and left in place (about 150 KB)
+        import hashlib
+        data = src.encode("utf-8")
+        self.path = os.path.join(CACHE or tempfile.gettempdir(), f"fluxtube-jsd-{hashlib.sha1(data).hexdigest()[:12]}.js")
+        if not os.path.exists(self.path) or os.path.getsize(self.path) != len(data):
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, self.path)
+        self.proc = subprocess.Popen(
+            [jcp.runtime_info.path, "run", "--no-code-cache", "--no-prompt", "--no-remote", "--no-lock",
+             "--node-modules-dir=none", "--no-config", "--no-npm", "--cached-only", self.path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=0x08000000 if os.name == "nt" else 0)
+        self.known = set()
+
+    def call(self, jcp, key, ptype, player, requests):
+        with self.lock:
+            for attempt in (0, 1):
+                if self.proc is None or self.proc.poll() is not None:
+                    self._start(jcp)
+                msg = {"key": key, "requests": requests}
+                if key not in self.known or attempt:
+                    msg["type"] = ptype
+                    msg["player"] = player
+                try:
+                    self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                    self.proc.stdin.flush()
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        raise OSError("solver exited")
+                    out = json.loads(line.decode("utf-8"))
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                    self.proc = None
+                    if attempt:
+                        raise
+                    continue
+                if out.get("type") == "need_player":
+                    self.known.discard(key)
+                    continue
+                self.known.add(key)
+                return out
+            raise OSError("solver gave no answer")
+
+    def close(self):
+        try:
+            if self.proc is not None:
+                self.proc.kill()
+        except Exception:
+            pass
+
+
+_jsd = _JsDaemon()
+
+try:
+    import atexit
+    import collections
+    from yt_dlp.extractor.youtube.jsc._builtin.deno import DenoJCP as _DenoJCP
+    from yt_dlp.extractor.youtube.jsc.provider import (
+        JsChallengeProviderError as _JsErr, JsChallengeProviderResponse as _JsProvResp, JsChallengeResponse as _JsResp,
+        JsChallengeType as _JsType, NChallengeOutput as _NOut, SigChallengeOutput as _SigOut)
+    _orig_bulk_solve = _DenoJCP._real_bulk_solve
+
+    def _bulk_solve(self, requests):
+        grouped = collections.defaultdict(list)
+        for r in requests:
+            grouped[r.input.player_url].append(r)
+        for player_url, greqs in grouped.items():
+            if not player_url:
+                # a client that came without a player script: nothing can solve these, and trying cost a process start
+                for r in greqs:
+                    yield _JsProvResp(r, None, _JsErr("no player URL for this client"))
+                continue
+            try:
+                player = self.ie.cache.load(self._CACHE_SECTION, f"player:{player_url}")
+                ptype = "preprocessed"
+                if not player:
+                    ptype = "player"
+                    player = self._get_player(next((r.video_id for r in greqs), None), player_url)
+                out = _jsd.call(self, player_url, ptype, player,
+                                [{"type": r.type.value, "challenges": r.input.challenges} for r in greqs])
+                if out["type"] == "error":
+                    raise _JsErr(out["error"])
+                if out.get("preprocessed_player"):
+                    self.ie.cache.store(self._CACHE_SECTION, f"player:{player_url}", out["preprocessed_player"])
+                res = []
+                for r, d in zip(greqs, out["responses"], strict=True):
+                    if d["type"] == "error":
+                        res.append(_JsProvResp(r, None, d["error"]))
+                    else:
+                        res.append(_JsProvResp(r, _JsResp(r.type, (
+                            _NOut(d["data"]) if r.type is _JsType.N else _SigOut(d["data"])))))
+            except Exception:
+                yield from _orig_bulk_solve(self, greqs)
+                continue
+            yield from res
+
+    _DenoJCP._real_bulk_solve = _bulk_solve
+    atexit.register(_jsd.close)
+except Exception:
+    pass
+
 out_lock = threading.Lock()
 jobs = queue.Queue()
 local = threading.local()
@@ -34,6 +195,8 @@ FAST_SKIP = ["webpage", "initial_data", "configs"]
 # Signed-in extraction needs the player script address, which only the client config (0.2 s) carries. The watch page
 # (about 1 s of every resolve) is not needed for it: with FAST_SKIP a signed-in resolve failed at once and fell back to the full one.
 MID_SKIP = ["webpage", "initial_data"]
+# Signed in, the TV client alone is enough (config 0.2 s + one API call 0.2 s); the default set adds a web request that only brings the title.
+TURBO_CLIENTS = ["tv_downgraded"]
 
 
 def emit(obj):
@@ -86,8 +249,10 @@ def ydl_for(cookies, proxy, fmt, mark, fast, silent=False):
         "retries": 1,
         "extractor_retries": 1,
         # Fast path skips HLS for low-latency VOD; full fallback keeps HLS enabled for LIVE streams & HLS-only videos!
-        "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"] if fast else ["translated_subs"], "player_skip": (MID_SKIP if fast == "mid" else FAST_SKIP) if fast else []}},
+        "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"] if fast else ["translated_subs"], "player_skip": (MID_SKIP if fast in ("mid", "turbo") else FAST_SKIP) if fast else []}},
     }
+    if fast == "turbo":
+        opts["extractor_args"]["youtube"]["player_client"] = TURBO_CLIENTS
     if silent:
         opts["logger"] = _SILENT_LOGGER
     if cookies:
@@ -125,7 +290,9 @@ def work():
         try:
             try:
                 # Suppress speculative stderr spam on the fast path; real failures are logged on the fallback.
-                info = extract(job, True, silent=True)
+                info = extract(job, "turbo" if job.get("cookies") else True, silent=True)
+                if job.get("cookies") and str(info.get("title") or "").startswith("youtube video #"):
+                    info["title"] = None  # the TV client has no title; the app already shows the one from the card
             except Exception as e:
                 err_l = str(e).lower()
                 # A full extraction cannot fix an account challenge or a dead network; repeating it only blocks the worker.
