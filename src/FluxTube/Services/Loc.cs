@@ -77,6 +77,28 @@ public static class L
         });
     }
 
+    private static readonly Regex CountRx = new(@"^\s*([\d.,\s]+?)\s*([KM])?\s+Comments?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>"71 Comments" (YouTube in English) as "Комментарии: 71" under a Russian UI.</summary>
+    public static string CommentCount(string count)
+    {
+        if (En) return count;
+        var m = CountRx.Match(count);
+        if (!m.Success) return count;
+        var n = m.Groups[1].Value.Trim().Replace(",", " ");
+        if (m.Groups[2].Success) n = n.Replace('.', ',') + (m.Groups[2].Value.ToUpperInvariant() == "K" ? " тыс." : " млн");
+        return "Комментарии: " + n;
+    }
+
+    /// <summary>Comment order names from YouTube in English ("Top", "Newest") in Russian.</summary>
+    public static string SortName(string title) => En ? title : title.Trim().ToLowerInvariant() switch
+    {
+        "top" or "top comments" => "Популярные",
+        "newest" or "newest first" => "Новые",
+        "oldest" => "Старые",
+        _ => title,
+    };
+
     public static string Plural(int n, string one, string few, string many)
     {
         int a = Math.Abs(n) % 100, b = a % 10;

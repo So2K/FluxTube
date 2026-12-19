@@ -1714,6 +1714,7 @@ public sealed class WatchPage : IPage
         public string? More;              // token for the next replies
         public Translator.Result? Tr;     // translation into the UI language, once it arrived
         public bool TrPending, TrFailed, ShowOrig, TrForce;
+        public bool? Foreign;             // not in the UI language by its letters: gets a "Перевести" button
         public string? SizedText;         // the text the cached height was measured for (original or translation)
     }
 
@@ -1722,7 +1723,7 @@ public sealed class WatchPage : IPage
     {
         if (row.Tr != null || row.TrPending) return;
         if (force) { row.TrForce = true; row.TrFailed = false; }
-        if (row.TrFailed || (!AppSettings.Current.TranslateComments && !row.TrForce)) return;
+        if (row.TrFailed || (!AppSettings.Current.AutoTranslateComments && !row.TrForce)) return;
         var text = row.C.Text;
         var tgt = L.Code;
         if (string.IsNullOrWhiteSpace(text) || (!row.TrForce && Translator.LooksLike(text, tgt))) return;
@@ -1961,30 +1962,29 @@ public sealed class WatchPage : IPage
             Gfx.Draw(L.T("Комментарии отключены", "Comments are turned off"), x0, y, 14, Th.Sub);
             return y + 40;
         }
-        var head = count is { Length: > 0 } ? (count.Any(char.IsLetter) ? count : L.T("Комментарии: ", "Comments: ") + count) : L.T("Комментарии", "Comments");
+        var head = count is { Length: > 0 } ? (count.Any(char.IsLetter) ? L.CommentCount(count) : L.T("Комментарии: ", "Comments: ") + count) : L.T("Комментарии", "Comments");
         var hr = Gfx.Draw(head, x0, y, 18, Th.Text, 700);
         float pillX = x0 + hr.W + 18;
         if (_info.CommentSorts.Count > 1)
         {
             var cur = _sortTitle ?? _info.CommentSorts.FirstOrDefault(s => s.Selected).Title ?? _info.CommentSorts[0].Title;
             float sortX = pillX, sortY = y - 5;
-            if (UI.Pill(UI.Id("csort", _infoScroll), sortX, sortY, 32, "\uE8CB", cur, out var sortW, Th.A(0.08f)))
-                Menus.PopupAt(new R(sortX, sortY, sortW, 32), _info.CommentSorts.Select(s => new MenuItem(s.Title, () => SortComments(s.Title, s.Token), null, s.Title == cur)).ToList());
+            if (UI.Pill(UI.Id("csort", _infoScroll), sortX, sortY, 32, "\uE8CB", L.SortName(cur), out var sortW, Th.A(0.08f)))
+                Menus.PopupAt(new R(sortX, sortY, sortW, 32), _info.CommentSorts.Select(s => new MenuItem(L.SortName(s.Title), () => SortComments(s.Title, s.Token), null, s.Title == cur)).ToList());
             pillX += sortW + 8;
         }
         {
-            bool trOn = AppSettings.Current.TranslateComments;
-            if (UI.Pill(UI.Id("ctrans", _infoScroll), pillX, y - 5, 32, Th.Globe, L.T("Перевод", "Translate"), out _, Th.A(0.08f), accent: trOn))
+            // off by default: every foreign comment has its own "Перевести" button; this pill translates all of them
+            bool trOn = AppSettings.Current.AutoTranslateComments;
+            if (UI.Pill(UI.Id("ctrans", _infoScroll), pillX, y - 5, 32, Th.Globe, L.T("Перевести все", "Translate all"), out _, Th.A(0.08f), accent: trOn))
             {
-                AppSettings.Current.TranslateComments = !trOn;
+                AppSettings.Current.AutoTranslateComments = !trOn;
                 AppSettings.Current.Save();
                 foreach (var r in _comments)
                 {
                     r.ShowOrig = trOn; r.TrFailed = false;
                     foreach (var rr in r.Replies) { rr.ShowOrig = trOn; rr.TrFailed = false; }
                 }
-                Shell.Toast(trOn ? L.T("Перевод комментариев выключен", "Comment translation off")
-                                 : L.T("Комментарии переводятся на русский", "Comments are translated to English"), Th.Sub, 1800);
                 App.Invalidate();
             }
         }
@@ -2121,7 +2121,7 @@ public sealed class WatchPage : IPage
         var full = row.Open ? text : Gfx.Text(shown, 14, 400, tw, 0);
         var longText = full.H > Gfx.LineHeight(14) * 5 + 1;
         var hasReplies = c.RepliesToken != null;
-        var h = 22 + text.H + (longText ? 22 : 0) + (hasTr ? 20 : 0) + 34 + (hasReplies ? 6 : 0);
+        var h = 22 + text.H + (longText ? 22 : 0) + 34 + (hasReplies ? 6 : 0);
         if (text.Layout != null && full.Layout != null) { row.W = tw; row.H = h; row.SizedOpen = row.Open; row.SizedText = shown; }
         if (y + h <= view.Y - 20 || y >= view.Bottom + 20) return y + h;
         MaybeTranslate(row);
@@ -2172,20 +2172,6 @@ public sealed class WatchPage : IPage
         var ty = y + 22;
         Sel.Text(UI.Id(_infoScroll, 20000 + i), shown, tx, ty, 14, Th.Text, 400, tw, row.Open ? 0 : 5, links: true, onLink: OnLink);
         ty += text.H;
-        if (hasTr)
-        {
-            var from = L.LangName(row.Tr!.From);
-            var note = showTr
-                ? (from.Length > 0 ? L.T("Переведено с ", "Translated from ") + from : L.T("Переведено", "Translated"))
-                : L.T("Оригинал", "Original");
-            var nt = Gfx.Text(note, 12, 400);
-            Gfx.Draw(nt, tx, ty + 4, Th.Dim);
-            var sw = Gfx.Text(showTr ? L.T("Показать оригинал", "Show original") : L.T("Показать перевод", "Show translation"), 12, 600);
-            var sr = new R(tx + nt.W + 10, ty + 4, sw.W, sw.H);
-            Gfx.Draw(sw, sr.X, sr.Y, UI.Hover(sr) ? Th.Text : Sel.LinkColor);
-            if (UI.Click(UI.Id(_infoScroll, 100000 + i), sr)) row.ShowOrig = !row.ShowOrig;
-            ty += 20;
-        }
         if (longText)
         {
             var more = Gfx.Text(row.Open ? L.T("Свернуть", "Show less") : L.T("Читать дальше", "Read more"), 13, 600);
@@ -2213,16 +2199,40 @@ public sealed class WatchPage : IPage
         UI.Glow(disId, disR, 13, disOver);
         Gfx.Icon(Th.Dislike, new R(disR.X + 3, ty, 20, 22), 13, c.LikeState == -1 ? Th.Brand : disOver ? Th.Text : Th.Sub);
         if (UI.Click(disId, disR)) ToggleCommentReaction(c, -1);
+        float actX = disR.Right + 8;
 
         if (hasReplies)
         {
             var repTxt = c.Replies is { Length: > 0 } r2 && r2 != "0" ? L.T("Ответы: ", "Replies: ") + r2 : L.T("Ответы", "Replies");
-            var pr = new R(disR.Right + 8, ty - 4, UI.PillWidth(null, repTxt) + 22, 30);
+            var pr = new R(actX, ty - 4, UI.PillWidth(null, repTxt) + 22, 30);
             var pid = UI.Id(_infoScroll, 50000 + i);
             UI.Glow(pid, pr, 15, UI.Hover(pr));
             Gfx.Icon(row.Shown ? "\uE70E" : "\uE70D", new R(pr.X + 8, pr.Y, 18, 30), 10, Sel.LinkColor);
             Gfx.Draw(repTxt, pr.X + 30, pr.Y + 6, 13, Sel.LinkColor, 600);
             if (UI.Click(pid, pr)) { row.Shown = !row.Shown; if (row.Shown && !row.RepliesLoaded) LoadReplies(row); }
+            actX = pr.Right + 4;
+        }
+
+        // "Перевести" button after the likes and replies, only under comments that are not in the UI language
+        row.Foreign ??= !Translator.LooksLike(c.Text, L.Code);
+        if (row.Foreign == true && row.Tr is not { Same: true })
+        {
+            string trLbl = row.TrPending ? L.T("Перевод…", "Translating…")
+                : showTr ? L.T("Показать оригинал", "Show original")
+                : L.T("Перевести", "Translate");
+            var tl = Gfx.Text(trLbl, 13, 600);
+            var trR = new R(actX, ty - 4, tl.W + 40, 30);
+            int trId = UI.Id(_infoScroll, 100000 + i);
+            bool trOver = UI.Hover(trR);
+            UI.Glow(trId, trR, 15, trOver);
+            uint trCol = trOver ? Th.Text : Sel.LinkColor;
+            Gfx.Icon(Th.Globe, new R(trR.X + 8, trR.Y, 18, 30), 12, trCol);
+            Gfx.Draw(tl, trR.X + 30, trR.Y + 6, trCol);
+            if (UI.Click(trId, trR) && !row.TrPending)
+            {
+                if (row.Tr != null) row.ShowOrig = !row.ShowOrig;
+                else { row.ShowOrig = false; MaybeTranslate(row, force: true); }
+            }
         }
         return y + h;
     }
