@@ -40,7 +40,10 @@ public sealed class VideoItem
     public string Thumb720 => _thumb720 ??= $"https://i.ytimg.com/vi/{VideoId}/hq720.jpg";
     public string Url => $"https://www.youtube.com/watch?v={VideoId}";
     private string? _channelMeta;
-    public string ChannelMeta => _channelMeta ??= string.IsNullOrEmpty(Meta) ? Channel : $"{Channel} · {Meta}";
+    public string ChannelMeta => _channelMeta ??= string.IsNullOrEmpty(Meta) ? Channel : $"{Channel} · {MetaShown}";
+    private string? _metaShown;
+    /// <summary>Meta in the UI language (YouTube sends it in the content language, so "3y ago" under a Russian UI).</summary>
+    public string MetaShown => _metaShown ??= FluxTube.Services.L.Meta(Meta);
     private string? _thumb, _thumbHq, _thumb720;
     private ulong _searchBloom;
     public ulong SearchBloom => _searchBloom != 0 ? _searchBloom : (_searchBloom = FluxTube.Services.SimdSearch.ComputeBloom64(Title, Channel));

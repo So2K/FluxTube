@@ -236,6 +236,22 @@ public static unsafe class App
             bool byTwo = Player.StreamProxy.DirectLooksBlocked;
             Check("BypassOnlyWhenBlocked", !byBefore && !byOne && byTwo, $"before={byBefore}, after 1 failure={byOne}, after 2={byTwo}");
 
+            // Comment translation: English dates read in Russian, and a Spanish comment comes back in Russian over the real endpoint
+            {
+                var uiWas = AppSettings.Current.UiLanguage;
+                AppSettings.Current.UiLanguage = "ru";
+                var d1 = L.When("4 months ago (edited)"); var d2 = L.When("1 year ago"); var d3 = L.When("22 hours ago"); var d4 = L.When("3 дня назад");
+                var m1 = L.Meta("1.2M · 3y ago"); var m2 = L.Meta("428 views · 2 days ago"); var m3 = L.Meta("85K · 1mo ago"); var m4 = L.Meta("Mimecraft · 16h ago");
+                AppSettings.Current.UiLanguage = uiWas;
+                Check("CardMetaRu", m1 == "1,2 млн · 3 г. назад" && m2 == "428 просмотров · 2 дн. назад" && m3 == "85 тыс. · 1 мес. назад" && m4 == "Mimecraft · 16 ч назад", $"{m1} | {m2} | {m3} | {m4}");
+                Check("CommentDatesRu", d1 == "4 месяца назад (изменено)" && d2 == "1 год назад" && d3 == "22 часа назад" && d4 == "3 дня назад", $"{d1} | {d2} | {d3} | {d4}");
+                var swTr = System.Diagnostics.Stopwatch.StartNew();
+                var tr = Translator.TranslateAsync("Espero ver a nuestro tío mugroso en ese juego", "ru").GetAwaiter().GetResult();
+                bool skip = Translator.LooksLike("Привет, как дела? lol", "ru") && !Translator.LooksLike("Los Grannys están reviviendo jajaja", "ru");
+                Check("CommentTranslate", tr is { Same: false, From: "es" } && Translator.LooksLike(tr.Text, "ru") && skip,
+                    $"{swTr.ElapsedMilliseconds} ms from={tr?.From} '{tr?.Text}' skipRu={skip}");
+            }
+
             // 3. RFC 8484 Wireformat DoH + Local ByeDPI PQ TLS-Slicer HTTPS tunnel
             var dohIps = DpiBypass.ResolveDohAsync("www.youtube.com", CancellationToken.None).GetAwaiter().GetResult();
             Check("DohWireformat", dohIps.Length > 0, $"resolved {dohIps.Length} IP(s): {string.Join(", ", dohIps.Take(3).Select(x => x.ToString()))}");

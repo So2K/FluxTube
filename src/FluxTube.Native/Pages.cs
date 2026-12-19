@@ -153,7 +153,7 @@ public static class Cards
             Avatar(x + (cardW - d) / 2, y + (thumbH - d) / 2, d, v.AvatarUrl, v.Title);
             var nr = Gfx.Text(v.Title, 15, 600, cardW, 1);
             Gfx.Draw(nr, x + (cardW - nr.W) / 2, y + thumbH + 8, Th.Text);
-            var mr = Gfx.Text(v.Meta, 12.5f, 400, cardW, 1);
+            var mr = Gfx.Text(v.MetaShown, 12.5f, 400, cardW, 1);
             Gfx.Draw(mr, x + (cardW - mr.W) / 2, y + thumbH + 12 + nr.H, Th.Sub);
             if (UI.MiddleClick(card)) Shell.OpenInNewTab("channel", v.ChannelId!, v.Title);
             else if (UI.Click(id, card, playSfx: false)) App.Post(() => Shell.OpenChannel(v.ChannelId!, v.Title));
@@ -203,7 +203,7 @@ public static class Cards
         if (showAvatar) { Avatar(x, y + thumbH + 11, 34, v.AvatarUrl, v.Channel); tx += 44; tw -= 44; }
         var t = Gfx.Draw(v.Title, tx, y + thumbH + 9, 14, Th.Text, 600, tw, 2);
         var cy = y + thumbH + 12 + t.H;
-        Gfx.Draw(channelLine ? v.ChannelMeta : v.Meta, tx, cy, 12.5f, Th.Sub, 400, tw, 2);
+        Gfx.Draw(channelLine ? v.ChannelMeta : v.MetaShown, tx, cy, 12.5f, Th.Sub, 400, tw, 2);
         var overChannel = false;
         if (channelLine && v.PlaylistId == null && over && !string.IsNullOrEmpty(v.ChannelId) && v.Channel.Length > 0)
         {
@@ -1712,6 +1712,40 @@ public sealed class WatchPage : IPage
         public readonly List<CRow> Replies = [];
         public bool Shown, Loading, RepliesLoaded;
         public string? More;              // token for the next replies
+        public Translator.Result? Tr;     // translation into the UI language, once it arrived
+        public bool TrPending, TrFailed, ShowOrig, TrForce;
+        public string? SizedText;         // the text the cached height was measured for (original or translation)
+    }
+
+    /// <summary>Starts translating a comment that is on screen, if translation is on (or was asked for) and it is not already in the UI language.</summary>
+    private void MaybeTranslate(CRow row, bool force = false)
+    {
+        if (row.Tr != null || row.TrPending) return;
+        if (force) { row.TrForce = true; row.TrFailed = false; }
+        if (row.TrFailed || (!AppSettings.Current.TranslateComments && !row.TrForce)) return;
+        var text = row.C.Text;
+        var tgt = L.Code;
+        if (string.IsNullOrWhiteSpace(text) || (!row.TrForce && Translator.LooksLike(text, tgt))) return;
+        if (Translator.Peek(text, tgt) is { } done) { row.Tr = done; return; }
+        row.TrPending = true;
+        var gen = _commentGen;
+        _ = Translator.TranslateAsync(text, tgt).ContinueWith(t =>
+        {
+            var res = t.IsCompletedSuccessfully ? t.Result : null;
+            if (res == null) Translator.Forget(text, tgt);
+            App.Post(() =>
+            {
+                row.TrPending = false;
+                if (gen != _commentGen) return;
+                if (res == null)
+                {
+                    row.TrFailed = true;
+                    if (row.TrForce) Shell.Toast(L.T("Не удалось перевести комментарий", "Could not translate the comment"), Th.Warn);
+                }
+                else row.Tr = res;
+                App.Invalidate();
+            });
+        }, TaskScheduler.Default);
     }
 
     private long _dlCheckedAt;
@@ -1929,12 +1963,30 @@ public sealed class WatchPage : IPage
         }
         var head = count is { Length: > 0 } ? (count.Any(char.IsLetter) ? count : L.T("Комментарии: ", "Comments: ") + count) : L.T("Комментарии", "Comments");
         var hr = Gfx.Draw(head, x0, y, 18, Th.Text, 700);
+        float pillX = x0 + hr.W + 18;
         if (_info.CommentSorts.Count > 1)
         {
             var cur = _sortTitle ?? _info.CommentSorts.FirstOrDefault(s => s.Selected).Title ?? _info.CommentSorts[0].Title;
-            float sortX = x0 + hr.W + 18, sortY = y - 5;
+            float sortX = pillX, sortY = y - 5;
             if (UI.Pill(UI.Id("csort", _infoScroll), sortX, sortY, 32, "\uE8CB", cur, out var sortW, Th.A(0.08f)))
                 Menus.PopupAt(new R(sortX, sortY, sortW, 32), _info.CommentSorts.Select(s => new MenuItem(s.Title, () => SortComments(s.Title, s.Token), null, s.Title == cur)).ToList());
+            pillX += sortW + 8;
+        }
+        {
+            bool trOn = AppSettings.Current.TranslateComments;
+            if (UI.Pill(UI.Id("ctrans", _infoScroll), pillX, y - 5, 32, Th.Globe, L.T("Перевод", "Translate"), out _, Th.A(0.08f), accent: trOn))
+            {
+                AppSettings.Current.TranslateComments = !trOn;
+                AppSettings.Current.Save();
+                foreach (var r in _comments)
+                {
+                    r.ShowOrig = trOn; r.TrFailed = false;
+                    foreach (var rr in r.Replies) { rr.ShowOrig = trOn; rr.TrFailed = false; }
+                }
+                Shell.Toast(trOn ? L.T("Перевод комментариев выключен", "Comment translation off")
+                                 : L.T("Комментарии переводятся на русский", "Comments are translated to English"), Th.Sub, 1800);
+                App.Invalidate();
+            }
         }
         y += 40;
 
@@ -2060,15 +2112,19 @@ public sealed class WatchPage : IPage
         int i = row.RowId;
         var c = row.C;
         var tw = w - avatar - 16;
-        if (row.H > 0 && row.W == tw && row.SizedOpen == row.Open && (y + row.H < view.Y - 20 || y > view.Bottom + 20))
+        bool showTr = row.Tr is { Same: false } && !row.ShowOrig;
+        bool hasTr = row.Tr is { Same: false };
+        string shown = showTr ? row.Tr!.Text : c.Text;
+        if (row.H > 0 && row.W == tw && row.SizedOpen == row.Open && ReferenceEquals(row.SizedText, shown) && (y + row.H < view.Y - 20 || y > view.Bottom + 20))
             return y + row.H;
-        var text = Gfx.Text(c.Text, 14, 400, tw, row.Open ? 0 : 5);
-        var full = row.Open ? text : Gfx.Text(c.Text, 14, 400, tw, 0);
+        var text = Gfx.Text(shown, 14, 400, tw, row.Open ? 0 : 5);
+        var full = row.Open ? text : Gfx.Text(shown, 14, 400, tw, 0);
         var longText = full.H > Gfx.LineHeight(14) * 5 + 1;
         var hasReplies = c.RepliesToken != null;
-        var h = 22 + text.H + (longText ? 22 : 0) + 34 + (hasReplies ? 6 : 0);
-        if (text.Layout != null && full.Layout != null) { row.W = tw; row.H = h; row.SizedOpen = row.Open; }
+        var h = 22 + text.H + (longText ? 22 : 0) + (hasTr ? 20 : 0) + 34 + (hasReplies ? 6 : 0);
+        if (text.Layout != null && full.Layout != null) { row.W = tw; row.H = h; row.SizedOpen = row.Open; row.SizedText = shown; }
         if (y + h <= view.Y - 20 || y >= view.Bottom + 20) return y + h;
+        MaybeTranslate(row);
         PageBeatMotion.Current?.At(x0 + w / 2, y + 30);
 
         Cards.Avatar(x0, y, avatar, c.Avatar, c.Author.TrimStart('@'));
@@ -2086,6 +2142,13 @@ public sealed class WatchPage : IPage
                 new(L.T("Копировать с автором", "Copy with author"), () => Cards.CopyText(c.Author + ": " + c.Text, L.T("Комментарий скопирован", "Comment copied")), icon: Th.Comment),
                 new(L.T("Копировать ник", "Copy handle"), () => Cards.CopyText(c.Author, L.T("Ник скопирован", "Handle copied")), icon: Th.Account),
             };
+            if (hasTr)
+            {
+                m.Insert(1, new(L.T("Копировать перевод", "Copy translation"), () => Cards.CopyText(row.Tr!.Text, L.T("Перевод скопирован", "Translation copied")), icon: Th.Copy));
+                m.Add(new(showTr ? L.T("Показать оригинал", "Show original") : L.T("Показать перевод", "Show translation"), () => { row.ShowOrig = !row.ShowOrig; App.Invalidate(); }, icon: Th.Globe));
+            }
+            else if (row.Tr == null)
+                m.Add(new(L.T("Перевести на русский", "Translate to English"), () => { MaybeTranslate(row, force: true); App.Invalidate(); }, icon: Th.Globe));
             if (isOwn)
             {
                 m.Add(MenuItem.Sep);
@@ -2099,7 +2162,7 @@ public sealed class WatchPage : IPage
         Gfx.Draw(au, tx, y, Th.Text);
         var wx = tx + au.W + 10;
         if (c.Pinned) { var pinLbl = L.T("закреплён", "pinned"); Gfx.Draw(pinLbl, wx, y + 1, 12, Th.Sub); wx += Gfx.Text(pinLbl, 12).W + 8; }
-        Gfx.Draw(c.When, wx, y + 1, 12, Th.Dim);
+        Gfx.Draw(L.When(c.When), wx, y + 1, 12, Th.Dim);
         if (isOwn && UI.Hover(rowR))
         {
             var delR = new R(x0 + w - 28, y - 2, 26, 26);
@@ -2107,8 +2170,22 @@ public sealed class WatchPage : IPage
                 App.Post(() => DeleteComment(row));
         }
         var ty = y + 22;
-        Sel.Text(UI.Id(_infoScroll, 20000 + i), c.Text, tx, ty, 14, Th.Text, 400, tw, row.Open ? 0 : 5, links: true, onLink: OnLink);
+        Sel.Text(UI.Id(_infoScroll, 20000 + i), shown, tx, ty, 14, Th.Text, 400, tw, row.Open ? 0 : 5, links: true, onLink: OnLink);
         ty += text.H;
+        if (hasTr)
+        {
+            var from = L.LangName(row.Tr!.From);
+            var note = showTr
+                ? (from.Length > 0 ? L.T("Переведено с ", "Translated from ") + from : L.T("Переведено", "Translated"))
+                : L.T("Оригинал", "Original");
+            var nt = Gfx.Text(note, 12, 400);
+            Gfx.Draw(nt, tx, ty + 4, Th.Dim);
+            var sw = Gfx.Text(showTr ? L.T("Показать оригинал", "Show original") : L.T("Показать перевод", "Show translation"), 12, 600);
+            var sr = new R(tx + nt.W + 10, ty + 4, sw.W, sw.H);
+            Gfx.Draw(sw, sr.X, sr.Y, UI.Hover(sr) ? Th.Text : Sel.LinkColor);
+            if (UI.Click(UI.Id(_infoScroll, 100000 + i), sr)) row.ShowOrig = !row.ShowOrig;
+            ty += 20;
+        }
         if (longText)
         {
             var more = Gfx.Text(row.Open ? L.T("Свернуть", "Show less") : L.T("Читать дальше", "Read more"), 13, 600);
@@ -3873,7 +3950,7 @@ public sealed class WatchPage : IPage
                 var rv = _related[k];
                 batch.Add((rv.Title, 13.5f, 600, textW, 2));
                 batch.Add((rv.Channel, 12, 400, textW, 1));
-                batch.Add((rv.Meta, 12, 400, textW, 1));
+                batch.Add((rv.MetaShown, 12, 400, textW, 1));
             }
             _relPrewarmed = _related.Count;
             Gfx.Prewarm(batch);
@@ -3901,7 +3978,7 @@ public sealed class WatchPage : IPage
             float tx = row.X + tw + 12, w = row.W - tw - 14;
             var t = Gfx.Draw(v.Title, tx, y, 13.5f, Th.Text, 600, w, 2);
             Gfx.Draw(v.Channel, tx, y + t.H + 4, 12, Th.Sub, 400, w);
-            Gfx.Draw(v.Meta, tx, y + t.H + 22, 12, Th.Sub, 400, w);
+            Gfx.Draw(v.MetaShown, tx, y + t.H + 22, 12, Th.Sub, 400, w);
             if (over) _hover.Over(v);
             if (UI.MiddleClick(row)) Shell.OpenVideoInNewTab(v);
             else if (UI.Click(id, row, playSfx: false)) OpenRelated(v);

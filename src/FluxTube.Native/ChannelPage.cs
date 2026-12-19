@@ -92,7 +92,7 @@ public sealed class ChannelPage(string channelId, string name) : IPage
         {
             var v = items[i];
             if (v.PlaylistId != null || (v.ChannelId != null && v.ChannelId != c.Id)) continue;
-            var meta = v.ChannelId == null && v.Channel.Length > 0 ? (v.Meta.Length > 0 ? v.Channel + " · " + v.Meta : v.Channel) : v.Meta;
+            var meta = v.ChannelId == null && v.Channel.Length > 0 ? (v.Meta.Length > 0 ? v.Channel + " · " + v.MetaShown : v.Channel) : v.MetaShown;
             items[i] = new VideoItem
             {
                 VideoId = v.VideoId, Title = v.Title, Channel = c.Title, ChannelId = c.Id, Duration = v.Duration, Meta = meta,
@@ -395,7 +395,7 @@ public sealed class ChannelPage(string channelId, string name) : IPage
         var glow = UI.Glow(id, card.Inset(-7, -7), 14, over);
         Cards.Thumb(new R(x0, y, tw, th), v, true, 12, behind: UI.GlowOn(Th.Bg, glow));
         var t = Gfx.Draw(v.Title, x0 + tw + 22, y + 4, 18, Th.Text, 600, w - tw - 40, 2);
-        Gfx.Draw(v.Meta, x0 + tw + 22, y + 12 + t.H, 13, Th.Sub, 400, w - tw - 40);
+        Gfx.Draw(v.MetaShown, x0 + tw + 22, y + 12 + t.H, 13, Th.Sub, 400, w - tw - 40);
         if (over) _hover.Over(v);
         if (UI.Click(id, card)) App.Post(() => Shell.OpenVideo(v, "channel:" + channelId));
         return y + th + 30;
@@ -474,7 +474,7 @@ public sealed class ChannelPage(string channelId, string name) : IPage
                 var glow = UI.Glow(id, card.Inset(-6, -6), 14, UI.Hover(card));
                 Cards.ThumbUrl(new R(card.X, ry, cardW, thumbH), $"https://i.ytimg.com/vi/{v.VideoId}/oar2.jpg", 12, UI.GlowOn(Th.Bg, glow));
                 var t = Gfx.Draw(v.Title, card.X, ry + thumbH + 8, 13.5f, Th.Text, 600, cardW, 2);
-                Gfx.Draw(v.Meta, card.X, ry + thumbH + 10 + t.H, 12, Th.Sub, 400, cardW);
+                Gfx.Draw(v.MetaShown, card.X, ry + thumbH + 10 + t.H, 12, Th.Sub, 400, cardW);
                 if (UI.Click(id, card))
                 {
                     var list = g.Items.Where(x => x.IsShort).Select(x => new VideoItem { VideoId = x.VideoId, IsShort = true, Title = x.Title, Channel = Name, ChannelId = channelId, AvatarUrl = _info?.Avatar, Meta = "" }).ToList();

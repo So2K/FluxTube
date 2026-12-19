@@ -1188,7 +1188,7 @@ public sealed class ShortsPage : IPage
                 Cards.Avatar(view.X, cy + 2, 30, c.Avatar, c.Author.TrimStart('@'));
                 float tx = view.X + 40;
                 var au = Gfx.Draw(c.Author, tx, cy, 12.5f, Th.Text, 600, tw - 60);
-                Gfx.Draw(c.When, tx + au.W + 8, cy + 1, 11.5f, Th.Dim, 400, MathF.Max(20, tw - au.W - 8));
+                Gfx.Draw(L.When(c.When), tx + au.W + 8, cy + 1, 11.5f, Th.Dim, 400, MathF.Max(20, tw - au.W - 8));
                 Gfx.Draw(tr, tx, cy + 19, Gfx.Mix(Th.Text, Th.Sub, 0.1f));
                 string sLikeTxt = c.LikeState == 1 ? (!string.IsNullOrEmpty(c.LikesLiked) ? c.LikesLiked : (int.TryParse(c.Likes.Trim(), out int sn) ? (sn + 1).ToString() : (string.IsNullOrWhiteSpace(c.Likes) ? "1" : c.Likes))) : c.Likes;
                 var sLikeTr = Gfx.Text(sLikeTxt, 11.5f, c.LikeState == 1 ? 600 : 400);

@@ -288,7 +288,7 @@ public sealed class HistoryPage : IPage
                 var glow = UI.Glow(id, card.Inset(-5, -5), 12, UI.Hover(card));
                 Cards.ThumbUrl(new R(cx, y, cardW, cardH), $"https://i.ytimg.com/vi/{v.VideoId}/oar2.jpg", 10, UI.GlowOn(Th.Bg, glow));
                 var t = Gfx.Draw(v.Title, cx, y + cardH + 6, 12.5f, Th.Text, 600, cardW, 2);
-                Gfx.Draw(v.Meta, cx, y + cardH + 8 + t.H, 11.5f, Th.Sub, 400, cardW);
+                Gfx.Draw(v.MetaShown, cx, y + cardH + 8 + t.H, 11.5f, Th.Sub, 400, cardW);
                 if (UI.Click(id, card))
                 {
                     var list = d.Shorts.ToList();

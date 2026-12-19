@@ -75,7 +75,7 @@ public sealed class TimelinePage(bool seen, bool embedded = false) : IPage
                     if (terms.Length > 0 && !SimdSearch.MatchesTerms(s.Video.Title, s.Video.Channel, srcLabel, 0, qMask, terms))
                         continue;
                     if (progress.TryGetValue(s.Video.VideoId, out var p)) s.Video.Progress = p;
-                    Add(s.At, s.Video, $"{srcLabel} · {s.Video.Meta}".TrimEnd(' ', '·'), 0, s.Source);
+                    Add(s.At, s.Video, $"{srcLabel} · {s.Video.MetaShown}".TrimEnd(' ', '·'), 0, s.Source);
                 }
             }
             else
