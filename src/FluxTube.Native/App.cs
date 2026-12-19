@@ -116,6 +116,7 @@ public static unsafe class App
     public static readonly long LaunchTimestamp = Stopwatch.GetTimestamp();
     public static double StartupFirstFrameMs { get; private set; }
     private static bool _firstFrameLogged;
+    private static long _sessionStartMs;
 
     [STAThread]
     private static int Main(string[] args)
@@ -128,6 +129,10 @@ public static unsafe class App
             if (ev.ExceptionObject is Exception ex) Paths.LogFatal($"AppDomain(terminating={ev.IsTerminating})", ex);
             else Paths.Log($"[FATAL][AppDomain] terminating={ev.IsTerminating} obj={ev.ExceptionObject}");
         };
+        _sessionStartMs = Environment.TickCount64;
+        // An exit with no "process exit" line in the log was a native crash or an outside kill, not a normal close
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            Paths.Log($"[DIAG][Session] process exit code={Environment.ExitCode} after {Environment.TickCount64 - _sessionStartMs} ms");
         TaskScheduler.UnobservedTaskException += (_, ev) =>
         {
             Paths.LogError("UnobservedTask", "background task faulted", ev.Exception);
@@ -1223,6 +1228,8 @@ public static unsafe class App
                     Invalidate();
                     break;
                 case W.WM_CLOSE:
+                    // who closed the window: a 2-second-old instance vanished twice with no crash report (2026-12-20)
+                    Paths.Log($"[DIAG][Session] WM_CLOSE received after {Environment.TickCount64 - _sessionStartMs} ms, foreground={W.GetForegroundWindow() == h}");
                     Shell.Shutdown();
                     break;
                 case W.WM_DESTROY:
