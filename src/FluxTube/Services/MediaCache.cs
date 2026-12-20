@@ -20,6 +20,7 @@ public sealed class CachedStream
     internal long LastUseTick = Environment.TickCount64;
     internal volatile bool Dirty;
     internal int Users; // connections reading or writing right now
+    internal int ServeSeq; // bumped by every new player connection: an older one that fails has been left behind by a seek
 
     public long Bytes { get { lock (_lock) return _ranges.Sum(r => r.To - r.From); } }
     public bool Complete { get { lock (_lock) return Length > 0 && _ranges.Count == 1 && _ranges[0].From == 0 && _ranges[0].To >= Length; } }

@@ -827,7 +827,10 @@ public sealed class MpvPlayer : IDisposable
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
-        if (TakeExactStart() && startSeconds > 0.3) opts.Add("hr-seek=yes");
+        // Every mid-video start is exact (resume point, reload after a stall, preview -> full link): with the global
+        // hr-seek=no the picture began on the keyframe before the start and the sound waited for the start itself.
+        TakeExactStart();
+        if (startSeconds > 0.3) opts.Add("hr-seek=yes");
         if (_attachedSubVideoId == videoId && !string.IsNullOrEmpty(_attachedSubFile))
         {
             Set("sub-visibility", "yes");
@@ -923,7 +926,8 @@ public sealed class MpvPlayer : IDisposable
         // Never force start=0 on LIVE HLS streams — let mpv join at the real-time live edge!
         if (!s.IsLive)
             opts.Add("start=" + (startSeconds > 0.3 ? startSeconds.ToString("0.00", CultureInfo.InvariantCulture) : "0"));
-        if (TakeExactStart() && !s.IsLive && startSeconds > 0.3) opts.Add("hr-seek=yes");
+        TakeExactStart(); // see Load: every mid-video start is exact now, the flag only has to be consumed
+        if (!s.IsLive && startSeconds > 0.3) opts.Add("hr-seek=yes");
         if (s.Audio != null) opts.Add("audio-file=" + Escaped(s.Audio));
         if (_attachedSubVideoId == s.VideoId && !string.IsNullOrEmpty(_attachedSubFile))
         {

@@ -1087,8 +1087,10 @@ public static unsafe class App
                     {
                         if (wheelAct == "volume")
                         {
-                            int curVol = MpvPlayer.Instance.Muted ? 0 : (int)Math.Round(MpvPlayer.Instance.Volume);
-                            Shell.SetMusicVolume(curVol + (delta > 0 ? 5 : -5));
+                            // muted counts from the real level: scrolling up to unmute used to set 5% and save it
+                            int curVol = (int)Math.Round(MpvPlayer.Instance.Volume);
+                            if (MpvPlayer.Instance.Muted && delta > 0) Shell.SetMusicVolume(curVol);
+                            else Shell.SetMusicVolume(curVol + (delta > 0 ? 5 : -5));
                         }
                         else if (wheelAct == "speed")
                             Shell.AdjustMainSpeed(delta);

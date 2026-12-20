@@ -68,7 +68,7 @@ public static class Shell
     private static long _videoHiddenSince;
 
     /// <summary>Sets mpv mute programmatically with generation-guarded suppression so async libmpv events NEVER poison _userMuted.</summary>
-    private static void SetProgrammaticMute(bool mute, bool holdUntilFileLoaded = false)
+    internal static void SetProgrammaticMute(bool mute, bool holdUntilFileLoaded = false)
     {
         int gen = ++_handoffMuteGen;
         _handoffMute = true;
@@ -1940,10 +1940,10 @@ public static class Shell
 
         int reqGen = ++_playReqGen;
         VideoReady = false;
-        void StartNow()
+        bool StartNow()
         {
-            if (reqGen != _playReqGen || !P.IsReady) return;
-            if (tab != null && (_tab < 0 || _tab >= _tabs.Count || _tabs[_tab].Key != tab.Key)) return;
+            if (reqGen != _playReqGen || !P.IsReady) return false;
+            if (tab != null && (_tab < 0 || _tab >= _tabs.Count || _tabs[_tab].Key != tab.Key)) return false;
             _mainTabKey = tab?.Key;
             if (Pip.Active && forceReplacePip) Pip.UpdatePinned(v.VideoId, tab?.Key);
             _pendingBgHandoff = fromBackground ? playKey : null;
@@ -1973,6 +1973,7 @@ public static class Shell
             _videoHiddenSince = 0;
             if (!AppSettings.Current.AudioOnlyMode || Pip.Active || (v.IsShort && source == "shorts")) { _pendingVideoRestore = false; P.SetVideoEnabled(true); }
             T.Play(v, source, exactStart, startPaused);
+            return true;
         }
 
         var outKey = _outgoingBgKey;
@@ -1993,7 +1994,9 @@ public static class Shell
                     if (reqGen != _playReqGen) return;
                     SetProgrammaticMute(true, holdUntilFileLoaded: true);
                     P.SetPause(true);
-                    StartNow();
+                    // The user moved on within the wait: nothing will load, so nothing would ever release the hold.
+                    // The player stayed muted and every later press of M was ignored for the remembered mute.
+                    if (!StartNow()) SetProgrammaticMute(App.Mute || _userMuted);
                 });
             });
         }

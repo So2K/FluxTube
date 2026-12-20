@@ -1579,6 +1579,7 @@ public sealed class StreamProxy
         var net = client.GetStream();
         using var cts = new CancellationTokenSource();
         CachedStream? user = null;
+        int mySeq = 0;
         bool isProbe = false;
         var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
@@ -1615,7 +1616,7 @@ public sealed class StreamProxy
             if (method == "HEAD") return;
 
             var cache = e.Cache;
-            if (cache != null) { Interlocked.Increment(ref cache.Users); user = cache; }
+            if (cache != null) { Interlocked.Increment(ref cache.Users); user = cache; mySeq = isProbe ? -1 : Interlocked.Increment(ref cache.ServeSeq); }
             // a cached file that does not begin like a media file would make the player say "unrecognized file format"
             if (start == 0 && cache != null && cache.Covered(0) >= 16)
             {
@@ -1767,7 +1768,11 @@ public sealed class StreamProxy
         {
             Paths.LogError("Proxy", $"request failed ({(user != null ? $"{user.VideoId}.{user.Itag}" : "untracked")}): {ex.Message}");
             // Notify PlaybackTracker if a non-external YouTube stream died mid-playback (prevents frozen/black video while --audio-file continues!)
-            if (user != null && !isProbe)
+            // A connection mpv already replaced (seek, sponsor skip) is not the stream dying: reporting it reloaded the
+            // video right after the jump.
+            bool orphaned = user != null && Volatile.Read(ref user.ServeSeq) != mySeq;
+            if (orphaned) Paths.Log($"proxy {user!.VideoId}.{user.Itag}: an old connection failed after a newer one opened, not reloading");
+            if (user != null && !isProbe && !orphaned)
             {
                 var dot = user.VideoId.Length == 11 ? 11 : -1;
                 if (dot == 11 && user.Itag != LosslessResolver.LosslessItag)

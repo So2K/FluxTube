@@ -313,7 +313,9 @@ public static class Storyboard
         if (spec == null)
         {
             // nobody asked YouTube for this video's player data yet (it came from the disk cache): ask now and re-request preview once ready!
-            if (!QuickStream.SpecKnown(videoId))
+            // a failed ask waits a minute; re-asking meanwhile completed at once and re-requested in a tight loop
+            if (QuickStream.SpecRetryPending(videoId)) { }
+            else if (!QuickStream.SpecKnown(videoId))
                 _ = QuickStream.EnsureSpecAsync(videoId).ContinueWith(_ => App.Post(() =>
                 {
                     if (MpvPlayer.Instance.CurrentVideoId == videoId && _lastSeconds >= 0)

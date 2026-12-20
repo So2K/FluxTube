@@ -1374,7 +1374,8 @@ public sealed class WatchPage : IPage
         SharePanel.Close();
         _commentEdit?.Hide();
         _chatEdit?.Hide();
-        if (_comments.Count > 120) _comments.RemoveRange(120, _comments.Count - 120);
+        // The list is kept whole: cutting it to 120 left the continuation token after the last loaded page, so on the
+        // way back comments 121..N were gone for good (scrolling went on from page N+1).
     }
 
     private void SubmitChatMessage()
@@ -1581,6 +1582,7 @@ public sealed class WatchPage : IPage
         _comments.Clear();
         _commentTok = null;
         _commentCount = null;
+        _sortTitle = null; // the reload is in the default order: the pill kept saying "Newest" over a Top list
         _createCommentParams = null;
         _commentsStarted = _commentsLoading = _commentsOff = false;
         _scMarkerComments = _scMarkerDurSec = _scPushedComments = _scPushedDurSec = -1;

@@ -1252,6 +1252,11 @@ public static class QuickStream
         _diskLinks.TryRemove(videoId, out _);
         _specs.TryRemove(videoId, out _);
         _extras.TryRemove(videoId, out _);
+        // The cached player answers hold the same googlevideo links (40 min): a link refresh after a 403 or a stall
+        // got the dead link back from here, and fell through to yt-dlp every time.
+        var suffix = ":" + videoId;
+        foreach (var k in _apiCache.Keys)
+            if (k.EndsWith(suffix, StringComparison.Ordinal)) _apiCache.TryRemove(k, out _);
     }
 
     // the player response also carries the seek-bar frame previews ("storyboards")
@@ -1276,6 +1281,7 @@ public static class QuickStream
             try
             {
                 string? spec = null;
+                bool answeredOk = false; // a real answer without a storyboard means "no previews"; anything else may be a hiccup
                 if (!IsVisionBlocked && !IsNetBackedOff)
                 {
                     var visitor = await VisitorAsync();
@@ -1284,7 +1290,7 @@ public static class QuickStream
                         var n = await PlayerAsync(Vision, id, visitor);
                         if (n != null)
                         {
-                            if (n.S("playabilityStatus", "status") == "OK") { Remember(Vision, id, n); RememberQualities(id, n); RememberLoudness(id, n); }
+                            if (n.S("playabilityStatus", "status") == "OK") { answeredOk = true; Remember(Vision, id, n); RememberQualities(id, n); RememberLoudness(id, n); }
                             spec = n.S("storyboards", "playerStoryboardSpecRenderer", "spec")
                                 ?? n.S("storyboards", "playerLiveStoryboardSpecRenderer", "spec");
                         }
@@ -1298,10 +1304,17 @@ public static class QuickStream
                     _specs[id] = spec;
                     _specFailUntil.TryRemove(id, out _);
                 }
-                else
+                else if (answeredOk)
                 {
                     TrimCache(_specs, 180);
                     _specs[id] = "";
+                }
+                else
+                {
+                    // No answer (back-off window, Vision blocked, the InnerTube fallback swallowed a timeout): this used
+                    // to be stored as "no previews" and the seek bar stayed empty for the whole session. Ask again later.
+                    TrimCache(_specFailUntil, 180);
+                    _specFailUntil[id] = Environment.TickCount64 + 60_000;
                 }
             }
             catch (OperationCanceledException)
@@ -1322,6 +1335,8 @@ public static class QuickStream
 
     /// <summary>Known to have no previews (asked and answered), as opposed to not asked yet.</summary>
     public static bool SpecKnown(string videoId) => _specs.ContainsKey(videoId);
+    /// <summary>The last attempt failed and the next one waits: asking now returns at once with nothing.</summary>
+    public static bool SpecRetryPending(string videoId) => _specFailUntil.TryGetValue(videoId, out var until) && Environment.TickCount64 < until;
 
     /// <summary>
     /// The user clicked: NEVER waits behind Gate or UrgentGate, cancels competing background prefills immediately,

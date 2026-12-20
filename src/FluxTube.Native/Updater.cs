@@ -21,7 +21,7 @@ namespace FluxTube;
 /// </summary>
 public static class Updater
 {
-    public const string CurrentVersion = "9.6.5";
+    public const string CurrentVersion = "9.6.6";
     public const string Repo = "So2K/FluxTube";
 
     private static HttpClient _http = MakeClient(allowRedirect: true);
@@ -222,6 +222,14 @@ public static class Updater
                 int errCode = 0;
                 try { info = await FetchViaWebAsync(cts.Token); }
                 catch (Exception ex) { Paths.Log("updater web check: " + ex.Message); }
+
+                // The tag redirect worked but the asset page failed (429/5xx) or no longer matched: the version is known,
+                // the links are not. That reported "up to date" while a newer release was out: ask the API instead.
+                if (info != null && info.SetupUrl == null && info.PortableUrl == null && IsNewer(info.Version, CurrentVersion))
+                {
+                    Paths.Log($"updater: {info.Version} is out but its asset page gave no links, asking the API");
+                    info = null;
+                }
 
                 if (info == null)
                 {

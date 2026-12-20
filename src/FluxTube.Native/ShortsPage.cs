@@ -351,6 +351,9 @@ public sealed class ShortsPage : IPage
     private void PlayCurrent()
     {
         if (Cur is not { } v) return;
+        // A late ad check or feed page (seconds after the swipe) must not take the player over once the user left
+        // Shorts: it closed PiP and replaced the video being watched with the next Short.
+        if (Shell.Current != this) return;
         if (Pip.Active) Pip.Exit();
         if (PlaybackTracker.Instance.Current?.VideoId != v.VideoId || !MpvPlayer.Instance.HasMedia)
         {
@@ -770,7 +773,7 @@ public sealed class ShortsPage : IPage
         var likeLbl = v.Meta.Length > 0 ? v.Meta : L.T("Лайк", "Like");
         var disLbl = _dislikes.TryGetValue(v.VideoId, out var dlCnt) && dlCnt.Length > 0 ? dlCnt : L.T("Не нрав.", "Dislike");
         var commLbl = _commentsFor == v.VideoId && _commentCount is { Length: > 0 } cc0 ? cc0
-                    : (_commCounts.TryGetValue(v.VideoId, out var cc1) ? cc1 : L.T("Комм.", "Chat"));
+                    : (_commCounts.TryGetValue(v.VideoId, out var cc1) ? cc1 : L.T("Комм.", "Comments"));
 
         if (RailCircleButton(UI.Id("shorts:rlike"), rcx, ry, Th.Like, likeLbl, mine == "LIKE", playSfx: false)) Rate(v, true);
         ry += itemStep;
@@ -889,7 +892,7 @@ public sealed class ShortsPage : IPage
         if (UI.IconButton(UI.Id("shorts:hidepanel"), hideBtn, Th.ChevronRight, 11, Th.Sub)) TogglePanel();
 
         var badge = (_feed ? $"Shorts #{_i + 1}" : $"{_i + 1} / {_items.Count}")
-            + (ShortsAdBlocker.BlockedSessionCount > 0 ? $" · -{ShortsAdBlocker.BlockedSessionCount} ad" : "");
+            + (ShortsAdBlocker.BlockedSessionCount > 0 ? $" · " + L.T($"-{ShortsAdBlocker.BlockedSessionCount} рекл.", $"-{ShortsAdBlocker.BlockedSessionCount} ads") : "");
         var br = Gfx.Text(badge, 11.5f, 600);
         var badgeR = new R(hideBtn.X - 6 - br.W - 14, y + 8, br.W + 14, 24);
         Gfx.Fill(badgeR, Th.A(0.08f), 12);
@@ -1005,7 +1008,7 @@ public sealed class ShortsPage : IPage
         // 3. QUICK ACTIONS GRID: 4 crisp tiles
         float tileGap = 8, tileW = (w - tileGap * 3) / 4, tileH = 48;
         ActionTile(new R(x, y, tileW, tileH), UI.Id("shorts:dl"), Th.Download, L.T("Скачать", "Save"), () => Cards.Download(v, null));
-        ActionTile(new R(x + (tileW + tileGap), y, tileW, tileH), UI.Id("shorts:commt"), Th.Comment, L.T("Комм.", "Chat"), ToggleComments);
+        ActionTile(new R(x + (tileW + tileGap), y, tileW, tileH), UI.Id("shorts:commt"), Th.Comment, L.T("Комм.", "Comments"), ToggleComments);
         ActionTile(new R(x + (tileW + tileGap) * 2, y, tileW, tileH), UI.Id("shorts:open"), Th.Expand, L.T("Плеер", "Player"), () =>
         {
             var vv = v;

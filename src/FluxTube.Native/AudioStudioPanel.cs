@@ -41,6 +41,17 @@ public static class AudioStudioPanel
     private static double _scratchPos;
     private static long _lastScratchCmdMs;
     private static bool _scratchWasPlaying;
+    // Mute state before the RAM-buffer scratch muted mpv. The restore used to read mpv.Muted after the mute, so it
+    // wrote "yes" back: the sound never returned, and the mute event was taken as the user's own (every next video muted).
+    private static bool _scratchMutedBefore;
+
+    private static void ScratchMute()
+    {
+        _scratchMutedBefore = MpvPlayer.Instance.Muted;
+        Shell.SetProgrammaticMute(true);
+    }
+
+    private static void ScratchUnmute() => Shell.SetProgrammaticMute(_scratchMutedBefore);
 
     // SL-1200 Vinyl Brake & Backspin smooth speed ramp
     private static int _brakeState; // 0 = off, 1 = braking down, 2 = braked (paused), 3 = spinning back up, 4 = backspin zip
@@ -314,7 +325,7 @@ public static class AudioStudioPanel
             if (!VinylEngine.Active && !_backspinJumped)
             {
                 if (VinylEngine.BeginScratch(-3.8f))
-                    mpv.Command("set", "mute", "yes");
+                    ScratchMute();
             }
             if (VinylEngine.Active)
             {
@@ -333,7 +344,7 @@ public static class AudioStudioPanel
                 double deltaSec = VinylEngine.EndScratch();
                 double backTo = Math.Max(0, mpv.TimePos + (deltaSec < -0.15 ? deltaSec : -1.5));
                 mpv.Command("seek", backTo.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
-                mpv.Command("set", "mute", mpv.Muted ? "yes" : "no");
+                ScratchUnmute();
                 mpv.SetSpeed(_brakeTargetSpeed);
                 mpv.Command("set", "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
             }
@@ -371,7 +382,7 @@ public static class AudioStudioPanel
                     double target = Math.Max(0, _scratchPos + deltaSec);
                     mpv.Command("seek", target.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
                 }
-                mpv.Command("set", "mute", mpv.Muted ? "yes" : "no");
+                ScratchUnmute();
             }
             mpv.SetSpeed(_scratchBaseSpeed);
             mpv.Command("set", "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
@@ -1150,7 +1161,7 @@ public static class AudioStudioPanel
             // Zero-latency Reaper/Serato RAM-buffer scratch (forward AND true reverse, ZERO mpv seek stutters!)
             if (VinylEngine.BeginScratch(0f))
             {
-                mpv.Command("set", "mute", "yes");
+                ScratchMute();
             }
             else
             {
