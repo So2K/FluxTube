@@ -809,8 +809,11 @@ public sealed class PlaybackTracker
                     if (CurrentSource == "shorts" && dur > 2 && dest >= dur - 1.2) dest = 0.0;
                     else if (dur > 2 && dest >= dur - 0.4) dest = Math.Max(0, dur - 0.3);
                     _lastPos = dest;
-                    // Exact HR-seek (with hr-seek-framedrop=yes) keeps video & audio locked in sync on sponsor skips
-                    _p.SeekAbsolute(dest);
+                    // Exact seek. A keyframe seek (the global hr-seek=no) put the picture on the keyframe before the end of
+                    // the segment, up to a whole GOP early, while mpv held the sound back until the real target: the last
+                    // seconds of the ad played in silence (measured 2.4 s on a 4 s GOP). Exact starts both at the end.
+                    _p.SeekExact(dest);
+                    Paths.Log($"sponsorblock: skip {s.Category ?? "sponsor"} {t:F1}s -> {dest:F1}s");
                     _p.Command("script-message-to", "fluxosc", "flux-skipped",
                         s.Start.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
                         s.Category ?? "sponsor");
@@ -830,7 +833,7 @@ public sealed class PlaybackTracker
                 _skipped.Add(i); // keep marked as skipped so OnTime never re-skips it
         }
         _lastPos = Math.Max(0, startSeconds);
-        _p.SeekAbsolute(_lastPos);
+        _p.SeekExact(_lastPos); // exact for the same reason as the skip: no silent run-in before the segment
     }
 
     /// <summary>When the user manually clicks/scrubs directly into a SponsorBlock ad segment, let them watch it without auto-skipping.</summary>
