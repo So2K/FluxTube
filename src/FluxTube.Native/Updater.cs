@@ -21,7 +21,7 @@ namespace FluxTube;
 /// </summary>
 public static class Updater
 {
-    public const string CurrentVersion = "9.6.6";
+    public const string CurrentVersion = "9.6.7";
     public const string Repo = "So2K/FluxTube";
 
     private static HttpClient _http = MakeClient(allowRedirect: true);
@@ -202,11 +202,18 @@ public static class Updater
         // Start silent periodic background check every 2 hours (rate-limit-free web redirect!)
         if (_periodicTimer == null && !App.Test)
         {
-            var t = new Timer(_ => { if (!_checking && !_downloading && !HasUpdate) Check(manual: false); }, null, TimeSpan.FromHours(2), TimeSpan.FromHours(2));
+            // on the UI thread like every other check: from the timer thread two checks could start at once
+            var t = new Timer(_ => App.Post(() => { if (!_checking && !_downloading && !HasUpdate) Check(manual: false); }), null, TimeSpan.FromHours(2), TimeSpan.FromHours(2));
             if (Interlocked.CompareExchange(ref _periodicTimer, t, null) != null) t.Dispose();
         }
 
-        if (_checking || _downloading) return;
+        if (_checking || _downloading)
+        {
+            // a press during the startup or timer check used to do nothing visible at all
+            if (manual) Shell.Toast(_downloading ? L.T("Обновление уже скачивается", "The update is already downloading")
+                                                 : L.T("Проверка обновлений уже идёт", "Already checking for updates"), null, 2000);
+            return;
+        }
         _checking = true;
         if (manual) StatusText = L.T("Проверяю обновления…", "Checking for updates…");
         App.WakeUi();

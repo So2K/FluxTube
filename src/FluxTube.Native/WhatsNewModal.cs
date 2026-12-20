@@ -17,6 +17,21 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Звук не пропадает при сбоях сети",
+            "Если поток звука обрывается, а картинка идёт дальше, плеер сам перезапускает звук с того же места. Озвучка (дубляж) теперь получает новую ссылку, когда старая устаревает, а не замолкает до конца видео.",
+            "Sound survives network hiccups",
+            "When the sound stream breaks while the picture goes on, the player restarts it at the same spot. A dubbed track now gets a fresh link when the old one expires instead of going silent for the rest of the video."),
+        new(
+            "Надёжнее загрузка и пропуск рекламы",
+            "Список рекламных вставок запрашивается до трёх раз, а не один. Видео не стоит минутами, если ссылка на продолжение так и не пришла. Без Python ссылки обновляются через yt-dlp. При включённом обходе блокировок ссылки идут через тот же тип адреса (IPv4 или IPv6), к которому они привязаны.",
+            "Sturdier loading and ad skipping",
+            "The sponsor segment list is requested up to three times, not once. A video no longer hangs for minutes when the link for the rest never comes. Without Python, links are refreshed through yt-dlp. With the bypass on, links go out over the address family they are bound to."),
+        new(
+            "Мелочи",
+            "Прыжок клавишами J, L, Home или цифрами прямо в рекламу больше не выкидывает из неё. Громкость в Shorts в той же шкале, что и в плеере. После смены языка интерфейса кнопки перевода комментариев правильные. Монопольный режим WASAPI сам уступает, если устройство занято.",
+            "Small things",
+            "A jump into an ad with J, L, Home or a number key no longer gets skipped out of it. Shorts volume uses the same scale as the player. Comment translate buttons are right after changing the UI language. Exclusive WASAPI steps back when the device is busy."),
+        new(
             "Звук с первой секунды",
             "Видео, которое продолжается с места, где ты остановился, больше не начинается с пары секунд без звука. То же после перезагрузки потока при сбое сети.",
             "Sound from the first second",
