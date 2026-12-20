@@ -17,6 +17,21 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Звук с первой секунды",
+            "Видео, которое продолжается с места, где ты остановился, больше не начинается с пары секунд без звука. То же после перезагрузки потока при сбое сети.",
+            "Sound from the first second",
+            "A video that resumes where you stopped no longer starts with a couple of seconds of silence. The same after a stream reload on a network hiccup."),
+        new(
+            "Mute больше не залипает",
+            "Скретч и бэкспин пластинки в Audio Studio оставляли звук выключенным, и следующие видео тоже открывались без звука. Быстрое переключение вкладок тоже могло оставить плеер заглушённым. Исправлено.",
+            "Mute no longer sticks",
+            "A vinyl scratch or backspin in Audio Studio left the sound off, and the next videos opened muted too. A quick tab switch could also leave the player muted. Fixed."),
+        new(
+            "Мелкие исправления",
+            "Shorts больше не перехватывает плеер, если ты уже ушёл из Shorts. Комментарии не теряются после возврата на видео. Метка сортировки верна после F5. Проверка обновлений не говорит «последняя версия», когда вышла новая. Колесо мыши над музыкой при выключенном звуке не сбрасывает громкость до 5%. Устаревшие ссылки на видео обновляются быстрее.",
+            "Small fixes",
+            "Shorts no longer takes over the player after you have left Shorts. Comments are not lost when you come back to a video. The sort label is right after F5. The update check no longer says up to date when a new version is out. The wheel over music while muted no longer drops the volume to 5%. Expired video links are refreshed faster."),
+        new(
             "Звук после пропуска рекламы",
             "После пропуска рекламной вставки звук больше не пропадает на пару секунд, и хвост рекламы не показывается. То же исправлено для кнопок ±10 секунд, клавиш J, L, Home и цифр, таймкодов в комментариях и полосы в мини-плеере.",
             "Sound after an ad skip",
@@ -188,10 +203,14 @@ public static class WhatsNewModal
         Gfx.Fill(new R(x, y, innerW, 1), Th.Line);
         y += 16;
 
-        // Release notes list
+        // Release notes list. The card is capped at the window height and nothing clips the text: notes that do not fit
+        // above the button ran over it and below the card (a click there counted as outside and closed the modal).
+        // The newest notes come first, so the older ones are the ones left out.
+        float notesBottom = card.Bottom - 56 - 12;
         for (int i = 0; i < measured.Length; i++)
         {
             var (tr, dr) = measured[i];
+            if (y + tr.H + 3f + dr.H > notesBottom) break;
             Gfx.Circle(x + 5, y + 8, 3.5f, Th.Brand);
             Gfx.Draw(tr, x + 18, y, Th.Text);
             y += tr.H + 3f;
