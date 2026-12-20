@@ -597,7 +597,8 @@ public sealed class MpvPlayer : IDisposable
             _lastAppliedAf = af;
             Set("af", af);
         }
-        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && (!s.StableVolume || bypassStable);
+        bool wantEx = s.AudioWasapiExclusive && !s.AudioFxEnabled && !s.PlayerAudio8D && (!s.StableVolume || bypassStable)
+                      && Environment.TickCount64 >= Volatile.Read(ref _exclusiveRefusedUntil);
         if (wantEx != WasapiExclusiveActive)
         {
             WasapiExclusiveActive = wantEx;
@@ -815,7 +816,7 @@ public sealed class MpvPlayer : IDisposable
         AudioCodec = ""; AudioSampleFormat = ""; AudioSampleRate = 0; AudioBitrateKbps = 0;
         _contentLoudnessDb = ResolveLoadLoudnessDb(videoId);
         _losslessAudioUrl = null;
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1; _awLastGoodAid = null; _acLastApts = _acLastTpos = -1;
         SyncVolumeGain(force: true);
         bool directRemote = (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
             || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
@@ -904,7 +905,7 @@ public sealed class MpvPlayer : IDisposable
         // louder than the same video through the fast path, with Opus overs driven into the Windows limiter.
         _contentLoudnessDb = s.LoudnessDb ?? ResolveLoadLoudnessDb(s.VideoId);
         _losslessAudioUrl = null;
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1; _awLastGoodAid = null; _acLastApts = _acLastTpos = -1;
         SyncVolumeGain(force: true);
         // Direct HLS manifests & /dvr/ manifests fetch remote segments directly in mpv, so pass effective proxy & User-Agent when needed
         bool directRemote = (s.Video.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !s.Video.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase))
@@ -1015,7 +1016,7 @@ public sealed class MpvPlayer : IDisposable
         _losslessAudioUrl = null;
         Volatile.Write(ref _videoWidth, 0);
         ClearLiveFrameSample();
-        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1;
+        HasLosslessTrack = false; LosslessSearching = false; LosslessDownloadPercent = -1; LosslessTimingDiff = false; LosslessSourceLabel = null; ExpectedLosslessBitrateKbps = 0; _losslessAid = -1; _awLastGoodAid = null; _acLastApts = _acLastTpos = -1;
         TimePos = 0; Duration = 0; _lastTimePosted = double.NaN;
     }
 
@@ -2226,6 +2227,8 @@ public sealed class MpvPlayer : IDisposable
                 Paths.Log($"audio watchdog: sound is back at {TimePos:F1}s after {(now - _awLostSince) / 1000.0:F1}s ({_awFixes} attempt(s))");
             _awLostSince = 0;
             _awFixes = 0;
+            if (PropStr(ctx, "aid") is { Length: > 0 } goodAid && goodAid != "no") _awLastGoodAid = goodAid;
+            CheckAudioClockStuck(ctx, now);
             return;
         }
         if (PropStr(ctx, "aid") != "no") { _awLostSince = 0; return; }
@@ -2238,7 +2241,54 @@ public sealed class MpvPlayer : IDisposable
         if (now - _awLastFixAt < (_awFixes < 10 ? 2000 : 10_000)) return;
         _awLastFixAt = now;
         _awFixes++;
-        Set("aid", "auto");
+        // Exclusive mode cannot open a device another player (a background tab, another program) already uses: the
+        // retries went on forever in silence. After three, fall back to shared mode for five minutes.
+        if (_awFixes == 3 && WasapiExclusiveActive)
+        {
+            Volatile.Write(ref _exclusiveRefusedUntil, now + 5 * 60_000);
+            WasapiExclusiveActive = false;
+            Set("audio-format", "float");
+            Set("audio-exclusive", "no");
+            SyncVolumeGain(force: true); // exclusive runs at 0 dB gain: without this, shared mode came back without normalisation (loud jump)
+            Paths.Log("audio watchdog: exclusive WASAPI open keeps failing (device in use) -> shared mode for 5 min");
+        }
+        // Back to the track that was playing: "auto" could pick the original YouTube track over the attached FLAC, and
+        // the HiFi badge and the A/B toggle then disagreed with what was heard.
+        var aid = _awLastGoodAid is { } last && last != "1" && HasLosslessTrack ? last : "auto";
+        Set("aid", aid);
+    }
+
+    private string? _awLastGoodAid;
+    private long _exclusiveRefusedUntil;
+    private double _acLastApts = -1, _acLastTpos = -1;
+    private long _acStuckSince, _acLastFixAt;
+
+    /// <summary>
+    /// The output is open and a track is selected, yet the separate audio stream stopped delivering (its connection
+    /// died after a seek while the picture's did not): video-sync falls back to the video clock and the picture plays on
+    /// in silence. Seen as audio-pts standing still while time-pos runs. An exact seek to the current position makes
+    /// mpv re-open both streams there.
+    /// </summary>
+    private void CheckAudioClockStuck(IntPtr ctx, long now)
+    {
+        if (IsLiveStream || Speed <= 0.01) { _acStuckSince = 0; return; }
+        double apts = double.TryParse(PropStr(ctx, "audio-pts"), NumberStyles.Float, CultureInfo.InvariantCulture, out var a) ? a : -1;
+        double tpos = TimePos;
+        bool audioStill = apts >= 0 && _acLastApts >= 0 && Math.Abs(apts - _acLastApts) < 0.05;
+        bool videoRuns = _acLastTpos >= 0 && tpos - _acLastTpos > 0.5;
+        _acLastApts = apts;
+        _acLastTpos = tpos;
+        if (!(audioStill && videoRuns)) { _acStuckSince = 0; return; }
+        // An audio track that simply ended also stands still: an attached FLAC or a dub can be shorter than the video.
+        // Only YouTube's own track (aid 1, same length as the picture) is judged, and not near the end of the file.
+        if (HasLosslessTrack || PropStr(ctx, "aid") != "1" || (Duration > 0 && tpos > Duration - 3)) { _acStuckSince = 0; return; }
+        if (_acStuckSince == 0) { _acStuckSince = now; return; }
+        if (now - _acStuckSince < 3000 || now - _acLastFixAt < 15_000) return;
+        _acLastFixAt = now;
+        _acStuckSince = 0;
+        Volatile.Write(ref _lastTransitionAt, now);
+        Paths.Log($"audio watchdog: audio clock stuck at {apts:F1}s while the picture runs at {tpos:F1}s -> exact re-seek");
+        SeekExact(Math.Max(0, tpos));
     }
 
     /// <summary>

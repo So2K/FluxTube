@@ -492,6 +492,13 @@ public static class Shell
             {
                 if (_outgoingBgGen != outGen || _outgoingBgKey != outKey) return;
                 _outgoingBgKey = null;
+                // The background player could not start (exclusive WASAPI held by the main player, a dead link): the
+                // main one was muted and paused anyway and the tab went silent. Keep the main player playing instead.
+                if (BgPlayers.Failed(outKey))
+                {
+                    Paths.Log($"tab handoff: background player for {owner.Arg} did not start, main player keeps playing");
+                    return;
+                }
                 if (!handoffMuted) BgPlayers.SetMute(outKey, false);
                 if (_mainTabKey == owner.Key && T.Current?.VideoId == owner.Arg)
                 {
@@ -1990,6 +1997,7 @@ public static class Shell
                 await BgPlayers.WaitReadyAsync(outKey, timeoutMs: 350).ConfigureAwait(false);
                 App.Post(() =>
                 {
+                    if (BgPlayers.Failed(outKey)) Paths.Log($"tab handoff: background player {outKey} did not start (its tab stays silent)");
                     if (!outFinalMute) BgPlayers.SetMute(outKey, false);
                     if (reqGen != _playReqGen) return;
                     SetProgrammaticMute(true, holdUntilFileLoaded: true);
@@ -3310,13 +3318,13 @@ public static class Shell
         if (UI.IconButton(UI.Id("np:eq"), rEq, Th.Headphones, 15, AppSettings.Current.AudioFxEnabled ? Th.Brand : Th.Text)) AudioStudioPanel.Toggle();
         MusicBounce.Pop(tf1);
         var rRew = new R(bx + 40, by, 36, 36); var tf2 = MusicBounce.Push(rRew, 9, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) P.Command("seek", "-10", "relative+exact");
+        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) { T.OnManualSeek(Math.Max(0, P.TimePos - 10)); P.Command("seek", "-10", "relative+exact"); }
         MusicBounce.Pop(tf2);
         var rPlay = new R(bx + 80, by, 36, 36); var tf3 = MusicBounce.Push(rPlay, 2, amp: 1.15f);
         if (UI.IconButton(UI.Id("np:p"), rPlay, P.Paused ? Th.Play : Th.Pause)) P.TogglePause();
         MusicBounce.Pop(tf3);
         var rFwd = new R(bx + 120, by, 36, 36); var tf4 = MusicBounce.Push(rFwd, 14, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) P.Command("seek", "10", "relative+exact");
+        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) { T.OnManualSeek(P.TimePos + 10); P.Command("seek", "10", "relative+exact"); }
         MusicBounce.Pop(tf4);
         var rExp = new R(bx + 160, by, 36, 36); var tf5 = MusicBounce.Push(rExp, 19, amp: 0.95f);
         if (UI.IconButton(UI.Id("np:o"), rExp, Th.Expand)) App.Post(OpenCurrentVideo);
@@ -3730,7 +3738,20 @@ public static class Shell
                 >= '0' and <= '9' => ((char)vk).ToString(),
                 _ => null,
             };
-            if (key != null) { P.Command("keypress", key); return true; }
+            if (key != null)
+            {
+                // Seek keys land somewhere on purpose: tell the tracker like the arrows do, or a jump into a sponsor
+                // segment was skipped straight out of it again.
+                double? target = vk switch
+                {
+                    'J' => P.TimePos - 10, 'L' => P.TimePos + 10, W.VK_HOME => 0,
+                    >= '0' and <= '9' when P.Duration > 0 => P.Duration * (vk - '0') / 10.0,
+                    _ => null,
+                };
+                if (target is { } tgt) T.OnManualSeek(Math.Max(0, tgt));
+                P.Command("keypress", key);
+                return true;
+            }
         }
         if (_cur != null)
         {

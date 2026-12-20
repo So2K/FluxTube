@@ -200,6 +200,9 @@ public sealed class StreamProxy
         public DateTime Touched = DateTime.UtcNow;
         public DateTime RefreshedAt;
         public int AuthFails;
+        /// <summary>Its own way to a fresh link, for streams not named videoId.itag (a dubbed audio track).</summary>
+        public Func<Task<(string Url, string? UA)?>>? Relink;
+        public bool NoCache;       // its cache file belongs to another track of the same format number
     }
 
     private sealed class LiveDvrEntry
@@ -519,13 +522,17 @@ public sealed class StreamProxy
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, d.Url);
             foreach (var (k, v) in d.Headers) req.Headers.TryAddWithoutValidation(k, v);
-            using var resp = await _http.SendAsync(req, ct);
+            // _http has no timeout and ct is never cancelled here: a hung upstream kept one task and one connection per
+            // playlist reload. The player asks again every few seconds anyway.
+            using var manifestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            manifestCts.CancelAfter(TimeSpan.FromSeconds(NetProfile.Slow ? 20 : 10));
+            using var resp = await _http.SendAsync(req, manifestCts.Token);
             if (!resp.IsSuccessStatusCode)
             {
                 await WriteAsync(net, $"HTTP/1.1 {(int)resp.StatusCode} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
             }
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            var raw = await resp.Content.ReadAsStringAsync(manifestCts.Token);
             string output = raw;
             var lines = raw.Split('\n');
             string? lastSeg = null;
@@ -564,7 +571,7 @@ public sealed class StreamProxy
                                 foreach (var (k, v) in d.Headers) hreq.Headers.TryAddWithoutValidation(k, v);
                                 try
                                 {
-                                    using var hresp = await _http.SendAsync(hreq, HttpCompletionOption.ResponseHeadersRead, ct);
+                                    using var hresp = await _http.SendAsync(hreq, HttpCompletionOption.ResponseHeadersRead, manifestCts.Token);
                                     if (!hresp.IsSuccessStatusCode) firstSq = Math.Max(0, latestSq - Math.Min(latestSq, 120));
                                 }
                                 catch { firstSq = Math.Max(0, latestSq - Math.Min(latestSq, 120)); }
@@ -632,7 +639,7 @@ public sealed class StreamProxy
     /// Registers (or refreshes the link of) a stream and returns the local URL mpv opens.
     /// With videoId the stream is cached on disk under videoId+itag, so a new link for the same stream continues the same file.
     /// </summary>
-    public string Register(string url, long availableAtUnix, Dictionary<string, string> headers, int headBytes, string? videoId, bool fragile = false, bool unproven = false)
+    public string Register(string url, long availableAtUnix, Dictionary<string, string> headers, int headBytes, string? videoId, bool fragile = false, bool unproven = false, Func<Task<(string Url, string? UA)?>>? relink = null)
     {
         Start();
         ParseClenAndMime(url, out var clen, out var mimeParsed);
@@ -651,9 +658,19 @@ public sealed class StreamProxy
             e.Retries = unproven ? 0 : 3;
             if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) { e.HeadTask = null; e.FirstChunkTcs = null; e.FirstChunkReady = 0; } // an earlier attempt failed: allow another
             if (fragile) e.Chunk = 1024 * 1024;
+            if (relink != null) e.Relink = relink;
+            // Same videoId.itag, different length: another file under the same format number (the original track after a
+            // dub with AudioLanguage set, or the reverse). Writing it into the old cache file mixed two tracks: no disk
+            // cache for this entry from here on.
+            if (e.Cache != null && clen > 0 && e.Length > 0 && clen != e.Length)
+            {
+                Paths.Log($"proxy {key}: new link has another length ({e.Length} -> {clen}), not using the old cache file");
+                e.Cache = null;
+                e.NoCache = true;
+            }
             if (clen > 0) e.Length = clen;
             if (mimeParsed is { } mime) e.Mime = mime;
-            if (e.Cache == null && videoId != null && !fragile) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
+            if (e.Cache == null && !e.NoCache && videoId != null && !fragile) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
             e.Touched = DateTime.UtcNow;
         }
         e.UrlReady.TrySetResult(true);
@@ -680,7 +697,7 @@ public sealed class StreamProxy
             if (e.HeadBytes == 0) e.HeadBytes = headBytes;
             if (e.Length <= 0 && clen > 0) e.Length = clen;
             if (mimeParsed is { } mime && e.Mime == "application/octet-stream") e.Mime = mime;
-            if (e.Cache == null) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
+            if (e.Cache == null && !e.NoCache) e.Cache = MediaCache.Open(videoId, itag, e.Length, e.Mime);
             if (e.HeadTask is { IsCompleted: true } && !HeadReadyLocked(e)) { e.HeadTask = null; e.FirstChunkTcs = null; e.FirstChunkReady = 0; } // an earlier attempt failed: allow another
             e.Touched = DateTime.UtcNow;
         }
@@ -1421,8 +1438,16 @@ public sealed class StreamProxy
         static void DisposeLater(Task<HttpResponseMessage> loser)
             => _ = loser.ContinueWith(static t => { if (t.IsCompletedSuccessfully) try { t.Result.Dispose(); } catch { } }, TaskContinuationOptions.ExecuteSynchronously);
 
-        if (leg1.IsCompleted) // leg1 already faulted before 600ms
+        if (leg1.IsCompleted) // leg1 finished before the hedge started
         {
+            // It may have succeeded in the moment between the delay and this check: use it (it used to be taken for
+            // a failure and its response, body unread, was never disposed: an HTTP/2 stream left open).
+            if (leg1.IsCompletedSuccessfully)
+            {
+                leg2Cts.Cancel();
+                DisposeLater(leg2);
+                return leg1.Result;
+            }
             _ = leg1.Exception;
             return await leg2.ConfigureAwait(false);
         }
@@ -1461,6 +1486,7 @@ public sealed class StreamProxy
     private static Task<bool> RefreshLinkAsync(Entry e, bool force = false, bool preferResolver = false)
     {
         if (e.External) return Task.FromResult(false);
+        if (e.Relink is { } relink) return RelinkAsync(e, relink, force);
         var dot = e.Key.IndexOf('.');
         if (dot != 11) return Task.FromResult(false);
         var id = e.Key[..dot];
@@ -1490,6 +1516,7 @@ public sealed class StreamProxy
             try
             {
                 StreamInfo? s = null;
+                Resolver.Instance.ForgetLinks(id); // its remembered copy is this same dead link
                 if (!preferResolver && e.AuthFails < 2 && !QuickStream.IsBlocked)
                 {
                     QuickStream.Forget(id);
@@ -1517,6 +1544,53 @@ public sealed class StreamProxy
         }));
     }
 
+    /// <summary>
+    /// Fresh link through the entry's own refresher. A dubbed track is keyed by a hash of its link, so the videoId.itag
+    /// path above refused it: on a 403 or a stall the video played on with no sound at all.
+    /// </summary>
+    private static Task<bool> RelinkAsync(Entry e, Func<Task<(string Url, string? UA)?>> relink, bool force)
+    {
+        if (_refreshing.TryGetValue(e.Key, out var inflight)) return inflight;
+        var cooldown = force ? TimeSpan.FromSeconds(8) : TimeSpan.FromSeconds(25);
+        string? old;
+        lock (e)
+        {
+            if (DateTime.UtcNow - e.RefreshedAt < cooldown) return Task.FromResult(false);
+            e.RefreshedAt = DateTime.UtcNow;
+            old = e.Url;
+        }
+        return _refreshing.GetOrAdd(e.Key, k => Task.Run(async () =>
+        {
+            try
+            {
+                var r = await relink().WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                var fresh = r?.Url;
+                bool got = !string.IsNullOrEmpty(fresh) && fresh != old;
+                if (got)
+                {
+                    ParseClenAndMime(fresh!, out var clen, out _);
+                    lock (e)
+                    {
+                        e.Url = fresh;
+                        // the new link comes from another client: googlevideo checks the User-Agent against its c=
+                        if (!string.IsNullOrEmpty(r!.Value.UA)) e.Headers = new Dictionary<string, string>(e.Headers) { ["User-Agent"] = r.Value.UA! };
+                        e.AvailableAt = DateTime.UtcNow;
+                        if (clen > 0) e.Length = clen;
+                        e.Touched = DateTime.UtcNow;
+                    }
+                }
+                Paths.Log($"proxy {e.Key}: own relink -> {(got ? "new link ok" : "no new link")}");
+                return got;
+            }
+            catch (Exception ex)
+            {
+                Paths.Log($"proxy {e.Key}: own relink failed: {ex.Message}");
+                return false;
+            }
+            finally { _refreshing.TryRemove(k, out _); }
+        }));
+    }
+
     private async Task<HttpResponseMessage> FetchAsync(Entry e, long from, long to, CancellationToken ct, bool starterOnly = false, bool mayRefresh = false, bool forceNewConnection = false, bool fastHedge = false)
     {
         bool hedge = !e.External && (fastHedge || from == 0 || (e.Length > 0 && from >= e.Length - 131_072));
@@ -1525,8 +1599,19 @@ public sealed class StreamProxy
         {
             var sresp = await SendHedgedAsync(e.StarterUrl, e.StarterHeaders, from, to, allowHedge: hedge, forceNewConnection: false, ct).ConfigureAwait(false);
             if (sresp.IsSuccessStatusCode) return sresp;
+            int scode = (int)sresp.StatusCode;
             sresp.Dispose();
-            e.StarterDead = true; // past the free beginning: from here on only the proper link works
+            // past the free beginning (a refusal): from here on only the proper link works. A busy answer (429/5xx) is
+            // not that, and used to kill the quick link for good.
+            if (scode is 401 or 403 or 404 or 410 || !(scode == 429 || scode >= 500) || e.Url != null) e.StarterDead = true;
+            else
+            {
+                await Task.Delay(400, ct).ConfigureAwait(false);
+                var again = await SendHedgedAsync(e.StarterUrl, e.StarterHeaders, from, to, allowHedge: false, forceNewConnection: true, ct).ConfigureAwait(false);
+                if (again.IsSuccessStatusCode) return again;
+                again.Dispose();
+                e.StarterDead = true;
+            }
         }
         if (e.Url == null && starterOnly) throw new HttpRequestException("quick link refused");
         // a stream may be playing (from the quick link or from disk) before its proper link exists
@@ -1646,6 +1731,7 @@ public sealed class StreamProxy
 
             var first = true;
             var stalls = 0;
+            int urlWaitTimeouts = 0; // 45 s waits for a proper link that has not come
             var upstreamErrors = 0;
             long adaptiveChunk = NetProfile.Slow ? 256 * 1024 : Math.Min(e.Chunk, 1536 * 1024);
             while (pos <= end)
@@ -1727,6 +1813,11 @@ public sealed class StreamProxy
                 {
                     if (upstreamErrors < 3) Paths.Log($"proxy {key}: upstream error at {pos}, retrying ({ex.Message})");
                     upstreamFailed = true;
+                    // 45 s went by and the proper link for the uncached part never came. Six such rounds were about
+                    // 4.5 minutes of a frozen or silent video before anyone recovered: give up now, the player reloads.
+                    // The second wait, not the first: yt-dlp.exe (no Python server) may legitimately take up to 60 s.
+                    if (ex is TimeoutException && e.Url == null && ++urlWaitTimeouts >= 2)
+                        throw new HttpRequestException("the link for the rest of the stream never came");
                 }
 
                 if (pos > before)
@@ -1739,7 +1830,9 @@ public sealed class StreamProxy
                     if (bps >= 2_500_000) adaptiveChunk = Math.Min(maxChunk, adaptiveChunk * 2);
                     else if (bps < 600_000) adaptiveChunk = Math.Max(256 * 1024, adaptiveChunk / 2);
                     stalls = 0;
-                    upstreamErrors = 0;
+                    // Some bytes came, then the connection went silent or broke: the next fetch must not go back to the
+                    // same pooled HTTP/2 connection (that cost a second idle timeout before a fresh socket).
+                    upstreamErrors = upstreamFailed ? 1 : 0;
                 }
                 else
                 {

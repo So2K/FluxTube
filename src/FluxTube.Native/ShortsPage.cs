@@ -970,7 +970,10 @@ public sealed class ShortsPage : IPage
         if (UI.IconButton(UI.Id("shorts:loop"), loopBtn, Th.Repeat, 13, _loop ? Th.Brand : Th.Dim))
             ToggleLoop();
 
-        int vol = muted ? 0 : Math.Clamp((int)Math.Round(p.IsReady ? p.Volume : AppSettings.Current.Volume), 0, 100);
+        // Same 0..MaxVolume scale as the main player: capped at 100 here, the slider showed 100% for 200% and any click
+        // on it dropped the shared volume (normal videos too) to 100% or less.
+        int volMax = MpvPlayer.MaxVolume;
+        int vol = muted ? 0 : Math.Clamp((int)Math.Round(p.IsReady ? p.Volume : AppSettings.Current.Volume), 0, volMax);
         float volAreaX = loopBtn.Right + 12;
         var volZone = new R(volAreaX, ctrlY, deck.Right - 12 - volAreaX, 34);
         bool wheelConsumedByVol = false;
@@ -997,11 +1000,11 @@ public sealed class ShortsPage : IPage
         if (_dragVol && UI.Now - _lastDragVolAt >= 45)
         {
             _lastDragVolAt = UI.Now;
-            SetVolume((int)MathF.Round(Math.Clamp((UI.MX - vtx) / vtw, 0, 1) * 100), smooth: false);
+            SetVolume((int)MathF.Round(Math.Clamp((UI.MX - vtx) / vtw, 0, 1) * volMax), smooth: false);
         }
         if (volHot) UI.Hand();
-        UI.Progress(volTrack, vol / 100.0, Th.A(0.2f), muted ? Th.Dim : Th.Brand);
-        Gfx.Circle(vtx + vtw * (vol / 100f), volTrack.Y + 2.5f, volHot ? 6f : 4.5f, muted ? Th.Sub : Th.Text);
+        UI.Progress(volTrack, vol / (double)volMax, Th.A(0.2f), muted ? Th.Dim : Th.Brand);
+        Gfx.Circle(vtx + vtw * (vol / (float)volMax), volTrack.Y + 2.5f, volHot ? 6f : 4.5f, muted ? Th.Sub : Th.Text);
 
         y += deck.H + 12;
 

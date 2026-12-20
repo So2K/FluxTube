@@ -776,8 +776,27 @@ public static class QuickStream
     }
 
     /// <summary>A dubbed audio track as a local address the player can add (not kept on disk: it shares its format number with the original).</summary>
-    public static string AudioUrl(Extras x, AudioTrack t)
-        => StreamProxy.Instance.Register(t.Url, 0, new Dictionary<string, string> { ["User-Agent"] = x.UA }, 128 * 1024, null);
+    public static string AudioUrl(string videoId, Extras x, AudioTrack t)
+        => StreamProxy.Instance.Register(t.Url, 0, new Dictionary<string, string> { ["User-Agent"] = x.UA }, 128 * 1024, null,
+            relink: () => FreshDubUrlAsync(videoId, t.Id));
+
+    /// <summary>A new link for one dubbed track: its old one expired or was refused mid-video.</summary>
+    private static async Task<(string Url, string? UA)?> FreshDubUrlAsync(string videoId, string trackId)
+    {
+        // the old lists are put back unless the new answer really has the track: a failed refetch used to leave the
+        // dub menu empty and the seek bar without previews for the rest of the session
+        _extras.TryRemove(videoId, out var oldExtras);
+        _specs.TryRemove(videoId, out var oldSpec);
+        var suffix = ":" + videoId;
+        foreach (var k in _apiCache.Keys)
+            if (k.EndsWith(suffix, StringComparison.Ordinal)) _apiCache.TryRemove(k, out _);
+        try { await EnsureExtrasAsync(videoId).ConfigureAwait(false); } catch { }
+        var nx = ExtrasOf(videoId);
+        var url = nx?.Audio.FirstOrDefault(a => a.Id == trackId)?.Url;
+        if (url == null && oldExtras != null) _extras[videoId] = oldExtras;
+        if (!_specs.ContainsKey(videoId) && !string.IsNullOrEmpty(oldSpec)) _specs[videoId] = oldSpec;
+        return url == null ? null : (url, nx!.UA);
+    }
 
     /// <summary>
     /// Downloads one subtitle track (optionally machine-translated by YouTube) and writes it as an .srt file.

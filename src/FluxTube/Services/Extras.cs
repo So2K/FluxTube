@@ -36,9 +36,24 @@ public static class Extras
             if (catArr.Length == 0) return list;
             var cats = Uri.EscapeDataString("[" + string.Join(',', catArr.Select(c => $"\"{c}\"")) + "]");
             var actions = includeFull ? "&actionTypes=%5B%22skip%22%2C%22full%22%5D" : "";
-            var resp = await Http.GetAsync($"https://sponsor.ajay.app/api/skipSegments/{hash}?categories={cats}{actions}");
-            if (!resp.IsSuccessStatusCode) return list;
-            var arr = JsonNode.Parse(await resp.Content.ReadAsStringAsync()) as JsonArray;
+            var url = $"https://sponsor.ajay.app/api/skipSegments/{hash}?categories={cats}{actions}";
+            // One try only used to mean a whole video without ad skips after a single timeout or a busy server.
+            // 404 is the normal "no segments" answer and is not retried.
+            string? body = null;
+            for (int attempt = 0; attempt < 3 && body == null; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(attempt == 1 ? 1500 : 4000).ConfigureAwait(false);
+                try
+                {
+                    using var resp = await Http.GetAsync(url).ConfigureAwait(false);
+                    if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return list;
+                    if (resp.IsSuccessStatusCode) body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    else if ((int)resp.StatusCode is not (429 or >= 500)) return list;
+                }
+                catch (Exception e) when (attempt < 2) { Paths.Log($"sponsorblock: {e.Message}, retrying"); }
+            }
+            if (body == null) return list;
+            var arr = JsonNode.Parse(body) as JsonArray;
             var mine = arr?.FirstOrDefault(v => v.S("videoID") == videoId);
             if (mine?["segments"] is JsonArray segs)
                 foreach (var s in segs)

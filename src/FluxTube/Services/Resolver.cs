@@ -29,7 +29,9 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
     private Process? _proc;
     private StreamWriter? _in;
     private readonly object _lock = new();
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode>> _waiting = new();
+    // Jobs of the running process. A fresh map per process: the reader of an exited one used to fail and clear the
+    // jobs already sent to its successor ("resolver exited", or an answer dropped and a 25 s wait for nothing).
+    private ConcurrentDictionary<string, TaskCompletionSource<JsonNode>> _waiting = new();
     private long _lastUse;
     private Timer? _idle;
     private bool _failed;
@@ -61,6 +63,7 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
                 _proc.ErrorDataReceived += (_, e) => { if (e.Data != null) Paths.Log($"[WARN][ytsrv:{name}] {e.Data}"); };
                 _proc.BeginErrorReadLine();
                 var proc = _proc;
+                var waiting = _waiting = new ConcurrentDictionary<string, TaskCompletionSource<JsonNode>>();
                 _ = Task.Run(async () =>
                 {
                     string? line;
@@ -69,18 +72,18 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
                         try
                         {
                             var n = JsonNode.Parse(line)!;
-                            if (n.S("id") is { } rid && _waiting.TryRemove(rid, out var w)) w.TrySetResult(n);
+                            if (n.S("id") is { } rid && waiting.TryRemove(rid, out var w)) w.TrySetResult(n);
                         }
                         catch { }
                     }
-                    if (!_waiting.IsEmpty)
+                    if (!waiting.IsEmpty)
                     {
                         int exitCode = -1;
                         try { if (proc.HasExited) exitCode = proc.ExitCode; } catch { }
-                        Paths.LogConflict("Resolver", $"ytsrv {name} exited (code={exitCode}) with {_waiting.Count} pending job(s): {string.Join(", ", _waiting.Keys.Take(5))}");
+                        Paths.LogConflict("Resolver", $"ytsrv {name} exited (code={exitCode}) with {waiting.Count} pending job(s): {string.Join(", ", waiting.Keys.Take(5))}");
                     }
-                    foreach (var w in _waiting.Values) w.TrySetException(new IOException("resolver exited"));
-                    _waiting.Clear();
+                    foreach (var w in waiting.Values) w.TrySetException(new IOException("resolver exited"));
+                    waiting.Clear();
                 });
                 return true;
             }
@@ -99,18 +102,30 @@ internal sealed class PyServer(string name, int threads, int idleSeconds)
         var rid = tag + "#" + name + Interlocked.Increment(ref _seq);
         req["id"] = rid;
         var w = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _waiting[rid] = w;
+        ConcurrentDictionary<string, TaskCompletionSource<JsonNode>> waiting;
+        lock (_lock)
+        {
+            // registered and written under the same lock: the job lands in the map of the process that receives it
+            waiting = _waiting;
+            waiting[rid] = w;
+        }
         try
         {
-            lock (_lock) { _lastUse = Environment.TickCount64; _in!.WriteLine(req.ToJsonString()); }
+            lock (_lock)
+            {
+                _lastUse = Environment.TickCount64;
+                // the process was replaced since the job was registered: move the job to the new one's map
+                if (!ReferenceEquals(waiting, _waiting)) { waiting.TryRemove(rid, out _); waiting = _waiting; waiting[rid] = w; }
+                _in!.WriteLine(req.ToJsonString());
+            }
             try { return await w.Task.WaitAsync(TimeSpan.FromSeconds(timeoutSeconds)); }
             catch (TimeoutException)
             {
-                Paths.LogConflict("Resolver", $"ytsrv {name} timed out after {timeoutSeconds}s for {tag} (inFlight={_waiting.Count})");
+                Paths.LogConflict("Resolver", $"ytsrv {name} timed out after {timeoutSeconds}s for {tag} (inFlight={waiting.Count})");
                 throw new TimeoutException($"resolver {name} timed out after {timeoutSeconds}s");
             }
         }
-        finally { _waiting.TryRemove(rid, out _); }
+        finally { waiting.TryRemove(rid, out _); }
     }
 
     public void Tell(JsonObject req)
@@ -289,6 +304,7 @@ public sealed class Resolver
     /// <summary>The user wants this one now: it goes straight to the reserved process, whatever the background is doing.</summary>
     public Task<StreamInfo?> GetAsync(string videoId)
     {
+        // (a disk copy whose link the proxy found dead is dropped by ForgetLinks, so it is not registered again here)
         if (TryMaterializeFromDisk(videoId) is { } diskHit)
             return Task.FromResult<StreamInfo?>(diskHit);
         TaskCompletionSource<StreamInfo?> tcs;
@@ -360,6 +376,13 @@ public sealed class Resolver
         _cache.Clear(); _failures.Clear(); _diskRaw.Clear();
         try { if (File.Exists(LinkCachePath)) File.Delete(LinkCachePath); } catch { }
     } // quality or cookies changed
+
+    /// <summary>The remembered links of this video stopped working (the proxy is refreshing them): never hand them out again.</summary>
+    public void ForgetLinks(string videoId)
+    {
+        _diskRaw.TryRemove(videoId, out _);
+        if (_cache.TryGetValue(videoId, out var t) && t.IsCompleted) _cache.TryRemove(videoId, out _);
+    }
 
     public void Forget(string videoId) { _cache.TryRemove(videoId, out _); _diskRaw.TryRemove(videoId, out _); _pending.TryRemove(videoId, out _); _failures.TryRemove(videoId, out _); }
 
@@ -443,7 +466,13 @@ public sealed class Resolver
         var key = $"{videoId}:{fmt}";
         return _exactPending.GetOrAdd(key, k => Task.Run(async () =>
         {
-            try { return _click.Ensure() ? await ViaServerAsync(_click, videoId, fmt, timeoutSeconds: 20).ConfigureAwait(false) : null; }
+            // without the Python server (no venv on this PC) a mid-video refresh had no way at all: playback died on
+            // the first 403 or link expiry. The standalone yt-dlp.exe can answer the same exact formats.
+            try
+            {
+                if (_click.Ensure()) return await ViaServerAsync(_click, videoId, fmt, timeoutSeconds: 20).ConfigureAwait(false);
+                return File.Exists(Paths.YtDlp) ? await ViaExeAsync(videoId, fmt).ConfigureAwait(false) : null;
+            }
             finally { _exactPending.TryRemove(k, out _); }
         }));
     }
@@ -484,14 +513,14 @@ public sealed class Resolver
         }
     }
 
-    private async Task<StreamInfo?> ViaExeAsync(string id)
+    private async Task<StreamInfo?> ViaExeAsync(string id, string? exactFormat = null)
     {
         var psi = new ProcessStartInfo(Paths.YtDlp)
         {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8,
         };
-        foreach (var a in new[] { "--no-warnings", "--no-playlist", "-f", Format + "/b", "--extractor-args", "youtube:skip=translated_subs",
+        foreach (var a in new[] { "--no-warnings", "--no-playlist", "-f", exactFormat ?? Format + "/b", "--extractor-args", "youtube:skip=translated_subs",
                      "--cache-dir", Paths.YtCache, "-j" }) psi.ArgumentList.Add(a);
         foreach (var a in YtDlp.CommonArgs(forPlayer: false).Where(a => a != "--impersonate" && a != "chrome")) psi.ArgumentList.Add(a);
         psi.ArgumentList.Add("https://www.youtube.com/watch?v=" + id);

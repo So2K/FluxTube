@@ -1718,11 +1718,27 @@ public sealed class WatchPage : IPage
         public bool TrPending, TrFailed, ShowOrig, TrForce;
         public bool? Foreign;             // not in the UI language by its letters: gets a "Перевести" button
         public string? SizedText;         // the text the cached height was measured for (original or translation)
+        public string? TrLang;            // UI language that Foreign and Tr were worked out for
+    }
+
+    /// <summary>
+    /// The UI language changed with the page open: Foreign and the translation were for the old one (Russian
+    /// comments got no button, English ones offered English to English, translated rows kept Russian text).
+    /// </summary>
+    private static void SyncTranslateLang(CRow row)
+    {
+        if (row.TrLang == L.Code) return;
+        row.TrLang = L.Code;
+        row.Foreign = null;
+        row.Tr = null;
+        row.ShowOrig = row.TrFailed = row.TrForce = false;
+        row.SizedText = null;
     }
 
     /// <summary>Starts translating a comment that is on screen, if translation is on (or was asked for) and it is not already in the UI language.</summary>
     private void MaybeTranslate(CRow row, bool force = false)
     {
+        SyncTranslateLang(row);
         if (row.Tr != null || row.TrPending) return;
         if (force) { row.TrForce = true; row.TrFailed = false; }
         if (row.TrFailed || (!AppSettings.Current.AutoTranslateComments && !row.TrForce)) return;
@@ -1739,7 +1755,7 @@ public sealed class WatchPage : IPage
             App.Post(() =>
             {
                 row.TrPending = false;
-                if (gen != _commentGen) return;
+                if (gen != _commentGen || row.TrLang != tgt) return; // the UI language changed while it was on its way
                 if (res == null)
                 {
                     row.TrFailed = true;
@@ -2114,6 +2130,7 @@ public sealed class WatchPage : IPage
         int i = row.RowId;
         var c = row.C;
         var tw = w - avatar - 16;
+        SyncTranslateLang(row);
         bool showTr = row.Tr is { Same: false } && !row.ShowOrig;
         bool hasTr = row.Tr is { Same: false };
         string shown = showTr ? row.Tr!.Text : c.Text;
@@ -3177,8 +3194,8 @@ public sealed class WatchPage : IPage
                 mpv.Command("set", "loop-file", _musicLoop ? "inf" : "no");
                 Shell.Toast(_musicLoop ? L.T("Повтор трека включён", "Track repeat ON") : L.T("Повтор трека выключен", "Track repeat OFF"), _musicLoop ? Th.Good : Th.Sub, 1400);
             });
-            CircleBtn("ms:fwd", Th.Forward, 15, false, null, () => mpv.Command("seek", "10", "relative+exact"));
-            CircleBtn("ms:rew", Th.Rewind, 11, false, null, () => mpv.Command("seek", "-10", "relative+exact"));
+            CircleBtn("ms:fwd", Th.Forward, 15, false, null, () => { PlaybackTracker.Instance.OnManualSeek(mpv.TimePos + 10); mpv.Command("seek", "10", "relative+exact"); });
+            CircleBtn("ms:rew", Th.Rewind, 11, false, null, () => { PlaybackTracker.Instance.OnManualSeek(Math.Max(0, mpv.TimePos - 10)); mpv.Command("seek", "-10", "relative+exact"); });
 
             // Middle-Right: Interactive Volume Capsule (Mute + 0..150% Slider + Wheel!)
             float volPillW = barR.W < 700 ? 128f : 162f;
@@ -4244,7 +4261,7 @@ public sealed class WatchPage : IPage
         var p = MpvPlayer.Instance;
         _audioId = a.Id;
         if (a.LoudnessDb is { } ldb) p.UpdateContentLoudness(Video.VideoId, ldb);
-        p.Command("audio-add", QuickStream.AudioUrl(x, a), "cached", a.Name, a.Lang);
+        p.Command("audio-add", QuickStream.AudioUrl(Video.VideoId, x, a), "cached", a.Name, a.Lang);
         Shell.Toast(L.T("Озвучка: ", "Audio track: ") + a.Name, null, 2000);
     }
 

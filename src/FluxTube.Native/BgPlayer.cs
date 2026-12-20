@@ -523,6 +523,11 @@ public static class BgPlayers
         return best;
     }
 
+    /// <summary>The background player for this key gave up (no instance, or its start ended without sound, e.g. the main
+    /// player holds the device in WASAPI exclusive mode). A start that is only slow is not a failure.</summary>
+    public static bool Failed(string key)
+        => !_all.TryGetValue(key, out var inst) || (inst.ReadyTcs.Task.IsCompleted && !inst.ReadyTcs.Task.Result);
+
     public static async Task<bool> WaitReadyAsync(string key, int timeoutMs = 65)
     {
         if (!_all.TryGetValue(key, out var inst)) return false;

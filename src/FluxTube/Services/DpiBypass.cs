@@ -1453,8 +1453,15 @@ public static class DpiBypass
             }
         }
 
+        // googlevideo links are bound to the family the player request used: reaching the node over the other one gets a
+        // 302 to a far node (4-14 s starts). Order by that family before any path, the ciadpi chain included: it used
+        // to try the DoH order (IPv4 first) and only the direct path below honoured the preference.
+        bool v6Bound = PreferIPv6Upstream && host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase)
+                       && ips.Any(a => a.AddressFamily == AddressFamily.InterNetworkV6);
+        if (v6Bound && ips.Length > 1)
+            ips = [.. ips.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6), .. ips.Where(a => a.AddressFamily != AddressFamily.InterNetworkV6)];
+
         // If external ciadpi.exe is active in ByeDPI mode, chain into 127.0.0.1:10809 SOCKS5 with pre-resolved DoH IP!
-        // Try IPv4 candidates first (up to 3) so IPv6-only/stale entries never break ciadpi chaining.
         if (_extRunningMode == "byedpi" && IsExternalRunning() && ips.Length > 0)
         {
             int tried = 0;
@@ -1467,10 +1474,12 @@ public static class DpiBypass
         }
 
         if (ips.Length == 0) return (null, false);
-        // googlevideo links are bound to the family the player request used: reaching the node over the other one gets a 302
-        if (PreferIPv6Upstream && ips.Length > 1 && host.EndsWith(".googlevideo.com", StringComparison.OrdinalIgnoreCase))
-            ips = [.. ips.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6), .. ips.Where(a => a.AddressFamily != AddressFamily.InterNetworkV6)];
-        var connected = await HappyEyeballsConnectAsync(ips, port, ct).ConfigureAwait(false);
+        TcpClient? connected = null;
+        // Happy Eyeballs still raced IPv4 200 ms after IPv6, so IPv4 often won for an IPv6-bound link: race the
+        // bound family alone first, the other only if none of it connects.
+        if (v6Bound)
+            connected = await HappyEyeballsConnectAsync([.. ips.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6)], port, ct).ConfigureAwait(false);
+        connected ??= await HappyEyeballsConnectAsync(ips, port, ct).ConfigureAwait(false);
         if (connected != null) return (connected, false);
 
         // Cache invalidation on connect failure: evict stale CDN IPs and retry fresh DoH once!
