@@ -1118,8 +1118,15 @@ public sealed class MpvPlayer : IDisposable
     public bool NextLoadExactStart;
     private bool TakeExactStart() { bool v = NextLoadExactStart; NextLoadExactStart = false; return v; }
     public void SeekExact(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+exact"); }
-    public void SeekAbsolute(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes"); }
-    /// <summary>Keyframe-aligned seek for SponsorBlock auto-skips: instant video+audio lock with zero frozen D3D11VA frames.</summary>
+    /// <summary>
+    /// A seek the user asked for (click, timestamp, chapter, restart). Exact: with the global hr-seek=no a keyframe seek
+    /// puts the picture on the keyframe before the target and mpv holds the sound back until the target itself, so the
+    /// jump played up to a whole GOP of picture with no sound (measured 2.4 s).
+    /// </summary>
+    public void SeekAbsolute(double s) => SeekExact(s);
+    /// <summary>Keyframe seek, only for the moving steps of a drag on a seek bar (fast, the release commits exactly).</summary>
+    public void SeekScrub(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes"); }
+    /// <summary>Keyframe seek for internal recovery (the video watchdog), where landing on a keyframe is the point.</summary>
     public void SeekKeyframe(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
     public void ShowText(string text, int ms = 1800) => Command("show-text", text, ms.ToString());
     public void SetSpeed(double v) { Speed = v; Set("speed", v.ToString(CultureInfo.InvariantCulture)); }

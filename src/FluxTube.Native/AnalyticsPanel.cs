@@ -417,7 +417,7 @@ public static class AnalyticsPanel
                 }
                 if (UI.Click(UI.Id("analytics:hm:" + i), hitR) && MpvPlayer.Instance.CurrentVideoId == v.VideoId)
                 {
-                    MpvPlayer.Instance.SeekKeyframe(pt.StartSec);
+                    MpvPlayer.Instance.SeekAbsolute(pt.StartSec);
                     Shell.Toast($"{L.T("Перемотка на", "Jumped to")} {Fmt.Time(pt.StartSec)}", Th.Brand, 1600);
                 }
             }

@@ -3241,12 +3241,12 @@ public static class Shell
                     _npDragSeek = true;
                     _npDragSeekTarget = d * Math.Clamp((UI.MX - px) / pw, 0, 1);
                     _npLastSeekAt = UI.Now;
-                    P.SeekAbsolute(_npDragSeekTarget);
+                    P.SeekScrub(_npDragSeekTarget);
                 }
                 else if (_npDragSeek)
                 {
                     _npDragSeekTarget = d * Math.Clamp((UI.MX - px) / pw, 0, 1);
-                    if (UI.Now - _npLastSeekAt >= 55) { _npLastSeekAt = UI.Now; P.SeekAbsolute(_npDragSeekTarget); }
+                    if (UI.Now - _npLastSeekAt >= 55) { _npLastSeekAt = UI.Now; P.SeekScrub(_npDragSeekTarget); }
                 }
                 if (hot) UI.Hand();
             }
@@ -3307,13 +3307,13 @@ public static class Shell
         if (UI.IconButton(UI.Id("np:eq"), rEq, Th.Headphones, 15, AppSettings.Current.AudioFxEnabled ? Th.Brand : Th.Text)) AudioStudioPanel.Toggle();
         MusicBounce.Pop(tf1);
         var rRew = new R(bx + 40, by, 36, 36); var tf2 = MusicBounce.Push(rRew, 9, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) P.Command("seek", "-10");
+        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) P.Command("seek", "-10", "relative+exact");
         MusicBounce.Pop(tf2);
         var rPlay = new R(bx + 80, by, 36, 36); var tf3 = MusicBounce.Push(rPlay, 2, amp: 1.15f);
         if (UI.IconButton(UI.Id("np:p"), rPlay, P.Paused ? Th.Play : Th.Pause)) P.TogglePause();
         MusicBounce.Pop(tf3);
         var rFwd = new R(bx + 120, by, 36, 36); var tf4 = MusicBounce.Push(rFwd, 14, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) P.Command("seek", "10");
+        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) P.Command("seek", "10", "relative+exact");
         MusicBounce.Pop(tf4);
         var rExp = new R(bx + 160, by, 36, 36); var tf5 = MusicBounce.Push(rExp, 19, amp: 0.95f);
         if (UI.IconButton(UI.Id("np:o"), rExp, Th.Expand)) App.Post(OpenCurrentVideo);

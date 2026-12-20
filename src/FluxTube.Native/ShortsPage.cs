@@ -942,12 +942,12 @@ public sealed class ShortsPage : IPage
                 _dragSeek = true;
                 _dragSeekTarget = dur * Math.Clamp((UI.MX - sx) / sw, 0, 1);
                 _lastDragSeekAt = UI.Now;
-                p.SeekAbsolute(_dragSeekTarget);
+                p.SeekScrub(_dragSeekTarget);
             }
             if (_dragSeek)
             {
                 _dragSeekTarget = dur * Math.Clamp((UI.MX - sx) / sw, 0, 1);
-                if (UI.Now - _lastDragSeekAt >= 55) { _lastDragSeekAt = UI.Now; p.SeekAbsolute(_dragSeekTarget); }
+                if (UI.Now - _lastDragSeekAt >= 55) { _lastDragSeekAt = UI.Now; p.SeekScrub(_dragSeekTarget); }
                 pos = _dragSeekTarget;
             }
             if (seekHot) UI.Hand();

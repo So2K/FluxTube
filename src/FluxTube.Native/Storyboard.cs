@@ -468,11 +468,11 @@ public static class Storyboard
         }
     }
 
-    private static async Task LoadSheet(string videoId, Book book, int sheet, bool notifySeekBar)
+    private static async Task LoadSheet(string videoId, Book book, int sheet, bool notifySeekBar, int attempt = 0)
     {
         try
         {
-            var data = await _http.GetByteArrayAsync(book.Url.Replace("$M", sheet.ToString()));
+            var data = await _http.GetByteArrayAsync(book.Url.Replace("$M", sheet.ToString())).ConfigureAwait(false);
             byte[] px;
             Vortice.Mathematics.SizeI size;
             try { px = DecodeSheet(data, out size); }
@@ -513,9 +513,24 @@ public static class Storyboard
         }
         catch (Exception e)
         {
+            // One cut-off or garbled answer (bad header, disk/read error, codec init on a broken body) used to leave
+            // that part of the seek bar without previews for the whole video: try once more before giving up.
+            if (attempt == 0)
+            {
+                Paths.Log($"storyboard sheet {sheet}: {FirstLine(e.Message)} -> retrying once");
+                await Task.Delay(1500).ConfigureAwait(false);
+                await LoadSheet(videoId, book, sheet, notifySeekBar, attempt + 1).ConfigureAwait(false);
+                return;
+            }
             book.Sheets[sheet] = FailedSheet; // negative-cache so we never storm HTTP at 60 req/s
-            Paths.Log($"storyboard sheet {sheet}: {e.Message}");
+            Paths.Log($"storyboard sheet {sheet}: {FirstLine(e.Message)} (gave up)");
         }
+    }
+
+    private static string FirstLine(string s)
+    {
+        int n = s.IndexOfAny(['\r', '\n']);
+        return n < 0 ? s : s[..n];
     }
 
     private static unsafe byte[] Copy(IWICBitmapSource src, int w, int h)
