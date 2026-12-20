@@ -17,6 +17,16 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Звук после пропуска рекламы",
+            "После пропуска рекламной вставки звук больше не пропадает на пару секунд, и хвост рекламы не показывается. То же исправлено для кнопок ±10 секунд, клавиш J, L, Home и цифр, таймкодов в комментариях и полосы в мини-плеере.",
+            "Sound after an ad skip",
+            "After a sponsor segment is skipped the sound no longer drops out for a couple of seconds, and the end of the ad is not shown. The same fix applies to the ±10 s buttons, the J, L, Home and number keys, comment timestamps and the mini-player bar."),
+        new(
+            "Превью на полосе перемотки",
+            "Если кусок раскадровки один раз пришёл битым, превью на этом участке полосы пропадало до конца видео. Теперь он загружается ещё раз.",
+            "Seek bar previews",
+            "When one storyboard sheet arrived broken, that part of the seek bar had no previews for the rest of the video. It is now fetched again."),
+        new(
             "Перевод комментариев по кнопке",
             "Под комментарием на другом языке есть кнопка «Перевести». После перевода она становится «Показать оригинал». Сами по себе комментарии больше не переводятся; перевести все сразу можно кнопкой над списком.",
             "Translate comments with a button",
