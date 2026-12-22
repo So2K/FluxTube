@@ -17,6 +17,11 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Меньше памяти",
+            "После сворачивания окна или перехода на другую страницу видео возвращается на тот же декодер видеокарты. Раньше плеер мог переключиться на CUDA и занять до гигабайта вместо 400 МБ. Кэш ответов YouTube и страниц видео стал меньше, старые записи уходят первыми.",
+            "Less memory",
+            "After minimizing the window or going to another page, video comes back on the same GPU decoder. Before, the player could switch to CUDA and take up to a gigabyte instead of 400 MB. The cache of YouTube answers and watch pages is smaller, oldest entries go first."),
+        new(
             "Звук не пропадает при сбоях сети",
             "Если поток звука обрывается, а картинка идёт дальше, плеер сам перезапускает звук с того же места. Озвучка (дубляж) теперь получает новую ссылку, когда старая устаревает, а не замолкает до конца видео.",
             "Sound survives network hiccups",
