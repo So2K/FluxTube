@@ -117,6 +117,20 @@ public static unsafe class App
     public static double StartupFirstFrameMs { get; private set; }
     private static bool _firstFrameLogged;
     private static long _sessionStartMs;
+    private static System.Threading.Timer? _memTimer;
+
+    internal static void LogMemory(string why = "")
+    {
+        try
+        {
+            using var me = Process.GetCurrentProcess();
+            var gc = GC.GetGCMemoryInfo();
+            Paths.Log($"[DIAG][Mem]{why} private={me.PrivateMemorySize64 >> 20} MB ws={me.WorkingSet64 >> 20} MB " +
+                      $"gcHeap={gc.HeapSizeBytes >> 20} MB gcCommitted={gc.TotalCommittedBytes >> 20} MB threads={me.Threads.Count} " +
+                      $"uptime={(Environment.TickCount64 - _sessionStartMs) / 60000} min");
+        }
+        catch { }
+    }
 
     [STAThread]
     private static int Main(string[] args)
@@ -133,6 +147,10 @@ public static unsafe class App
         // An exit with no "process exit" line in the log was a native crash or an outside kill, not a normal close
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
             Paths.Log($"[DIAG][Session] process exit code={Environment.ExitCode} after {Environment.TickCount64 - _sessionStartMs} ms");
+        // Memory over a session: managed heap vs everything else (mpv, GPU driver, caches). Every 10 min, or every 3 s
+        // with FLUX_MEMLOG set (for measurements).
+        int memEveryMs = Environment.GetEnvironmentVariable("FLUX_MEMLOG") is { Length: > 0 } ? 3000 : 600_000;
+        _memTimer = new System.Threading.Timer(_ => LogMemory(), null, memEveryMs, memEveryMs);
         TaskScheduler.UnobservedTaskException += (_, ev) =>
         {
             Paths.LogError("UnobservedTask", "background task faulted", ev.Exception);
