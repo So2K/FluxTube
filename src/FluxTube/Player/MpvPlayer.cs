@@ -104,6 +104,13 @@ public sealed class MpvPlayer : IDisposable
     public const int MaxVolume = 300;
 
     /// <summary>
+    /// Hardware decoding through D3D11 only. "auto-copy" as the fallback let mpv pick nvdec-copy whenever the video was
+    /// switched back on after being hidden (minimized, another page, Game Mode): that starts a CUDA context and the
+    /// process grew from ~410 MB to ~1060 MB private (measured 2026-12-22). d3d11va-copy keeps the same decoder.
+    /// </summary>
+    public const string HwdecList = "d3d11va,d3d11va-copy";
+
+    /// <summary>
     /// Shared reference audio pipeline configuration used by MpvPlayer, BgPlayers, and SelfTestAudioPipeline.
     /// IMPORTANT: mpv's OPT_KEYVALUELIST (`audio-swresample-o`) separates key=value pairs with a COMMA (`,`), NEVER a colon (`:`)!
     /// </summary>
@@ -389,8 +396,8 @@ public sealed class MpvPlayer : IDisposable
             Opt(ctx, "audio-wait-open", "0");
             Opt(ctx, "osd-on-seek", "no");
             // Zero-copy d3d11va directly shares NVDEC/D3D11VA textures with gpu-next (0% GPU->CPU readback stalls under 99% Unreal/DX12 load!),
-            // falling back to auto-copy only if a codec/driver cannot use zero-copy.
-            Opt(ctx, "hwdec", "d3d11va,auto-copy");
+            // falling back to d3d11va-copy only if a codec/driver cannot use zero-copy (see HwdecList).
+            Opt(ctx, "hwdec", HwdecList);
             Opt(ctx, "hwdec-extra-frames", "8");
             Opt(ctx, "idle", "yes");
             Opt(ctx, "input-ipc-server", @"\\.\pipe\fluxtube-mpv-" + Environment.ProcessId);
@@ -824,7 +831,7 @@ public sealed class MpvPlayer : IDisposable
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so there is zero start/sync race
         Paused = startPaused;
         Set("pause", startPaused ? "yes" : "no");
-        Set("hwdec", _forceSwDecode ? "no" : "d3d11va,auto-copy");
+        Set("hwdec", _forceSwDecode ? "no" : HwdecList);
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string> { startSeconds > 0.3 ? $"start={startSeconds.ToString("0.00", CultureInfo.InvariantCulture)}" : "start=0" };
@@ -920,7 +927,7 @@ public sealed class MpvPlayer : IDisposable
         // Set pause, vid, aid, hwdec strictly BEFORE loadfile so mpv opens both tracks cleanly in sync
         Paused = keepPause;
         Set("pause", keepPause ? "yes" : "no");
-        Set("hwdec", _forceSwDecode ? "no" : "d3d11va,auto-copy");
+        Set("hwdec", _forceSwDecode ? "no" : HwdecList);
         Set("vid", VideoEnabled ? "auto" : "no");
         Set("aid", "auto");
         var opts = new List<string>();

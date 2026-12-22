@@ -78,7 +78,7 @@ public static class PreviewPlayer
                     mpv_set_option_string(ctx, "wid", hwnd.ToInt64().ToString());
                     mpv_set_option_string(ctx, "vo", "gpu-next");
                     mpv_set_option_string(ctx, "gpu-api", "d3d11");
-                    mpv_set_option_string(ctx, "hwdec", "auto-safe");
+                    mpv_set_option_string(ctx, "hwdec", MpvPlayer.HwdecList);
                     mpv_set_option_string(ctx, "aid", "no");
                     mpv_set_option_string(ctx, "mute", "yes");
                     mpv_set_option_string(ctx, "osc", "no");

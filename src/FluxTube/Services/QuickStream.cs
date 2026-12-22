@@ -283,7 +283,12 @@ public static class QuickStream
             && !(e.Task.IsCompleted && (!e.Task.IsCompletedSuccessfully || e.Task.Result == null)))
             return e.Task;
         var t = PlayerAsync(c, id, visitor);
-        TrimCache(_apiCache, 300);
+        // A parsed player answer is a JsonNode tree of several hundred KB: 300 of them (every warmed card over a long
+        // session) were a big share of the managed heap. The cards on screen and the last few clicked are what pays off.
+        // Oldest first (smallest Until = stored earliest): a trim in hash order dropped cards that were on screen.
+        if (_apiCache.Count > 64)
+            foreach (var old in _apiCache.OrderBy(x => x.Value.Until).Take(_apiCache.Count - 48).Select(x => x.Key).ToList())
+                _apiCache.TryRemove(old, out _);
         _apiCache[key] = (now + 40 * 60_000, t);
         return t;
     }

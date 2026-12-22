@@ -1299,7 +1299,11 @@ public sealed class InnerTube
         var now = Environment.TickCount64;
         var key = playlistId == null ? videoId : videoId + "|" + playlistId;
         if (_watch.TryGetValue(key, out var e) && !e.Task.IsFaulted && !e.Task.IsCanceled && now - e.At < 600_000) return e.Task;
-        if (_watch.Count > 120) _watch.Clear();
+        // each entry carries the description, chapters, related cards and comment tokens: keep the recent ones only
+        // (stale ones first, then the oldest: a full clear also dropped the next-video and hover prefetches just made)
+        if (_watch.Count > 40)
+            foreach (var old in _watch.OrderBy(x => now - x.Value.At >= 600_000 ? 0 : 1).ThenBy(x => x.Value.At).Take(_watch.Count - 30).Select(x => x.Key).ToList())
+                _watch.TryRemove(old, out _);
         var t = Task.Run(() => WatchAsync(videoId, default, playlistId));
         _watch[key] = (t, now);
         return t;
