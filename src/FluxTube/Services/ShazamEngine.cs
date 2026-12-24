@@ -35,6 +35,18 @@ public static class ShazamEngine
         double LastSeenSec)
     {
         public string SearchQuery => $"{Artist} - {Title}";
+        /// <summary>Shazam's time skew of the match (0 = same speed as the catalog recording).</summary>
+        public double TimeSkew { get; init; }
+        /// <summary>How many times Shazam users tagged this track: random look-alike matches are obscure uploads.</summary>
+        public long TagCount { get; init; }
+        /// <summary>The track is in the Apple Music catalog (numeric id), not only a user upload.</summary>
+        public bool Catalog { get; init; }
+        /// <summary>Playback-speed factor the audio was corrected by before the match (1 = as heard).</summary>
+        public double SpeedFix { get; init; } = 1.0;
+        /// <summary>The correction was tempo only (pitch kept), not pitch and speed together.</summary>
+        public bool TempoOnly { get; init; }
+        /// <summary>For a pitch-and-tempo combination: the tempo part applied after the pitch part (1 = none).</summary>
+        public double ThenTempo { get; init; } = 1.0;
     }
 
     public const int SampleRate44k = 44100;
@@ -350,6 +362,17 @@ public static class ShazamEngine
         double totalDurationSec,
         CancellationToken ct = default)
     {
+        var sw = Stopwatch.StartNew();
+        var hit = await RecognizeMomentCoreAsync(mediaUrl, currentSec, totalDurationSec, ct).ConfigureAwait(false);
+        Paths.Log($"shazam moment @{currentSec:0.#}s: {(hit != null ? $"{hit.Artist} - {hit.Title} (x{hit.SpeedFix:0.##}, skew {hit.TimeSkew:0.####}, tags {hit.TagCount})" : "nothing")} in {sw.ElapsedMilliseconds} ms, decoded {_lastDecodedSec:0.#} s");
+        return hit;
+    }
+
+    private static double _lastDecodedSec;
+
+    private static async Task<RecognizedTrack?> RecognizeMomentCoreAsync(string mediaUrl, double currentSec, double totalDurationSec, CancellationToken ct)
+    {
+        _lastDecodedSec = 0;
         double decodeStart = Math.Max(0, currentSec - 6.0);
         double decodeDur = 18.0;
         if (totalDurationSec > 20.0 && decodeStart + decodeDur > totalDurationSec)
@@ -357,6 +380,7 @@ public static class ShazamEngine
 
         var (stereo, channels) = await ExtractStereo44kAsync(mediaUrl, decodeStart, decodeDur, ct).ConfigureAwait(false);
         int totalFrames = channels > 0 ? stereo.Length / channels : 0;
+        _lastDecodedSec = totalFrames / (double)SampleRate44k; // 0 here means the sound could not be read at all
         if (totalFrames >= SampleRate44k * 3)
         {
             double centerRel = Math.Clamp(currentSec - decodeStart, 0, Math.Max(0, totalFrames / (double)SampleRate44k - 4.0));
@@ -370,6 +394,10 @@ public static class ShazamEngine
                 (Math.Max(0, centerRel + 1.5), 9.5),
             ];
 
+            // A doubtful answer (a re-upload, a "slowed + reverb" edit, an obscure upload) is kept while the other slices look
+            // for the catalog original; two slices giving the same doubtful answer settle it.
+            RecognizedTrack? provisional = null;
+            int sliceNo = 0;
             foreach (var (relStart, winSec) in candidates)
             {
                 if (ct.IsCancellationRequested) break;
@@ -377,9 +405,16 @@ public static class ShazamEngine
                 int fLen = Math.Min((int)Math.Round(winSec * SampleRate44k), totalFrames - fStart);
                 if (fLen < SampleRate44k * 3) continue;
 
-                var hit = await RecognizeStereoFramesAsync(stereo, channels, fStart, fLen, decodeStart + relStart, ct).ConfigureAwait(false);
-                if (hit != null) return hit;
+                bool first = provisional == null && sliceNo++ < 2;
+                bool deep = first && winSec >= 10.0; // the long slice also tries sped-up / slowed versions
+                var hit = await RecognizeStereoFramesAsync(stereo, channels, fStart, fLen, decodeStart + relStart, ct, deep,
+                    checkWeak: first, allowSweep: first).ConfigureAwait(false);
+                if (hit == null) continue;
+                if (IsStrong(hit)) return hit;
+                if (provisional == null) provisional = hit;
+                else if (SameSong(provisional, hit)) return provisional;
             }
+            if (provisional != null) return provisional;
         }
 
         // Fallback check 14s earlier if the exact playhead was inside a pure music pause/SFX gap
@@ -583,7 +618,10 @@ public static class ShazamEngine
         int startFrame,
         int frameCount,
         double timestampSec,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool deep = false,
+        bool checkWeak = false,
+        bool allowSweep = true)
     {
         if (frameCount < SampleRate44k * 3) return null;
 
@@ -592,25 +630,38 @@ public static class ShazamEngine
         if (rmsMid < 0.00045f) return null; // near-digital silence
 
         // For 10s slices where speech might pollute only half the slice, try a crisp 6.5s Mid sub-window first, or full Mid
-        var hitMid = await RecognizeMono44kAsync(mid, timestampSec, frameCount / (double)SampleRate44k, ct).ConfigureAwait(false);
-        if (hitMid != null) return hitMid;
+        // A doubtful answer (an upload, not a catalog track at normal speed) from any pass is kept and weighed at the end
+        // against the speed-corrected tries, which always run on the plain mix (the voice-cancelled one is too thin for them).
+        double sliceSec = frameCount / (double)SampleRate44k;
+        bool sweepAllowed = allowSweep && (deep || checkWeak);
+        RecognizedTrack? doubtful = null;
 
-        if (frameCount >= SampleRate44k * 9 && !ct.IsCancellationRequested)
+        var hitMid = await RecognizeMono44kAsync(mid, timestampSec, sliceSec, ct, noSweep: true).ConfigureAwait(false);
+        if (hitMid != null && (IsStrong(hitMid) || !allowSweep || (!sweepAllowed && !LooksLikeEdit(hitMid)))) return hitMid;
+        doubtful = hitMid;
+
+        if (doubtful == null && frameCount >= SampleRate44k * 9 && !ct.IsCancellationRequested)
         {
             // Quick 6s Mid sub-slice (matches Chrome extension's capture6s behavior between narrator sentences!)
             int subLen = SampleRate44k * 6;
-            var hitSub = await RecognizeMono44kAsync(mid.AsMemory(0, subLen), timestampSec, 6.0, ct).ConfigureAwait(false);
-            if (hitSub != null) return hitSub;
+            var hitSub = await RecognizeMono44kAsync(mid.AsMemory(0, subLen), timestampSec, 6.0, ct, noSweep: true).ConfigureAwait(false);
+            if (hitSub != null && (IsStrong(hitSub) || !allowSweep || (!sweepAllowed && !LooksLikeEdit(hitSub)))) return hitSub;
+            doubtful = hitSub;
         }
 
         // 2. Stereo Side (L - R) Vocal-Cancelled Pass: cancels center-panned YouTuber commentary by 30–50 dB!
-        if (!ct.IsCancellationRequested && channels >= 2 && TryBuildSideVocalCancelled(stereo, startFrame, frameCount, rmsMid, out float[] side))
+        if (doubtful == null && !ct.IsCancellationRequested && channels >= 2 && TryBuildSideVocalCancelled(stereo, startFrame, frameCount, rmsMid, out float[] side))
         {
-            var hitSide = await RecognizeMono44kAsync(side, timestampSec, frameCount / (double)SampleRate44k, ct).ConfigureAwait(false);
-            if (hitSide != null) return hitSide;
+            var hitSide = await RecognizeMono44kAsync(side, timestampSec, sliceSec, ct, noSweep: true).ConfigureAwait(false);
+            if (hitSide != null && (IsStrong(hitSide) || !allowSweep || (!sweepAllowed && !LooksLikeEdit(hitSide)))) return hitSide;
+            doubtful = hitSide;
         }
 
-        return null;
+        // 3. A doubtful answer, or (on the long slice) nothing at all: maybe a sped-up / slowed edit
+        if (allowSweep && !ct.IsCancellationRequested && ((doubtful != null && (sweepAllowed || LooksLikeEdit(doubtful))) || deep))
+            return await SpeedSweepAsync(mid, timestampSec, sliceSec, doubtful, ct).ConfigureAwait(false);
+
+        return doubtful;
     }
 
     private static float[] BuildMidMono(float[] buf, int channels, int startFrame, int frameCount, out float rms)
@@ -724,17 +775,220 @@ public static class ShazamEngine
 
     // ---------------- Official Shazam Chrome Extension API (`match_extensionv2`) + Native Fallback ----------------
 
+    // Speed factors of common edits: sped up 1.06-1.33x (pitch rises with it), slowed 0.8-0.92x. The clip is handed to
+    // the fingerprinter with its sample rate divided by the factor, which plays it back at the original speed and pitch.
+    private static readonly double[] SpeedFixes = [1.12, 1.25, 0.85, 1.06, 1.18, 0.92, 1.33, 0.8];
+
+    private static readonly double[] TempoFixes = [1.2, 1.1, 0.85];
+    private static readonly (double Pitch, double Tempo)[] ComboFixes = [(1.12, 1.06), (1.18, 1.06), (1.12, 1.12), (1.06, 1.1), (1.25, 1.06), (0.9, 0.94)];
+
+    /// <summary>Slows a clip that was sped up by <paramref name="factor"/> without changing its pitch (ffmpeg atempo).</summary>
+    private static async Task<float[]?> StretchTempoAsync(string ffmpeg, ReadOnlyMemory<float> mono, double factor, CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ffmpeg)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            foreach (var a in new[] { "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", "44100", "-ac", "1", "-i", "pipe:0",
+                         "-af", "atempo=" + (1.0 / factor).ToString("0.#####", CultureInfo.InvariantCulture), "-f", "f32le", "pipe:1" })
+                psi.ArgumentList.Add(a);
+            using var proc = Process.Start(psi);
+            if (proc == null) return null;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            using var reg = timeout.Token.Register(() => { try { if (!proc.HasExited) proc.Kill(true); } catch { } });
+            _ = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+            var bytes = MemoryMarshal.AsBytes(mono.Span).ToArray();
+            var write = Task.Run(async () =>
+            {
+                // (a killed or failed ffmpeg breaks the pipe: that is reported by the read side, not as a stray task error)
+                try { await proc.StandardInput.BaseStream.WriteAsync(bytes, timeout.Token).ConfigureAwait(false); }
+                catch { }
+                finally { try { proc.StandardInput.Close(); } catch { } }
+            });
+            using var ms = new MemoryStream(bytes.Length * 2);
+            await proc.StandardOutput.BaseStream.CopyToAsync(ms, 65536, timeout.Token).ConfigureAwait(false);
+            await write.ConfigureAwait(false);
+            await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            int n = (int)(ms.Length / sizeof(float));
+            if (n < 4096) return null;
+            var outF = new float[n];
+            Buffer.BlockCopy(ms.GetBuffer(), 0, outF, 0, n * sizeof(float));
+            return outF;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { Paths.Log("shazam atempo: " + ex.Message); return null; }
+    }
+
+    /// <summary>The answer itself says the clip runs at another speed: a skewed match or a "sped up" re-upload.</summary>
+    private static bool SpeedSignal(RecognizedTrack t) => Math.Abs(t.TimeSkew) >= SkewOk || LooksLikeEdit(t);
+
+    private static bool LooksLikeEdit(RecognizedTrack t)
+    {
+        var s = (t.Title + " " + t.Artist).ToLowerInvariant();
+        return s.Contains("sped up") || s.Contains("speed up") || s.Contains("spedup") || s.Contains("slowed")
+            || s.Contains("nightcore") || s.Contains("reverb") || s.Contains("speed)") || s.Contains("ускор") || s.Contains("замедл");
+    }
+
+    /// <summary>
+    /// Plays a clip that was sped up by <paramref name="factor"/> (pitch with it) back at the original speed: the output is
+    /// factor times longer, linear interpolation (the fingerprint only looks below 5.5 kHz, so the aliasing does not matter).
+    /// </summary>
+    private static float[] UndoSpeed(ReadOnlySpan<float> src, double factor)
+    {
+        int outLen = (int)(src.Length * factor);
+        var dst = new float[outLen];
+        double step = 1.0 / factor;
+        for (int i = 0; i < outLen; i++)
+        {
+            double pos = i * step;
+            int idx = (int)pos;
+            if (idx >= src.Length - 1) { dst[i] = src[^1]; continue; }
+            float frac = (float)(pos - idx);
+            dst[i] = src[idx] + (src[idx + 1] - src[idx]) * frac;
+        }
+        return dst;
+    }
+
+    /// <summary>A catalog track at normal speed that is not a fan re-upload of a sped/slowed edit.</summary>
+    // (a true match at the same speed skews by 1e-4 or less; a look-alike on a slowed clip came back at 0.015)
+    private const double SkewOk = 0.008;
+    private static bool IsStrong(RecognizedTrack t) => t.Catalog && Math.Abs(t.TimeSkew) < SkewOk && !LooksLikeEdit(t);
+
+    /// <summary>One try on a corrected clip: pitch-and-speed undone by resampling, or (tempo) only the speed by ffmpeg atempo.</summary>
+    private static async Task<RecognizedTrack?> QueryCorrectedAsync(
+        ReadOnlyMemory<float> mono44k, double factor, bool tempo, double timestampSec, double sliceDurationSec, CancellationToken ct,
+        double thenTempo = 1.0)
+    {
+        ReadOnlyMemory<float> clip = mono44k;
+        if (factor != 1.0)
+        {
+            if (tempo)
+            {
+                if (Paths.Ffmpeg is not { Length: > 0 } ff || !File.Exists(ff)) return null;
+                var stretched = await StretchTempoAsync(ff, mono44k, factor, ct).ConfigureAwait(false);
+                if (stretched == null) return null;
+                clip = stretched;
+            }
+            else clip = UndoSpeed(mono44k.Span, factor); // (sigx's own sample-rate argument does not undo it: measured)
+        }
+        if (thenTempo != 1.0)
+        {
+            // pitch and tempo changed by different amounts: after the pitch is undone, the rest of the speed-up remains
+            if (Paths.Ffmpeg is not { Length: > 0 } ff2 || !File.Exists(ff2)) return null;
+            var stretched = await StretchTempoAsync(ff2, clip, thenTempo, ct).ConfigureAwait(false);
+            if (stretched == null) return null;
+            clip = stretched;
+        }
+        var sig = await SigxWorker.ExtractSignatureAsync(clip, SampleRate44k, ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(sig)) return null;
+        var h = await QueryMatchExtensionV2Async(sig, timestampSec, sliceDurationSec, ct).ConfigureAwait(false);
+        return h == null ? null : h with { SpeedFix = factor * thenTempo, TempoOnly = tempo, ThenTempo = thenTempo };
+    }
+
+    private static async Task<RecognizedTrack?> SpeedSweepAsync(
+        ReadOnlyMemory<float> mono44k, double timestampSec, double sliceDurationSec, RecognizedTrack? asHeard, CancellationToken ct)
+    {
+        var hits = new List<RecognizedTrack>();
+        if (asHeard != null) hits.Add(asHeard);
+        try
+        {
+            for (int batch = 0; batch < SpeedFixes.Length && !ct.IsCancellationRequested; batch += 4)
+            {
+                var got = await Task.WhenAll(SpeedFixes.Skip(batch).Take(4)
+                    .Select(f => QueryCorrectedAsync(mono44k, f, false, timestampSec, sliceDurationSec, ct))).ConfigureAwait(false);
+                foreach (var h in got) if (h != null) hits.Add(h);
+                if (hits.Any(IsStrong)) break;
+            }
+            // Tempo-only edits (faster, same pitch), only when the pitch tries found no catalog track at normal speed
+            if (!hits.Any(IsStrong) && !ct.IsCancellationRequested)
+            {
+                var got = await Task.WhenAll(TempoFixes
+                    .Select(f => QueryCorrectedAsync(mono44k, f, true, timestampSec, sliceDurationSec, ct))).ConfigureAwait(false);
+                foreach (var h in got) if (h != null) hits.Add(h);
+            }
+            // Nothing heard at all yet (the long slice of "playing now"): pitch and tempo raised by different amounts
+            if (asHeard == null && !hits.Any(IsStrong) && !ct.IsCancellationRequested)
+            {
+                var got = await Task.WhenAll(ComboFixes
+                    .Select(c => QueryCorrectedAsync(mono44k, c.Pitch, false, timestampSec, sliceDurationSec, ct, c.Tempo))).ConfigureAwait(false);
+                foreach (var h in got) if (h != null) hits.Add(h);
+            }
+
+            // A look-alike comes from one try on one piece of sound; the real track is found again on another part of the
+            // clip with the same correction. Answers that more than one try agreed on need no such check.
+            foreach (var (cand, agreed) in RankHits(hits).Take(2))
+            {
+                if (ct.IsCancellationRequested) break;
+                // a popular catalog track landing on almost exactly zero skew is not a look-alike (those skewed 0.01-0.1;
+                // the confirmation on a shorter piece missed a true slowed match once)
+                // (two neighbouring corrections can return the same look-alike, so against an answer as heard they still confirm)
+                bool ok = (agreed && (asHeard == null || cand.SpeedFix == 1.0)) || (cand.Catalog && cand.TagCount >= 50_000 && Math.Abs(cand.TimeSkew) < 0.002 && !LooksLikeEdit(cand));
+                if (!ok)
+                {
+                    int len = mono44k.Length;
+                    var part = len >= SampleRate44k * 9 ? mono44k[(int)(len * 0.35)..] : mono44k[..(int)(len * 0.65)];
+                    var again = await QueryCorrectedAsync(part, cand.ThenTempo != 1.0 ? cand.SpeedFix / cand.ThenTempo : cand.SpeedFix, cand.TempoOnly, timestampSec, sliceDurationSec, ct, cand.ThenTempo).ConfigureAwait(false);
+                    ok = again != null && SameSong(again, cand);
+                }
+                if (ok)
+                {
+                    if (!ReferenceEquals(cand, asHeard))
+                        Paths.Log($"shazam speed fix x{cand.SpeedFix:0.##}{(cand.TempoOnly ? " tempo" : "")}: {cand.Artist} - {cand.Title}"
+                                  + (asHeard != null ? $" (as heard: {asHeard.Artist} - {asHeard.Title})" : ""));
+                    return cand;
+                }
+                Paths.Log($"shazam: unconfirmed {cand.Artist} - {cand.Title} (x{cand.SpeedFix:0.##}, skew {cand.TimeSkew:0.####})");
+            }
+            // Nothing better and nothing confirmed: the answer as heard stands, as before the speed tries existed. A live or
+            // other recording of the same piece matches with a real tempo skew and is often too fragile to confirm on less sound.
+            return asHeard;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return asHeard; }
+    }
+
+    private static bool SameSong(RecognizedTrack a, RecognizedTrack b) =>
+        (!string.IsNullOrEmpty(a.Key) && a.Key == b.Key)
+        || (string.Equals(a.Title, b.Title, StringComparison.OrdinalIgnoreCase) && string.Equals(a.Artist, b.Artist, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Several answers for one clip (as heard + corrected tries), best first: the same track from more than one try, then a
+    /// catalog track over an upload, a popular one over an obscure one, the original over a "sped up" re-upload, less skew.
+    /// </summary>
+    private static IEnumerable<(RecognizedTrack Hit, bool Agreed)> RankHits(List<RecognizedTrack> hits) =>
+        hits.GroupBy(h => (h.Artist + "|" + h.Title).ToLowerInvariant())
+            .Select(g =>
+            {
+                var rep = g.OrderBy(h => Math.Abs(h.TimeSkew)).First();
+                int n = g.Count();
+                double score = n * 6 + (rep.Catalog ? 6 : 0) + 2 * Math.Log10(rep.TagCount + 1) - (LooksLikeEdit(rep) ? 5 : 0) - Math.Abs(rep.TimeSkew) * 40;
+                return (Hit: rep, Agreed: n >= 2, Score: score);
+            })
+            .OrderByDescending(x => x.Score)
+            .Select(x => (x.Hit, x.Agreed));
     private static async Task<RecognizedTrack?> RecognizeMono44kAsync(
         ReadOnlyMemory<float> mono44k,
         double timestampSec,
         double sliceDurationSec,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool sweepOnMiss = false,
+        bool sweepOnWeak = false,
+        bool noSweep = false)
     {
         // 1. Primary path: Official Shazam Browser Extension sigx.wasm + match_extensionv2
         string? sigB64 = await SigxWorker.ExtractSignatureAsync(mono44k, SampleRate44k, ct).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(sigB64))
         {
-            return await QueryMatchExtensionV2Async(sigB64, timestampSec, sliceDurationSec, ct).ConfigureAwait(false);
+            var hit = await QueryMatchExtensionV2Async(sigB64, timestampSec, sliceDurationSec, ct).ConfigureAwait(false);
+            bool sweep = !noSweep && (hit == null
+                ? sweepOnMiss
+                : !IsStrong(hit) && (sweepOnWeak || SpeedSignal(hit)));
+            if (!sweep) return hit;
+            // Nothing, or a doubtful look-alike: the clip may be a sped-up / slowed edit (Shorts, TikTok, nightcore)
+            return await SpeedSweepAsync(mono44k, timestampSec, sliceDurationSec, hit, ct).ConfigureAwait(false);
         }
 
         // 2. Fallback path (if neither deno.exe nor node.exe exists): downsample 44.1k -> 16k and run pure C# .sig v1
@@ -773,6 +1027,8 @@ public static class ShazamEngine
             }
 
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (Environment.GetEnvironmentVariable("FLUX_SHZLOG") is { Length: > 0 })
+                Paths.Log("shazam raw: " + json[..Math.Min(4000, json.Length)]);
             var root = JsonNode.Parse(json);
             if (root?["results"]?["matches"] is not JsonArray matches || matches.Count == 0)
                 return null;
@@ -806,6 +1062,20 @@ public static class ShazamEngine
                 genre ??= iGenre;
             }
 
+            double skew = 0;
+            if (attrs.S("webUrl") is { } fullUrl)
+            {
+                int si = fullUrl.IndexOf("timeSkew=", StringComparison.Ordinal);
+                if (si >= 0)
+                {
+                    int se = fullUrl.IndexOf('&', si);
+                    var sv = se > si ? fullUrl[(si + 9)..se] : fullUrl[(si + 9)..];
+                    double.TryParse(sv, NumberStyles.Float, CultureInfo.InvariantCulture, out skew);
+                }
+            }
+            long tags = 0;
+            try { tags = m["tagCount"]?.GetValue<long>() ?? 0; } catch { }
+
             return new RecognizedTrack(
                 trackId,
                 title,
@@ -816,7 +1086,12 @@ public static class ShazamEngine
                 cover,
                 webUrl,
                 timestampSec,
-                timestampSec + Math.Max(6.0, sliceDurationSec));
+                timestampSec + Math.Max(6.0, sliceDurationSec))
+            {
+                TimeSkew = skew,
+                TagCount = tags,
+                Catalog = !string.IsNullOrEmpty(adamId) && adamId.All(char.IsAsciiDigit),
+            };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
