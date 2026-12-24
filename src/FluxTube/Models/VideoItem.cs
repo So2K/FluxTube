@@ -186,6 +186,12 @@ public sealed class WatchInfo
     public bool HasPaidPromotion { get; set; }
     /// <summary>Initial InnerTube live_chat/get_live_chat continuation token when this video is a LIVE stream with chat.</summary>
     public string? LiveChatToken { get; set; }
+    /// <summary>
+    /// The description's "Music" section: the songs YouTube's Content ID matched in this video (title, artist, the
+    /// song's own YouTube video id). Exact where present: on 40 real edits and vlogs it named the song for 27, including
+    /// ones Shazam's fingerprint could not find.
+    /// </summary>
+    public List<(string Title, string Artist, string? SongVideoId)> Music { get; } = [];
 }
 
 public sealed record LiveChatMessage(

@@ -1680,6 +1680,21 @@ public sealed class InnerTube
             foreach (var s in sorts)
                 if (s.S("title") is { } st && s.S("serviceEndpoint", "continuationCommand", "token") is { } tk)
                     info.CommentSorts.Add((st, tk, s?["selected"]?.GetValue<bool>() ?? false));
+        // "Music" in the description: a card list of square song cards (people and places come in a separate attributes
+        // section, key moments as macro markers), so any card list of videoAttributeViewModel cards is the music list
+        J.Walk(data, (k, x) =>
+        {
+            if (k != "horizontalCardListRenderer" || x.P("cards") is not JsonArray cards) return true;
+            foreach (var c in cards)
+                if (c.P("videoAttributeViewModel") is { } va && va.S("title") is { Length: > 0 } st
+                    && va.S("onTap", "innertubeCommand", "watchEndpoint", "videoId") is { Length: 11 }) // a song card opens the song's video
+                {
+                    var artist = va.S("subtitle") ?? "";
+                    if (!info.Music.Exists(m => m.Title == st && m.Artist == artist))
+                        info.Music.Add((st, artist, va.S("onTap", "innertubeCommand", "watchEndpoint", "videoId")));
+                }
+            return false;
+        });
         if (data.P("engagementPanels") is JsonArray panels)
             foreach (var p in panels)
                 if (p.S("engagementPanelSectionListRenderer", "panelIdentifier")?.Contains("comment") == true)

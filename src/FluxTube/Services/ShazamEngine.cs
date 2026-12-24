@@ -49,7 +49,29 @@ public static class ShazamEngine
         public double ThenTempo { get; init; } = 1.0;
         /// <summary>In a scan: how many probes found this track.</summary>
         public int Seen { get; init; } = 1;
+        /// <summary>Where the answer comes from when not from the fingerprint: the video's own music data (null = heard).</summary>
+        public KnownMusic.From? KnownFrom { get; init; }
+        /// <summary>The fingerprint's answer is also a song the video is known to contain.</summary>
+        public bool KnownConfirmed { get; init; }
     }
+
+    /// <summary>A song the video is known to contain, shown as an answer when the fingerprint found nothing.</summary>
+    public static RecognizedTrack FromKnown(KnownMusic.Track k, double atSec) =>
+        new("known:" + KnownMusic.Bare(k.Artist + " " + k.Title), k.Title, k.Artist, null, null, null,
+            k.SongVideoId is { Length: 11 } id ? $"https://i.ytimg.com/vi/{id}/mqdefault.jpg" : null, null, atSec, atSec)
+        { KnownFrom = k.Source, Catalog = k.Source == KnownMusic.From.YouTube };
+
+    /// <summary>The one song the video is known to contain, if there is exactly one (YouTube's own list first).</summary>
+    private static KnownMusic.Track? SingleKnown(IReadOnlyList<KnownMusic.Track>? known)
+    {
+        if (known == null) return null;
+        // YouTube's own list only: a lone description line may be anything ("Music: link below")
+        var yt = known.Where(k => k.Source == KnownMusic.From.YouTube).ToList();
+        return yt.Count == 1 ? yt[0] : null;
+    }
+
+    private static RecognizedTrack? WithKnown(RecognizedTrack? h, IReadOnlyList<KnownMusic.Track>? known) =>
+        h != null && KnownMusic.Match(known, h.Title, h.Artist) != null ? h with { KnownConfirmed = true } : null;
 
     public const int SampleRate44k = 44100;
     private const int SampleRate16k = 16000;
@@ -362,17 +384,24 @@ public static class ShazamEngine
         string mediaUrl,
         double currentSec,
         double totalDurationSec,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<KnownMusic.Track>? known = null)
     {
         var sw = Stopwatch.StartNew();
-        var hit = await RecognizeMomentCoreAsync(mediaUrl, currentSec, totalDurationSec, ct).ConfigureAwait(false);
-        Paths.Log($"shazam moment @{currentSec:0.#}s: {(hit != null ? $"{hit.Artist} - {hit.Title} (x{hit.SpeedFix:0.##}, skew {hit.TimeSkew:0.####}, tags {hit.TagCount})" : "nothing")} in {sw.ElapsedMilliseconds} ms, decoded {_lastDecodedSec:0.#} s");
+        var hit = await RecognizeMomentCoreAsync(mediaUrl, currentSec, totalDurationSec, ct, known).ConfigureAwait(false);
+        if (hit == null && !ct.IsCancellationRequested && SingleKnown(known) is { } only)
+        {
+            // nothing heard that can be trusted, but the video names its one song: that is the answer
+            hit = FromKnown(only, -1); // not heard here: no time, no seek
+        }
+        Paths.Log($"shazam moment @{currentSec:0.#}s: {(hit != null ? $"{hit.Artist} - {hit.Title} (x{hit.SpeedFix:0.##}, skew {hit.TimeSkew:0.####}, tags {hit.TagCount}, known {(hit.KnownFrom?.ToString() ?? (hit.KnownConfirmed ? "confirmed" : "-"))})" : "nothing")} in {sw.ElapsedMilliseconds} ms, decoded {_lastDecodedSec:0.#} s");
         return hit;
     }
 
     private static double _lastDecodedSec;
 
-    private static async Task<RecognizedTrack?> RecognizeMomentCoreAsync(string mediaUrl, double currentSec, double totalDurationSec, CancellationToken ct)
+    private static async Task<RecognizedTrack?> RecognizeMomentCoreAsync(string mediaUrl, double currentSec, double totalDurationSec, CancellationToken ct,
+        IReadOnlyList<KnownMusic.Track>? known)
     {
         _lastDecodedSec = 0;
         double decodeStart = Math.Max(0, currentSec - 6.0);
@@ -413,6 +442,7 @@ public static class ShazamEngine
                 var hit = await RecognizeStereoFramesAsync(stereo, channels, fStart, fLen, decodeStart + relStart, ct, deep,
                     checkWeak: first, allowSweep: first).ConfigureAwait(false);
                 if (hit == null) continue;
+                if (WithKnown(hit, known) is { } named) return named; // a song the video is known to contain needs no second hearing
                 if (provisional != null && (SameSong(provisional, hit) || SameTitle(provisional, hit))) return provisional;
                 // (a doubtful upload gets the same check: a live recording or an obscure but real track comes back)
                 if (Obvious(hit) || await ConfirmInBufferAsync(hit, stereo, channels, totalFrames, decodeStart, ct).ConfigureAwait(false))
@@ -431,6 +461,7 @@ public static class ShazamEngine
             if (backFrames >= SampleRate44k * 3)
             {
                 var back = await RecognizeStereoFramesAsync(stBack, chBack, 0, backFrames, backStart, ct).ConfigureAwait(false);
+                if (WithKnown(back, known) is { } namedBack) return namedBack;
                 if (back != null && (Obvious(back) || await ConfirmInBufferAsync(back, stBack, chBack, backFrames, backStart, ct).ConfigureAwait(false)))
                     return back;
                 heldBack ??= back;
@@ -491,13 +522,14 @@ public static class ShazamEngine
         double totalDurationSec,
         Action<int, int, double>? onProgress,
         Action<RecognizedTrack>? onTrackFound,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<KnownMusic.Track>? known = null)
     {
         double from = Math.Max(0, centerSec - 150.0);
         double to = totalDurationSec > 0 ? Math.Min(totalDurationSec, centerSec + 150.0) : centerSec + 150.0;
         if (to - from < 12.0 && totalDurationSec > 12.0)
             to = Math.Min(totalDurationSec, from + 300.0);
-        return ScanRangeAsync(mediaUrl, from, to, strideSec: 15.0, onProgress, onTrackFound, ct);
+        return ScanRangeAsync(mediaUrl, from, to, strideSec: 15.0, onProgress, onTrackFound, ct, known, addUnheard: false);
     }
 
     // ---------------- Mode 2: Full Video Multi-Track Scanner ----------------
@@ -507,14 +539,15 @@ public static class ShazamEngine
         double totalDurationSec,
         Action<int, int, double>? onProgress,
         Action<RecognizedTrack>? onTrackFound,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<KnownMusic.Track>? known = null)
     {
         double dur = totalDurationSec > 5 ? totalDurationSec : 600.0;
         double stride = dur <= 480 ? 18.0
             : dur <= 1800 ? 24.0
             : dur <= 5400 ? 40.0
             : 60.0;
-        return ScanRangeAsync(mediaUrl, 0, dur, stride, onProgress, onTrackFound, ct);
+        return ScanRangeAsync(mediaUrl, 0, dur, stride, onProgress, onTrackFound, ct, known, addUnheard: true);
     }
 
     private static async Task<List<RecognizedTrack>> ScanRangeAsync(
@@ -524,7 +557,9 @@ public static class ShazamEngine
         double strideSec,
         Action<int, int, double>? onProgress,
         Action<RecognizedTrack>? onTrackFound,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<KnownMusic.Track>? known = null,
+        bool addUnheard = false)
     {
         var found = new List<RecognizedTrack>();
         var foundLock = new object();
@@ -604,8 +639,16 @@ public static class ShazamEngine
         List<RecognizedTrack> result;
         lock (foundLock) result = [.. found];
         if (!ct.IsCancellationRequested)
-            result = await ConfirmSingleHitsAsync(mediaUrl, result, ct).ConfigureAwait(false);
-        result.Sort((a, b) => a.FirstSeenSec.CompareTo(b.FirstSeenSec));
+            result = await ConfirmSingleHitsAsync(mediaUrl, result, ct, known).ConfigureAwait(false);
+        for (int i = 0; i < result.Count; i++)
+            if (WithKnown(result[i], known) is { } named) result[i] = named;
+        if (addUnheard && known != null)
+            // the whole video was listened to: songs it names that no probe heard still belong in its list (no time)
+            foreach (var k in known)
+                if (!result.Any(r => KnownMusic.Match([k], r.Title, r.Artist) != null))
+                    result.Add(FromKnown(k, -1));
+        // unheard songs (no time) go after the timed list
+        result.Sort((a, b) => (a.FirstSeenSec < 0) != (b.FirstSeenSec < 0) ? (a.FirstSeenSec < 0 ? 1 : -1) : a.FirstSeenSec.CompareTo(b.FirstSeenSec));
         return result;
     }
 
@@ -614,12 +657,13 @@ public static class ShazamEngine
     /// chance) turns up once. A track found by one probe only, and nowhere else in the list, is listened to again a few
     /// seconds later and earlier; if neither finds it, it is dropped (measured on real vlogs: most single hits were wrong).
     /// </summary>
-    private static async Task<List<RecognizedTrack>> ConfirmSingleHitsAsync(string mediaUrl, List<RecognizedTrack> tracks, CancellationToken ct)
+    private static async Task<List<RecognizedTrack>> ConfirmSingleHitsAsync(string mediaUrl, List<RecognizedTrack> tracks, CancellationToken ct,
+        IReadOnlyList<KnownMusic.Track>? known = null)
     {
         // (the same song also turns up credited to a featured artist or as a fan edit: "Timeless" by The Weeknd,
         // by Playboi Carti and "Timeless (geeked)" in one montage; a matching title elsewhere in the list counts)
         // (a short title alone is common, "Intro", "Love"; three hits sharing it are not chance)
-        var single = tracks.Where(tr => tr.Seen < 2 && !tracks.Any(o => !ReferenceEquals(o, tr) && (SameSong(o, tr) || SameTitle(o, tr)))
+        var single = tracks.Where(tr => tr.Seen < 2 && KnownMusic.Match(known, tr.Title, tr.Artist) == null && !tracks.Any(o => !ReferenceEquals(o, tr) && (SameSong(o, tr) || SameTitle(o, tr)))
                                         && tracks.Count(o => !ReferenceEquals(o, tr) && BareTitle(o.Title) is { Length: >= 4 } bt && bt == BareTitle(tr.Title)) < 2)
                            .ToList();
         // two at a time and paced like the scan itself (Shazam answers 429 to bursts); past 24 a long video keeps the rest

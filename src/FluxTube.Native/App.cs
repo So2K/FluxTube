@@ -586,11 +586,22 @@ public static unsafe class App
                 if (st is { Duration: > 1 }) dur = st.Duration;
                 Paths.Log($"shazam-test resolved {path} -> {mediaUrl} (dur={dur:F1}s)");
             }
+            // --known yt (default): YouTube's own music list only, so a measurement against the description stays honest;
+            // --known all adds description lines like the panel does; --known none is the fingerprint alone
+            int ki = Array.IndexOf(args, "--known");
+            string knownMode = ki >= 0 && ki + 1 < args.Length ? args[ki + 1] : "yt";
+            List<KnownMusic.Track>? known = null;
+            if (knownMode != "none" && path.Length == 11 && !File.Exists(path))
+            {
+                try { known = KnownMusic.FromWatch(InnerTube.Instance.WatchAsync(path).GetAwaiter().GetResult(), withDescription: knownMode == "all"); }
+                catch (Exception ex) { Paths.Log("shazam-test watch info: " + ex.Message); }
+                Paths.Log($"shazam-test known ({knownMode}): {(known is { Count: > 0 } ? string.Join("; ", known.Select(k => k.Display)) : "none")}");
+            }
             if (fullMode)
             {
                 // the "All tracks in video" button, for measuring against videos whose music is named
                 var all = ShazamEngine.ScanFullVideoAsync(mediaUrl, dur, null, tr =>
-                    Paths.Log($"shazam-full HIT [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title}")).GetAwaiter().GetResult();
+                    Paths.Log($"shazam-full HIT [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title}"), default, known).GetAwaiter().GetResult();
                 foreach (var tr in all) Paths.Log($"shazam-full FINAL [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title}");
                 Paths.Log($"shazam-full DONE: count={all.Count}");
                 return all.Count > 0 ? 0 : 2;
@@ -600,11 +611,11 @@ public static unsafe class App
                 var tracks = ShazamEngine.ScanWindowAroundAsync(mediaUrl, sec, dur, null, tr =>
                 {
                     Paths.Log($"shazam-window HIT [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title} ({tr.Album ?? "-"} · {tr.Year ?? "-"} · {tr.Genre ?? "-"})");
-                }).GetAwaiter().GetResult();
+                }, default, known).GetAwaiter().GetResult();
                 Paths.Log($"shazam-window DONE: count={tracks.Count}");
                 return tracks.Count > 0 ? 0 : 2;
             }
-            var hit = ShazamEngine.RecognizeMomentAsync(mediaUrl, sec, dur).GetAwaiter().GetResult();
+            var hit = ShazamEngine.RecognizeMomentAsync(mediaUrl, sec, dur, default, known).GetAwaiter().GetResult();
             Paths.Log(hit != null ? $"shazam-test OK @{sec:F1}s: {hit.Artist} — {hit.Title} ({hit.Album ?? "-"} · {hit.Year ?? "-"} · {hit.Genre ?? "-"})" : $"shazam-test NONE @{sec:F1}s");
             return hit != null ? 0 : 2;
         }

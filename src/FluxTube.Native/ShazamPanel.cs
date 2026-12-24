@@ -167,9 +167,20 @@ public static class ShazamPanel
                     return;
                 }
                 mediaUrl = resolvedUrl;
+                // what the video itself says about its music (YouTube's Content ID list, the description): names songs Shazam
+                // does not have and confirms the ones it hears; the watch page is usually cached already
+                List<KnownMusic.Track>? known = null;
+                try
+                {
+                    var wt = InnerTube.Instance.WatchCachedAsync(vid);
+                    if (await Task.WhenAny(wt, Task.Delay(2500, ct)).ConfigureAwait(false) == wt && wt.IsCompletedSuccessfully)
+                        known = KnownMusic.FromWatch(wt.Result);
+                }
+                catch (Exception ex) { Paths.Log("shazam panel: watch info: " + ex.Message); }
+                if (known is { Count: > 0 }) Paths.Log($"shazam panel: video names {known.Count} song(s): {string.Join("; ", known.Select(k => k.Display))}");
                 if (mode == 0)
                 {
-                    var hit = await ShazamEngine.RecognizeMomentAsync(mediaUrl, centerSec, totalDur, ct).ConfigureAwait(false);
+                    var hit = await ShazamEngine.RecognizeMomentAsync(mediaUrl, centerSec, totalDur, ct, known).ConfigureAwait(false);
                     App.Post(() =>
                     {
                         if (_cts != cts) return;
@@ -179,7 +190,11 @@ public static class ShazamPanel
                             // Prepend or update existing entry
                             _tracks.RemoveAll(t => t.Key == hit.Key && Math.Abs(t.FirstSeenSec - hit.FirstSeenSec) < 30);
                             _tracks.Insert(0, hit);
-                            _statusText = L.T($"Найден трек: {hit.Artist} — {hit.Title}", $"Recognized: {hit.Artist} — {hit.Title}");
+                            _statusText = hit.KnownFrom == KnownMusic.From.YouTube
+                                ? L.T($"По данным YouTube в видео звучит: {hit.Artist} — {hit.Title}", $"YouTube lists this video's music: {hit.Artist} — {hit.Title}")
+                                : hit.KnownFrom == KnownMusic.From.Description
+                                ? L.T($"Указан в описании видео: {hit.Title}", $"Named in the description: {hit.Title}")
+                                : L.T($"Найден трек: {hit.Artist} — {hit.Title}", $"Recognized: {hit.Artist} — {hit.Title}");
                             Sfx.Like();
                         }
                         else
@@ -230,8 +245,8 @@ public static class ShazamPanel
                     }
 
                     var all = mode == 1
-                        ? await ShazamEngine.ScanWindowAroundAsync(mediaUrl, centerSec, totalDur, OnProgress, OnFound, ct).ConfigureAwait(false)
-                        : await ShazamEngine.ScanFullVideoAsync(mediaUrl, totalDur, OnProgress, OnFound, ct).ConfigureAwait(false);
+                        ? await ShazamEngine.ScanWindowAroundAsync(mediaUrl, centerSec, totalDur, OnProgress, OnFound, ct, known).ConfigureAwait(false)
+                        : await ShazamEngine.ScanFullVideoAsync(mediaUrl, totalDur, OnProgress, OnFound, ct, known).ConfigureAwait(false);
 
                     App.Post(() =>
                     {
@@ -449,12 +464,12 @@ public static class ShazamPanel
         }
 
         // Timecode seek pill
-        string timeStr = tr.LastSeenSec - tr.FirstSeenSec > 20
+        string timeStr = tr.FirstSeenSec < 0 ? "" : tr.LastSeenSec - tr.FirstSeenSec > 20
             ? $"{Fmt.Time(tr.FirstSeenSec)}–{Fmt.Time(tr.LastSeenSec)}"
             : Fmt.Time(tr.FirstSeenSec);
-        float tw = UI.PillWidth(null, timeStr);
+        float tw = tr.FirstSeenSec >= 0 ? UI.PillWidth(null, timeStr) : -6f; // a known song no probe heard has no time
         bx -= tw + 6f;
-        if (UI.Pill(UI.Id("shz:seek:" + idx), bx, r.Y + 21f, 32f, null, timeStr, out _, Th.A(0.09f), Th.Text))
+        if (tr.FirstSeenSec >= 0 && UI.Pill(UI.Id("shz:seek:" + idx), bx, r.Y + 21f, 32f, null, timeStr, out _, Th.A(0.09f), Th.Text))
         {
             MpvPlayer.Instance.SeekAbsolute(tr.FirstSeenSec);
             Shell.Toast(L.T("Перемотка к ", "Seeked to ") + Fmt.Time(tr.FirstSeenSec), accent, 1400);
@@ -469,7 +484,13 @@ public static class ShazamPanel
         var artRun = Gfx.Text(tr.Artist, 12.5f, 600, maxTextW, 1);
         Gfx.Draw(artRun, textX, r.Y + 31f, Th.Sub);
 
-        string meta = string.Join(" · ", new[] { tr.Genre, tr.Album, tr.Year }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        string? from = tr.KnownFrom switch
+        {
+            KnownMusic.From.YouTube => tr.FirstSeenSec < 0 ? L.T("есть в видео по данным YouTube, место не услышано", "in the video per YouTube, not heard") : L.T("по данным YouTube", "per YouTube"),
+            KnownMusic.From.Description => tr.FirstSeenSec < 0 ? L.T("указан в описании, место не услышано", "named in the description, not heard") : L.T("из описания видео", "from the description"),
+            _ => tr.KnownConfirmed ? L.T("услышан и подтверждён описанием", "heard and confirmed by the video") : null,
+        };
+        string meta = string.Join(" · ", new[] { from, tr.Genre, tr.Album, tr.Year }.Where(s => !string.IsNullOrWhiteSpace(s)));
         if (meta.Length > 0)
         {
             var metaRun = Gfx.Text(meta, 11f, 400, maxTextW, 1);
