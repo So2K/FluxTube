@@ -47,6 +47,8 @@ public static class ShazamEngine
         public bool TempoOnly { get; init; }
         /// <summary>For a pitch-and-tempo combination: the tempo part applied after the pitch part (1 = none).</summary>
         public double ThenTempo { get; init; } = 1.0;
+        /// <summary>In a scan: how many probes found this track.</summary>
+        public int Seen { get; init; } = 1;
     }
 
     public const int SampleRate44k = 44100;
@@ -378,6 +380,7 @@ public static class ShazamEngine
         if (totalDurationSec > 20.0 && decodeStart + decodeDur > totalDurationSec)
             decodeStart = Math.Max(0, totalDurationSec - decodeDur);
 
+        RecognizedTrack? heldBack = null; // a doubtful answer that did not come back on another part of the sound
         var (stereo, channels) = await ExtractStereo44kAsync(mediaUrl, decodeStart, decodeDur, ct).ConfigureAwait(false);
         int totalFrames = channels > 0 ? stereo.Length / channels : 0;
         _lastDecodedSec = totalFrames / (double)SampleRate44k; // 0 here means the sound could not be read at all
@@ -410,11 +413,13 @@ public static class ShazamEngine
                 var hit = await RecognizeStereoFramesAsync(stereo, channels, fStart, fLen, decodeStart + relStart, ct, deep,
                     checkWeak: first, allowSweep: first).ConfigureAwait(false);
                 if (hit == null) continue;
-                if (IsStrong(hit)) return hit;
-                if (provisional == null) provisional = hit;
-                else if (SameSong(provisional, hit)) return provisional;
+                if (provisional != null && (SameSong(provisional, hit) || SameTitle(provisional, hit))) return provisional;
+                // (a doubtful upload gets the same check: a live recording or an obscure but real track comes back)
+                if (Obvious(hit) || await ConfirmInBufferAsync(hit, stereo, channels, totalFrames, decodeStart, ct).ConfigureAwait(false))
+                    return hit;
+                provisional ??= hit;
             }
-            if (provisional != null) return provisional;
+            heldBack = provisional;
         }
 
         // Fallback check 14s earlier if the exact playhead was inside a pure music pause/SFX gap
@@ -424,10 +429,58 @@ public static class ShazamEngine
             var (stBack, chBack) = await ExtractStereo44kAsync(mediaUrl, backStart, 11.0, ct).ConfigureAwait(false);
             int backFrames = chBack > 0 ? stBack.Length / chBack : 0;
             if (backFrames >= SampleRate44k * 3)
-                return await RecognizeStereoFramesAsync(stBack, chBack, 0, backFrames, backStart, ct).ConfigureAwait(false);
+            {
+                var back = await RecognizeStereoFramesAsync(stBack, chBack, 0, backFrames, backStart, ct).ConfigureAwait(false);
+                if (back != null && (Obvious(back) || await ConfirmInBufferAsync(back, stBack, chBack, backFrames, backStart, ct).ConfigureAwait(false)))
+                    return back;
+                heldBack ??= back;
+            }
         }
 
-        return null;
+        return heldBack != null ? Unconfirmed(heldBack) : null;
+    }
+
+    /// <summary>A popular catalog track at almost exactly the catalog speed: Shazam does not land there by chance.</summary>
+    private static bool Obvious(RecognizedTrack h) =>
+        h.Catalog && h.TagCount >= 50_000 && Math.Abs(h.TimeSkew) < 0.002 && !LooksLikeEdit(h);
+
+    /// <summary>
+    /// Measured on 120 moments of real videos: most wrong answers were obscure tracks Shazam matched to speech, game sound
+    /// or another song by chance. Such an answer is heard again on another part of the sound already decoded; one that
+    /// does not come back is not shown (the panel then offers the window scan).
+    /// </summary>
+    private static RecognizedTrack? Unconfirmed(RecognizedTrack h)
+    {
+        Paths.Log($"shazam moment: unconfirmed {h.Artist} - {h.Title} (skew {h.TimeSkew:0.####}, tags {h.TagCount}, catalog {h.Catalog})");
+        return Environment.GetEnvironmentVariable("FLUX_SHZ_KEEP") is { Length: > 0 } ? h : null;
+    }
+
+    private static async Task<bool> ConfirmInBufferAsync(RecognizedTrack hit, float[] stereo, int channels, int totalFrames, double bufStartSec, CancellationToken ct)
+    {
+        double total = totalFrames / (double)SampleRate44k;
+        double rel = hit.FirstSeenSec - bufStartSec;
+        var tried = new List<double>(3);
+        foreach (double off in new[] { rel + 5.0, rel - 5.0, rel + 8.0 })
+        {
+            if (ct.IsCancellationRequested) return false;
+            double start = Math.Clamp(off, 0, Math.Max(0, total - 7.0));
+            if (Math.Abs(start - rel) < 3.0 || tried.Any(s => Math.Abs(s - start) < 1.0)) continue;
+            tried.Add(start);
+            int f0 = (int)(start * SampleRate44k);
+            int len = Math.Min(SampleRate44k * 8, totalFrames - f0);
+            if (len < SampleRate44k * 5) continue;
+            RecognizedTrack? again;
+            if (hit.SpeedFix == 1.0)
+                again = await RecognizeStereoFramesAsync(stereo, channels, f0, len, bufStartSec + start, ct, allowSweep: false).ConfigureAwait(false);
+            else
+            {
+                var mid = BuildMidMono(stereo, channels, f0, len, out _);
+                double pitch = hit.ThenTempo != 1.0 ? hit.SpeedFix / hit.ThenTempo : hit.SpeedFix;
+                again = await QueryCorrectedAsync(mid, pitch, hit.TempoOnly, bufStartSec + start, len / (double)SampleRate44k, ct, hit.ThenTempo).ConfigureAwait(false);
+            }
+            if (again != null && (SameSong(again, hit) || SameTitle(again, hit))) return true;
+        }
+        return false;
     }
 
     // ---------------- Mode 1: ±2.5 Minute Window (5 Minutes Total) ----------------
@@ -548,13 +601,66 @@ public static class ShazamEngine
             idx = chunkEndIdx + 1;
         }
 
-        lock (foundLock)
-        {
-            found.Sort((a, b) => a.FirstSeenSec.CompareTo(b.FirstSeenSec));
-            return found;
-        }
+        List<RecognizedTrack> result;
+        lock (foundLock) result = [.. found];
+        if (!ct.IsCancellationRequested)
+            result = await ConfirmSingleHitsAsync(mediaUrl, result, ct).ConfigureAwait(false);
+        result.Sort((a, b) => a.FirstSeenSec.CompareTo(b.FirstSeenSec));
+        return result;
     }
 
+    /// <summary>
+    /// A song in a video plays for longer than one probe; a look-alike (Shazam matching speech, noise or another song by
+    /// chance) turns up once. A track found by one probe only, and nowhere else in the list, is listened to again a few
+    /// seconds later and earlier; if neither finds it, it is dropped (measured on real vlogs: most single hits were wrong).
+    /// </summary>
+    private static async Task<List<RecognizedTrack>> ConfirmSingleHitsAsync(string mediaUrl, List<RecognizedTrack> tracks, CancellationToken ct)
+    {
+        // (the same song also turns up credited to a featured artist or as a fan edit: "Timeless" by The Weeknd,
+        // by Playboi Carti and "Timeless (geeked)" in one montage; a matching title elsewhere in the list counts)
+        // (a short title alone is common, "Intro", "Love"; three hits sharing it are not chance)
+        var single = tracks.Where(tr => tr.Seen < 2 && !tracks.Any(o => !ReferenceEquals(o, tr) && (SameSong(o, tr) || SameTitle(o, tr)))
+                                        && tracks.Count(o => !ReferenceEquals(o, tr) && BareTitle(o.Title) is { Length: >= 4 } bt && bt == BareTitle(tr.Title)) < 2)
+                           .ToList();
+        // two at a time and paced like the scan itself (Shazam answers 429 to bursts); past 24 a long video keeps the rest
+        // as found rather than spending minutes on them
+        var drop = new System.Collections.Concurrent.ConcurrentDictionary<RecognizedTrack, bool>();
+        using var gate = new SemaphoreSlim(2, 2);
+        var jobs = single.Take(24).Select(async tr =>
+        {
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                foreach (double shift in new[] { 4.0, -5.0 })
+                {
+                    if (ct.IsCancellationRequested) return;
+                    double at = Math.Max(0, tr.FirstSeenSec + shift);
+                    var (st, ch) = await ExtractStereo44kAsync(mediaUrl, at, 10.0, ct).ConfigureAwait(false);
+                    int frames = ch > 0 ? st.Length / ch : 0;
+                    if (frames < SampleRate44k * 4) continue;
+                    RecognizedTrack? again;
+                    if (tr.SpeedFix == 1.0)
+                        again = await RecognizeStereoFramesAsync(st, ch, 0, frames, at, ct, allowSweep: false).ConfigureAwait(false);
+                    else
+                    {
+                        var mid = BuildMidMono(st, ch, 0, frames, out _);
+                        double pitch = tr.ThenTempo != 1.0 ? tr.SpeedFix / tr.ThenTempo : tr.SpeedFix;
+                        again = await QueryCorrectedAsync(mid, pitch, tr.TempoOnly, at, frames / (double)SampleRate44k, ct, tr.ThenTempo).ConfigureAwait(false);
+                    }
+                    if (again != null && (SameSong(again, tr) || SameTitle(again, tr))) return;
+                    await Task.Delay(140, ct).ConfigureAwait(false);
+                }
+                if (!ct.IsCancellationRequested) drop[tr] = true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            finally { gate.Release(); }
+        }).ToArray();
+        try { await Task.WhenAll(jobs).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        foreach (var tr in drop.Keys)
+            Paths.Log($"shazam scan: dropped single unconfirmed hit {tr.Artist} - {tr.Title} @{tr.FirstSeenSec:0}s");
+        return tracks.Where(tr => !drop.ContainsKey(tr)).ToList();
+    }
     private static void MergeOrAddTrack(List<RecognizedTrack> list, RecognizedTrack hit, double strideSec, Action<RecognizedTrack>? onTrackFound)
     {
         for (int i = 0; i < list.Count; i++)
@@ -572,6 +678,7 @@ public static class ShazamEngine
                     {
                         FirstSeenSec = Math.Min(prev.FirstSeenSec, hit.FirstSeenSec),
                         LastSeenSec = Math.Max(prev.LastSeenSec, hit.LastSeenSec),
+                        Seen = prev.Seen + hit.Seen,
                         Album = prev.Album ?? hit.Album,
                         Year = prev.Year ?? hit.Year,
                         Genre = prev.Genre ?? hit.Genre,
@@ -591,6 +698,7 @@ public static class ShazamEngine
                             {
                                 FirstSeenSec = Math.Min(updated.FirstSeenSec, other.FirstSeenSec),
                                 LastSeenSec = Math.Max(updated.LastSeenSec, other.LastSeenSec),
+                                Seen = updated.Seen + other.Seen,
                                 Album = updated.Album ?? other.Album,
                                 Year = updated.Year ?? other.Year,
                                 Genre = updated.Genre ?? other.Genre,
@@ -948,6 +1056,20 @@ public static class ShazamEngine
             return asHeard;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return asHeard; }
+    }
+
+    private static string BareTitle(string t) =>
+        System.Text.RegularExpressions.Regex.Replace(System.Text.RegularExpressions.Regex.Replace(t.ToLowerInvariant(), @"\(.*?\)|\[.*?\]|\bfeat\..*|\bft\..*", " "), @"[^\p{L}\p{N}]+", " ").Trim();
+
+    private static bool SameTitle(RecognizedTrack a, RecognizedTrack b)
+    {
+        var x = BareTitle(a.Title);
+        if (x.Length < 4 || x != BareTitle(b.Title)) return false;
+        // "Intro", "Love", "Home" by two different artists are two songs: a short title also needs an artist in common
+        if (x.Length >= 8 && x.Contains(' ')) return true;
+        var aa = BareTitle(a.Artist).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var ba = BareTitle(b.Artist).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return aa.Any(w => w.Length >= 3 && ba.Contains(w));
     }
 
     private static bool SameSong(RecognizedTrack a, RecognizedTrack b) =>

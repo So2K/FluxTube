@@ -576,6 +576,7 @@ public static unsafe class App
             string path = si + 1 < args.Length ? args[si + 1] : "";
             double sec = si + 2 < args.Length && double.TryParse(args[si + 2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedSec) ? parsedSec : 35.0;
             bool windowMode = args.Contains("--window");
+            bool fullMode = args.Contains("--full");
             string mediaUrl = path;
             double dur = 1800.0;
             if (path.Length == 11 && !File.Exists(path))
@@ -584,6 +585,15 @@ public static unsafe class App
                 mediaUrl = st?.Audio ?? st?.Video ?? "";
                 if (st is { Duration: > 1 }) dur = st.Duration;
                 Paths.Log($"shazam-test resolved {path} -> {mediaUrl} (dur={dur:F1}s)");
+            }
+            if (fullMode)
+            {
+                // the "All tracks in video" button, for measuring against videos whose music is named
+                var all = ShazamEngine.ScanFullVideoAsync(mediaUrl, dur, null, tr =>
+                    Paths.Log($"shazam-full HIT [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title}")).GetAwaiter().GetResult();
+                foreach (var tr in all) Paths.Log($"shazam-full FINAL [{tr.FirstSeenSec:F0}s..{tr.LastSeenSec:F0}s]: {tr.Artist} — {tr.Title}");
+                Paths.Log($"shazam-full DONE: count={all.Count}");
+                return all.Count > 0 ? 0 : 2;
             }
             if (windowMode)
             {
