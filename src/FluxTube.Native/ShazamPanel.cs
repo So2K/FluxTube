@@ -48,6 +48,7 @@ public static class ShazamPanel
         AccountMenu.Close();
         Menus.Close();
         SharePanel.Close();
+        ClipPanel.Close();
         ThemeCodeEditor.Close();
         AudioStudioPanel.Close();
         AnalyticsPanel.Close();
@@ -454,6 +455,21 @@ public static class ShazamPanel
             Shell.NewTab("search", q, q, activate: true);
         }
 
+        if (tr.FirstSeenSec >= 0 && _activeVideoId.Length == 11)
+        {
+            // the track's piece of the video: probes are seconds apart, so a margin on both sides to trim in the panel
+            bx -= 36f;
+            var cutR = new R(bx, r.Y + 21f, 32f, 32f);
+            Gfx.Fill(cutR, UI.Hover(cutR) ? Th.A(0.14f) : Th.A(0.07f), 16);
+            if (UI.IconButton(UI.Id("shz:cut:" + idx), cutR, "\uE8C6", 13, Th.Sub))
+            {
+                double dur = MpvPlayer.Instance.HasMedia ? MpvPlayer.Instance.Duration : 0;
+                double cutFrom = Math.Max(0, tr.FirstSeenSec - 10), cutTo = tr.LastSeenSec + 25;
+                if (dur > 0) cutTo = Math.Min(cutTo, dur);
+                string vid = _activeVideoId;
+                App.Post(() => ClipPanel.Show(vid, "", tr.SearchQuery, tr.Artist, dur, null, cutFrom, cutTo));
+            }
+        }
         bx -= 36f;
         var copyR = new R(bx, r.Y + 21f, 32f, 32f);
         Gfx.Fill(copyR, UI.Hover(copyR) ? Th.A(0.14f) : Th.A(0.07f), 16);

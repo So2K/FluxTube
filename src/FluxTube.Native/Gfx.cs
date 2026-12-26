@@ -1359,6 +1359,42 @@ public static unsafe class Gfx
         }
     }
 
+    private static string? _capturePath;
+    /// <summary>Fired on the UI thread after a requested frame was written (or failed).</summary>
+    public static event Action<string>? CaptureDone;
+
+    /// <summary>The next frame drawn is also written to path as a 32-bit BMP (headless UI checks: --test-ui-clip).</summary>
+    public static void RequestCapture(string path) => _capturePath = path;
+
+    private static void SaveBackBuffer(string path)
+    {
+        using var tex = _swap.GetBuffer<ID3D11Texture2D>(0);
+        var d = tex.Description;
+        d.Usage = ResourceUsage.Staging;
+        d.BindFlags = BindFlags.None;
+        d.CPUAccessFlags = CpuAccessFlags.Read;
+        d.MiscFlags = ResourceOptionFlags.None;
+        using var st = _dev.CreateTexture2D(d);
+        var ctx = _dev.ImmediateContext;
+        ctx.CopyResource(st, tex);
+        var map = ctx.Map(st, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            int w = (int)d.Width, h = (int)d.Height, row = w * 4;
+            using var fs = File.Create(path);
+            using var bw = new BinaryWriter(fs);
+            bw.Write((ushort)0x4D42); bw.Write(54 + row * h); bw.Write(0); bw.Write(54);
+            bw.Write(40); bw.Write(w); bw.Write(-h); bw.Write((ushort)1); bw.Write((ushort)32); bw.Write(0); bw.Write(row * h);
+            bw.Write(2835); bw.Write(2835); bw.Write(0); bw.Write(0);
+            var line = new byte[row];
+            for (int y = 0; y < h; y++)
+            {
+                System.Runtime.InteropServices.Marshal.Copy(map.DataPointer + y * (nint)map.RowPitch, line, 0, row);
+                bw.Write(line);
+            }
+        }
+        finally { ctx.Unmap(st, 0); }
+    }
     /// <summary>False when the device was lost and recreated; the caller redraws.</summary>
     public static bool End()
     {
@@ -1383,7 +1419,13 @@ public static unsafe class Gfx
         }
         FlushMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         // On startup Frame #1-2, Present(0) under FlipDiscard + DWM avoids up to 16.7ms VBlank wait inside ShowWindow!
-        if (hr.Success) hr = _swap.Present((IsLiveResizing || BackgroundPresent || Frame <= 2) ? 0u : 1u, PresentFlags.None);
+        if (hr.Success && _capturePath is { } capPath)
+        {
+            _capturePath = null;
+            try { SaveBackBuffer(capPath); }
+            catch (Exception e) { Services.Paths.Log("frame capture: " + e.Message); }
+            CaptureDone?.Invoke(capPath);
+        }        if (hr.Success) hr = _swap.Present((IsLiveResizing || BackgroundPresent || Frame <= 2) ? 0u : 1u, PresentFlags.None);
         Occluded = hr.Code == 0x087A0001; // DXGI_STATUS_OCCLUDED
         if (hr.Failure && IsDeviceLost(hr.Code))
         {

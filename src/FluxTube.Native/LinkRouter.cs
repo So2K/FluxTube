@@ -57,7 +57,8 @@ public static unsafe class LinkRouter
     /// </summary>
     public static bool TryHandleCliRoute(string[] args)
     {
-        if (args.Contains("--test") || args.Contains("--bench") || args.Contains("--test-loopback") || args.Contains("--self-test")) return false;
+        // (a test hook's own link argument, --test-clip https://vimeo.com/..., is not a link to open in the browser)
+        if (args.Any(a => a is "--test" or "--bench" or "--self-test" or "--verify-v941" || a.StartsWith("--test-", StringComparison.Ordinal))) return false;
 
         if (args.Length == 0)
         {

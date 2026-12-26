@@ -25,7 +25,7 @@ public static class Db
         Conn = new SqliteConnection($"Data Source={Paths.Database}");
         Conn.Open();
         long schemaVer = Convert.ToInt64(Scalar("PRAGMA user_version;") ?? 0L);
-        if (schemaVer >= 2)
+        if (schemaVer >= 3) // 3: downloads.clip_from / clip_to
         {
             // Fast warm path (~1.5 ms): WAL is already persisted in the DB header; skip all 9 DDL statements & exception-throwing ALTER!
             Exec("""
@@ -67,7 +67,10 @@ public static class Db
                     PRIMARY KEY (video_id, itag));
                 """);
             try { Exec("ALTER TABLE cache_video ADD COLUMN loudness_db REAL;"); } catch { }
-            Exec("PRAGMA user_version=2;");
+            // a downloaded piece of a video: start and end in seconds (-1 = the whole video)
+            try { Exec("ALTER TABLE downloads ADD COLUMN clip_from REAL DEFAULT -1;"); } catch { }
+            try { Exec("ALTER TABLE downloads ADD COLUMN clip_to REAL DEFAULT -1;"); } catch { }
+            Exec("PRAGMA user_version=3;");
         }
         _nextWatchSeed = Math.Max(Convert.ToInt64(Scalar("SELECT COALESCE(MAX(id), 0) FROM watch") ?? 0L), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 100);
         _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "flux-db-writer", Priority = ThreadPriority.BelowNormal };
@@ -398,8 +401,9 @@ public static class Db
     {
         lock (Lock)
         {
-            Exec("INSERT INTO downloads(url,video_id,title,channel,quality,status,added_at) VALUES($u,$v,$t,$c,$q,$s,$n)",
-                ("$u", d.Url), ("$v", d.VideoId), ("$t", d.Title), ("$c", d.Channel), ("$q", d.Quality), ("$s", d.Status), ("$n", Now));
+            Exec("INSERT INTO downloads(url,video_id,title,channel,quality,status,added_at,clip_from,clip_to) VALUES($u,$v,$t,$c,$q,$s,$n,$cf,$ct)",
+                ("$u", d.Url), ("$v", d.VideoId), ("$t", d.Title), ("$c", d.Channel), ("$q", d.Quality), ("$s", d.Status), ("$n", Now),
+                ("$cf", d.ClipFrom), ("$ct", d.ClipTo));
             return (long)Scalar("SELECT last_insert_rowid()")!;
         }
     }
@@ -412,13 +416,14 @@ public static class Db
             ("$e", d.Error), ("$sz", d.SizeBytes), ("$du", d.DurationS), ("$fa", d.Status == "done" ? Now : null), ("$id", d.Id));
 
     public static List<DownloadItem> Downloads()
-        => Query("SELECT id,url,video_id,title,channel,file,thumb,quality,status,error,size_bytes,duration_s,added_at FROM downloads ORDER BY added_at DESC",
+        => Query("SELECT id,url,video_id,title,channel,file,thumb,quality,status,error,size_bytes,duration_s,added_at,clip_from,clip_to FROM downloads ORDER BY added_at DESC",
             r => new DownloadItem
             {
                 Id = r.GetInt64(0), Url = r.GetString(1), VideoId = r.IsDBNull(2) ? null : r.GetString(2), Title = Str(r, 3),
                 Channel = Str(r, 4), File = r.IsDBNull(5) ? null : r.GetString(5), ThumbFile = r.IsDBNull(6) ? null : r.GetString(6),
                 Quality = Str(r, 7), Status = Str(r, 8), Error = r.IsDBNull(9) ? null : r.GetString(9),
                 SizeBytes = r.GetInt64(10), DurationS = r.GetDouble(11), AddedAt = FromUnix(r.GetInt64(12)),
+                ClipFrom = r.IsDBNull(13) ? -1 : r.GetDouble(13), ClipTo = r.IsDBNull(14) ? -1 : r.GetDouble(14),
             });
 
     public static void DeleteDownload(long id) => Exec("DELETE FROM downloads WHERE id=$id", ("$id", id));
@@ -483,6 +488,18 @@ public static class Db
 public static class Fmt
 {
     private static readonly string?[] _timeMemo = new string?[7201];
+
+    /// <summary>A moment, zero included ("0:00", "1:01.5", "1:02:03"): Time() leaves zero empty for durations.</summary>
+    public static string Clock(double s)
+    {
+        if (double.IsNaN(s) || s < 0) s = 0;
+        double whole = Math.Floor(s + 0.05);
+        double frac = s - whole;
+        int sec = (int)whole;
+        string main = sec >= 3600 ? $"{sec / 3600}:{sec / 60 % 60:00}:{sec % 60:00}" : $"{sec / 60}:{sec % 60:00}";
+        int tenths = (int)Math.Round(frac * 10);
+        return tenths is > 0 and < 10 ? main + "." + tenths : main;
+    }
 
     public static string Time(double s)
     {

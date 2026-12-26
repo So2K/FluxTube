@@ -305,6 +305,7 @@ public static class AccountMenu
     {
         if (Open) { Close(); return; }
         ShazamPanel.Close();
+        ClipPanel.Close();
         AnalyticsPanel.Close();
         AudioStudioPanel.Close();
         _anchorRight = anchorRight; _anchorTop = anchorTop;

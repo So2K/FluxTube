@@ -1267,7 +1267,7 @@ public static class Shell
         return false;
     }
 
-    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open;
+    public static bool AnyModalOpen => Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open || ClipPanel.Open;
 
     /// <summary>Closes top-most floating modal/menu when clicking outside it (e.g. on VideoHwnd backdrop). Returns true if consumed.</summary>
     public static bool CloseModalOnOutsideClick()
@@ -1278,6 +1278,7 @@ public static class Shell
         if (AudioStudioPanel.Open) { AudioStudioPanel.Close(); return true; }
         if (AnalyticsPanel.Open) { AnalyticsPanel.Close(); return true; }
         if (ShazamPanel.Open) { ShazamPanel.Close(); return true; }
+        if (ClipPanel.Open) { ClipPanel.Close(); return true; }
         if (WhatsNewModal.Open) { WhatsNewModal.Close(); return true; }
         if (LoginModal.Open) { LoginModal.Close(); return true; }
         if (ThemeCodeEditor.Open) return true; // never dismiss unsaved code editor on stray click
@@ -2458,7 +2459,7 @@ public static class Shell
     public static bool OverVideo(float x, float y)
     {
         if (Pip.Active || !_hostVisible || !_hostRect.Contains(x, y)) return false;
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open || ClipPanel.Open) return false;
         if (_tabPreviewRect.W > 0 && _tabPreviewRect.Contains(x, y)) return false;
         if (_toastRect.W > 0 && _toastRect.Contains(x, y)) return false;
         return true;
@@ -2920,13 +2921,14 @@ public static class Shell
         UI.DrawAutoScrollIndicator();
         UI.Modal = null;
         // Pass 3: only when a frosted-glass modal/overlay is actually open (never on tab hover or opaque popup menu!)
-        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || WhatsNewModal.Open || AccountMenu.Open || ShazamPanel.Open || DropTarget.IsDragging)
+        if (ThemeCodeEditor.Open || AudioStudioPanel.Open || AnalyticsPanel.Open || LoginModal.Open || WhatsNewModal.Open || AccountMenu.Open || ShazamPanel.Open || ClipPanel.Open || DropTarget.IsDragging)
             Gfx.CaptureGlassLayer();
         DrawTabPreview();
         ThemeCodeEditor.Draw();
         AudioStudioPanel.Draw();
         AnalyticsPanel.Draw();
         ShazamPanel.Draw();
+        ClipPanel.Draw();
         LoginModal.Draw();
         WhatsNewModal.Draw();
         AccountMenu.Draw();
@@ -3459,6 +3461,7 @@ public static class Shell
                 if (AudioStudioPanel.Open) Hole(AudioStudioPanel.PanelRect, Gfx.Corner(16));
                 if (AnalyticsPanel.Open) Hole(AnalyticsPanel.PanelRect, Gfx.Corner(18));
                 if (ShazamPanel.Open) Hole(ShazamPanel.Rect, Gfx.Corner(16));
+                if (ClipPanel.Open) Hole(ClipPanel.Rect, Gfx.Corner(16));
                 if (LoginModal.Open) Hole(LoginModal.Rect, 16);
                 if (WhatsNewModal.Open) Hole(WhatsNewModal.Rect, 16);
                 if (AccountMenu.Open) Hole(AccountMenu.Rect, 14);
@@ -3548,7 +3551,7 @@ public static class Shell
 
     public static bool SpaceDown(bool repeat)
     {
-        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
+        if (Menus.Open || AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open || ClipPanel.Open) return false;
         if (T.Current == null || !P.HasMedia) return false;
         if (!repeat)
         {
@@ -3634,6 +3637,7 @@ public static class Shell
         {
             if (UI.AutoScrollActive) UI.StopAutoScroll();
             else if (WhatsNewModal.Open) WhatsNewModal.Close();
+            else if (ClipPanel.Open) ClipPanel.Close();
             else if (ShazamPanel.Open) ShazamPanel.Close();
             else if (LoginModal.Open) LoginModal.Close();
             else if (AnalyticsPanel.Open) AnalyticsPanel.Close();
@@ -3649,7 +3653,7 @@ public static class Shell
         if (ctrl && !alt && vk == 'E' && !Edit.AnyFocused) { AudioStudioPanel.Toggle(); return true; }
         if (ctrl && !alt && vk == 'S' && !Edit.AnyFocused) { ShazamPanel.Toggle(); return true; }
         // Block navigation/player hotkeys while an overlay panel is open
-        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open) return false;
+        if (AccountMenu.Open || SharePanel.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open || ClipPanel.Open) return false;
 
         // Global Ctrl+V anywhere outside Edit boxes -> immediately paste link or text into search!
         if (ctrl && !alt && vk == 'V' && !Edit.AnyFocused)

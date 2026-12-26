@@ -122,6 +122,7 @@ public static class AnalyticsPanel
         ThemeCodeEditor.Close();
         AudioStudioPanel.Close();
         ShazamPanel.Close();
+        ClipPanel.Close();
         WhatsNewModal.Close();
         LoginModal.Close();
         PreviewPlayer.HideNow();

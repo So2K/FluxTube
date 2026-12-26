@@ -16,6 +16,11 @@ public sealed class DownloadItem : INotifyPropertyChanged
     public double DurationS { get; set; }
     public DateTime AddedAt { get; set; } = DateTime.Now;
     public string? Error { get; set; }
+    /// <summary>A piece of the video only: start and end in seconds (-1 = the whole video).</summary>
+    public double ClipFrom { get; set; } = -1;
+    public double ClipTo { get; set; } = -1;
+    public bool IsClip => ClipFrom >= 0 && ClipTo > ClipFrom;
+    public string ClipText => IsClip ? $"{Fmt.Clock(ClipFrom)}–{Fmt.Clock(ClipTo)}" : "";
 
     private string _title = "";
     public string Title { get => _title; set => Set(ref _title, value); }
@@ -96,7 +101,9 @@ public sealed class DownloadItem : INotifyPropertyChanged
                 : string.IsNullOrEmpty(Speed)
                     ? $"{Progress:0.0}%"
                     : $"{Progress:0.0}% · {Speed}",
-        "done" => $"{Fmt.Size(SizeBytes)} · {Fmt.Time(DurationS)} · {Quality}",
+        "done" => IsClip
+            ? $"{Fmt.Size(SizeBytes)} · {L.T("фрагмент", "clip")} {ClipText} · {Quality}"
+            : $"{Fmt.Size(SizeBytes)} · {Fmt.Time(DurationS)} · {Quality}",
         "error" => L.T("Ошибка: ", "Error: ") + Error,
         "canceled" => L.T("Отменено", "Canceled"),
         _ => Status,

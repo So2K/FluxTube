@@ -29,6 +29,7 @@ public static class LoginModal
         AudioStudioPanel.Close();
         AnalyticsPanel.Close();
         ShazamPanel.Close();
+        ClipPanel.Close();
         WhatsNewModal.Close();
         PreviewPlayer.HideNow();
 

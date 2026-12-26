@@ -125,6 +125,7 @@ public static class AudioStudioPanel
         ThemeCodeEditor.Close();
         AnalyticsPanel.Close();
         ShazamPanel.Close();
+        ClipPanel.Close();
         LoginModal.Close();
         WhatsNewModal.Close();
         AudioDsp.EnsureEqArray(AppSettings.Current);

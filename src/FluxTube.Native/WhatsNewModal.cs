@@ -133,6 +133,7 @@ public static class WhatsNewModal
         AudioStudioPanel.Close();
         AnalyticsPanel.Close();
         ShazamPanel.Close();
+        ClipPanel.Close();
         LoginModal.Close();
         PreviewPlayer.HideNow();
 

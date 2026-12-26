@@ -3918,7 +3918,7 @@ public sealed class WatchPage : IPage
         // Bottom live chat composer OR clear restriction banner with exact YouTube reason
         float fy = r.Bottom - footH;
         Gfx.Fill(new R(r.X + 10, fy, r.W - 20, 1), Th.Line);
-        bool overlayOpen = SharePanel.Open || Menus.Open || AccountMenu.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open;
+        bool overlayOpen = SharePanel.Open || Menus.Open || AccountMenu.Open || ThemeCodeEditor.Open || AudioStudioPanel.Open || LoginModal.Open || WhatsNewModal.Open || AnalyticsPanel.Open || ShazamPanel.Open || ClipPanel.Open;
         if (!string.IsNullOrEmpty(_chatRestricted))
         {
             _chatEdit?.Hide();
@@ -4055,8 +4055,18 @@ public sealed class WatchPage : IPage
         {
             items.AddRange(AppSettings.Qualities.Select(q => new MenuItem(Cards.QualityName(q), () => Cards.Download(v, q), icon: Th.Quality)));
         }
+        items.Add(MenuItem.Sep);
+        items.Add(new(L.T("Скачать фрагмент…", "Download a piece…"), OpenClipPanel, icon: "\uE8C6"));
         if (anchor is { W: > 0 } ar) Menus.PopupAt(ar, items);
         else Menus.Popup(items);
+    }
+
+    /// <summary>Start and end of a piece to download (one track of a mix, a moment of a stream).</summary>
+    public void OpenClipPanel()
+    {
+        bool mine = PlaybackTracker.Instance.Current?.VideoId == Video.VideoId && MpvPlayer.Instance.HasMedia;
+        double dur = mine && MpvPlayer.Instance.Duration > 0 ? MpvPlayer.Instance.Duration : (ClipPanel.ParseTime(Video.Duration) ?? 0);
+        App.Post(() => ClipPanel.Show(Video.VideoId, Video.Url, Title, _info?.Channel ?? Video.Channel, dur, _info?.Chapters));
     }
 
     public void SpeedMenu()
@@ -4321,6 +4331,7 @@ public sealed class WatchPage : IPage
                 Shell.Toast(s.StableVolume ? L.T("Стабильная громкость включена", "Stable Volume ON") : L.T("Стабильная громкость выключена", "Stable Volume OFF"), s.StableVolume ? 0xFF39E68B : Th.Sub, 1700);
             }, check: s.StableVolume, icon: Th.Headphones),
             new(L.T("Shazam: распознать музыку…", "Shazam: recognize music…"), () => App.Post(() => ShazamPanel.Show(0)), icon: Th.Search, shortcut: "Ctrl+S"),
+            new(L.T("Скачать фрагмент…", "Download a piece…"), OpenClipPanel, icon: "\uE8C6"),
             MenuItem.Sep,
             new(L.T("Поделиться…", "Share…"), OpenShare, icon: Th.Share),
             new(L.T("Копировать ссылку с текущего момента", "Copy link at current time"), () => Cards.Copy(SharePanel.LinkFor(Video.VideoId, MpvPlayer.Instance.TimePos)), icon: Th.Link, shortcut: "Ctrl+Shift+C"),

@@ -199,6 +199,61 @@ public static unsafe class App
         }
     }
 
+    /// <summary>
+    /// Headless check of the piece panel: real chapters and length of the video, three frames written next to prefix
+    /// (as opened, a chapter picked, video chosen), then the Download button's own path enqueues the piece into
+    /// prefix's folder; the result goes to the log and the entry is taken off the downloads list again.
+    /// </summary>
+    private static void TestUiClip(string videoId, string prefix)
+    {
+        void Shot(string name, Action next)
+        {
+            void Done(string p) { Gfx.CaptureDone -= Done; Paths.Log($"test-ui-clip frame {p} {(File.Exists(p) ? new FileInfo(p).Length : 0)} bytes"); After(300, next); }
+            Gfx.CaptureDone += Done;
+            Gfx.RequestCapture(prefix + name + ".bmp");
+            UI.Animate();
+            Invalidate();
+        }
+        _ = Task.Run(() =>
+        {
+            FluxTube.Models.WatchInfo? info = null;
+            double dur = 0;
+            try { info = InnerTube.Instance.WatchAsync(videoId).GetAwaiter().GetResult(); } catch (Exception e) { Paths.Log("test-ui-clip watch: " + e.Message); }
+            try { dur = QuickStream.GetAsync(videoId).GetAwaiter().GetResult()?.Duration ?? 0; } catch { }
+            Paths.Log($"test-ui-clip {videoId}: dur {dur:0}s, {info?.Chapters.Count ?? 0} chapters");
+            Post(() =>
+            {
+                ClipPanel.Show(videoId, "", info?.Title ?? videoId, info?.Channel ?? "", dur, info?.Chapters);
+                After(900, () => Shot("1-open", () =>
+                {
+                    ClipPanel.TestPick(chapter: 3, audio: true);
+                    After(300, () => Shot("2-chapter", () =>
+                    {
+                        ClipPanel.TestPick(chapter: 3, audio: false);
+                        After(300, () => Shot("3-video", () => { ClipPanel.TestQualityMenu(); After(400, () => Shot("4-quality", () =>
+                        {
+                            Menus.Close();
+                            ClipPanel.TestPick(chapter: 3, audio: true);
+                            AppSettings.Current.DownloadDir = Path.GetDirectoryName(Path.GetFullPath(prefix + "x"))!;
+                            var item = ClipPanel.TestDownload();
+                            Paths.Log($"test-ui-clip enqueued: {(item == null ? "nothing" : $"{item.ClipText} {item.Quality}")}");
+                            if (item == null) { Environment.Exit(3); return; }
+                            var sw = System.Diagnostics.Stopwatch.StartNew();
+                            void Poll()
+                            {
+                                if (item.IsActive && sw.Elapsed.TotalMinutes < 10) { After(250, Poll); return; }
+                                Paths.Log($"test-ui-clip download {item.Status} in {sw.ElapsedMilliseconds} ms: {item.File ?? "-"} {item.Error}");
+                                Downloader.Instance.Remove(item, deleteFile: false);
+                                Environment.Exit(item.IsDone ? 0 : 2);
+                            }
+                            Poll();
+                        })); }));
+                    }));
+                }));
+            });
+        });
+    }
+
     private static int RunLiveVerificationSuite(string[] args)
     {
         var report = new System.Text.StringBuilder();
@@ -454,6 +509,7 @@ public static unsafe class App
 
             // 6. Shazam acoustic fingerprint + live recognition
             ShazamEngine.VerifySelfTest();
+            if (!ClipPanel.VerifySelfTest()) return 4;
             int vi = Array.IndexOf(args, "--verify-v941");
             string sampleMedia = vi + 1 < args.Length ? args[vi + 1] : "";
             if (!string.IsNullOrEmpty(sampleMedia) && File.Exists(sampleMedia))
@@ -564,11 +620,31 @@ public static unsafe class App
         {
             SimdSearch.VerifySelfTest();
             ShazamEngine.VerifySelfTest();
+            if (!ClipPanel.VerifySelfTest()) return 4;
             return Gfx.RunGpuSelfTest();
         }
         if (args.Contains("--verify-v941"))
         {
             return RunLiveVerificationSuite(args);
+        }
+        if (args.Contains("--test-clip"))
+        {
+            // --test-clip <id|url> <from s> <to s> [quality] --dir <folder>: downloads one piece headless into <folder>,
+            // then takes the entry off the downloads list again (the file stays)
+            int ci = Array.IndexOf(args, "--test-clip");
+            string src = ci + 1 < args.Length ? args[ci + 1] : "";
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            double from = ci + 2 < args.Length ? double.Parse(args[ci + 2], inv) : 0, to = ci + 3 < args.Length ? double.Parse(args[ci + 3], inv) : 30;
+            string q = ci + 4 < args.Length && !args[ci + 4].StartsWith("--") ? args[ci + 4] : "audio";
+            int di = Array.IndexOf(args, "--dir");
+            if (di >= 0 && di + 1 < args.Length) AppSettings.Current.DownloadDir = args[di + 1];
+            string url = src.Length == 11 && !src.Contains('/') ? "https://www.youtube.com/watch?v=" + src : src;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var d = Downloader.Instance.Enqueue(url, null, null, src.Length == 11 ? src : null, q, from, to);
+            while (d.IsActive && sw.Elapsed.TotalMinutes < 15) Thread.Sleep(200);
+            Paths.Log($"test-clip {d.Status} in {sw.ElapsedMilliseconds} ms: {d.File ?? "-"} {(d.File != null && File.Exists(d.File) ? new FileInfo(d.File).Length : 0)} bytes {d.Error}");
+            Downloader.Instance.Remove(d, deleteFile: false);
+            return d.IsDone ? 0 : 2;
         }
         if (args.Contains("--test-shazam"))
         {
@@ -630,6 +706,10 @@ public static unsafe class App
         Bench = args.Contains("--bench");
         // --test: for scripted checks while the user works. Silent, never takes focus or input, stays behind other windows.
         Test = args.Contains("--test");
+        // --test-ui-clip <videoId> <out prefix>: the piece panel drawn off screen (no taskbar button, no focus, no sound),
+        // frames written as BMP, one piece downloaded through the panel, then the process exits
+        int uiClip = Array.IndexOf(args, "--test-ui-clip");
+        if (uiClip >= 0) Test = true;
         if (Test) Mute = NoActivate = true;
 
         W.SetPreferredAppMode(2); // dark menus
@@ -656,8 +736,9 @@ public static unsafe class App
 
         var s = AppSettings.Current;
         var sys = W.GetDpiForSystem() / 96f;
-        Hwnd = W.CreateWindowExW(0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
-            unchecked((int)0x80000000), unchecked((int)0x80000000), (int)(s.WindowWidth * sys), (int)(s.WindowHeight * sys), 0, 0, inst, 0);
+        Hwnd = W.CreateWindowExW(uiClip >= 0 ? 0x00000080u | 0x08000000u /*TOOLWINDOW|NOACTIVATE*/ : 0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
+            uiClip >= 0 ? -32000 : unchecked((int)0x80000000), uiClip >= 0 ? -32000 : unchecked((int)0x80000000),
+            uiClip >= 0 ? 1280 : (int)(s.WindowWidth * sys), uiClip >= 0 ? 820 : (int)(s.WindowHeight * sys), 0, 0, inst, 0);
         FrameColors();
         Themes.Changed += () => { FrameColors(); Edit.RepaintAll(); Shell.PushPlayerState(); };
         Themes.LiveChromeChanged += () => { FrameColors(); Shell.PushPlayerAccent(); };
@@ -684,6 +765,7 @@ public static unsafe class App
         W.ShowWindow(Hwnd, NoActivate ? W.SW_SHOWNOACTIVATE : W.SW_SHOW);
         if (Test) W.SetWindowPos(Hwnd, 1, 0, 0, 0, 0, W.SWP_NOMOVE | W.SWP_NOSIZE | W.SWP_NOACTIVATE);
         W.SetTimer(Hwnd, 1, 500, 0);
+        if (uiClip >= 0 && uiClip + 2 < args.Length) TestUiClip(args[uiClip + 1], args[uiClip + 2]);
 
         try
         {
