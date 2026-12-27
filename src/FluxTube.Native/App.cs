@@ -691,7 +691,25 @@ public static unsafe class App
         int tri = Array.IndexOf(args, "--test-resume-prefill");
         if (tri >= 0 && args.Length > tri + 2)
             return TestResumePrefill(args[tri + 1], double.Parse(args[tri + 2], System.Globalization.CultureInfo.InvariantCulture));
-        if (args.Contains("--self-test"))
+        // --test-desc <videoId>: the watch page's description, music list and timeline pins as the app builds them, into logs/test-desc.log
+        int tdi = Array.IndexOf(args, "--test-desc");
+        if (tdi >= 0 && args.Length > tdi + 1)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var info = InnerTube.Instance.WatchAsync(args[tdi + 1]).GetAwaiter().GetResult();
+                sb.AppendLine("== description").AppendLine(info.Description).AppendLine("== music");
+                foreach (var m in info.Music) sb.AppendLine($"{m.Artist} - {m.Title} [{m.SongVideoId}]");
+                var page = InnerTube.Instance.CommentsAsync(info.CommentsToken!).GetAwaiter().GetResult();
+                var dur = QuickStream.GetAsync(args[tdi + 1]).GetAwaiter().GetResult()?.Duration ?? 0;
+                sb.AppendLine($"== pins from {page.Items.Count} comments, duration {dur:0}s");
+                foreach (var mk in SoundCloudBar.ExtractMarkers(page.Items, info.Chapters, dur)) sb.AppendLine($"{Fmt.Clock(mk.Seconds)}  {mk.Author}: {mk.Text}");
+            }
+            catch (Exception e) { sb.AppendLine(e.ToString()); }
+            File.WriteAllText(Path.Combine(Paths.Logs, "test-desc.log"), sb.ToString());
+            return 0;
+        }        if (args.Contains("--self-test"))
         {
             SimdSearch.VerifySelfTest();
             ShazamEngine.VerifySelfTest();

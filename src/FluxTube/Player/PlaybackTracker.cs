@@ -156,6 +156,15 @@ public sealed class PlaybackTracker
         var v = Current;
         if (v == null || IsLocal) return;
         var id = v.VideoId;
+        // no stream (offline, blocked) but the sound is downloaded: play that rather than nothing
+        if (Downloader.Instance.IsDownloaded(id, out var dlAudio) && dlAudio!.IsAudioOnly && !string.IsNullOrEmpty(dlAudio.File))
+        {
+            Paths.Log($"load failed {id}: {msg} -> playing the downloaded sound");
+            IsLocal = true;
+            _lastPlayVia = "local";
+            _p.Load(dlAudio.File, id, Math.Max(0, _p.TimePos > 0.5 ? _p.TimePos : _startPos), false);
+            return;
+        }
         var now = Environment.TickCount64;
         bool escalateToResolver = _lastPlayVia == "quick" || _retryCount >= 1;
         if (_retried == id)
@@ -236,7 +245,10 @@ public sealed class PlaybackTracker
         _clickAt = System.Diagnostics.Stopwatch.GetTimestamp();
         _frameLogged = false;
         QuickStream.NotifyForegroundStarting(v.VideoId, 1600);
-        if (Downloader.Instance.IsDownloaded(v.VideoId, out var local))
+        // a download of the sound only plays as the video only when sound is all that is wanted: otherwise the watch
+        // page showed a black picture for a downloaded mix (the stream below has the picture)
+        if (Downloader.Instance.IsDownloaded(v.VideoId, out var local)
+            && (!local!.IsAudioOnly || AppSettings.Current.AudioOnlyMode || AppSettings.Current.PlayerQuality == "audio" || !_p.VideoEnabled))
         {
             IsLocal = true;
             IsPreview = false;

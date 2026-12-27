@@ -3304,8 +3304,11 @@ public sealed class WatchPage : IPage
         var titleRun = Gfx.Text(Title, 20, 600, mainW, 3);
         var desc = _info?.Description ?? "";
         var descRun = desc.Length > 0 ? Gfx.Text(desc, 13.5f, 400, mainW - 32, _descOpen ? 0 : 4) : null;
-        var canToggle = desc.Length > 280 || desc.Count(c => c == '\n') > 3;
-        float descBoxH = 14 + 20 + (descRun != null ? descRun.H + 6 : 0) + (canToggle ? 24 : 0) + 12;
+        var music = _info?.Music ?? [];
+        var canToggle = desc.Length > 280 || desc.Count(c => c == '\n') > 3 || music.Count > 0;
+        // "Music in this video", like YouTube's open description: the songs it names, each opens its song
+        float musicH = _descOpen && music.Count > 0 ? 34 + music.Count * 44 : 0;
+        float descBoxH = 14 + 20 + (descRun != null ? descRun.H + 6 : 0) + musicH + (canToggle ? 24 : 0) + 12;
         var listInline = _list != null && !sideCol;
         const float relGap = 14;
         int relatedCols = Math.Max(1, (int)((mainW + relGap) / (270 + relGap)));
@@ -3485,6 +3488,33 @@ public sealed class WatchPage : IPage
         {
             Sel.Text(UI.Id(_infoScroll, 8002), desc, x0 + 16, dy, 13.5f, Gfx.Mix(Th.Text, Th.Sub, 0.15f), 400, mainW - 32, _descOpen ? 0 : 4, links: true, onLink: OnLink);
             dy += descRun.H + 6;
+        }
+        if (musicH > 0)
+        {
+            Gfx.Draw(L.T("Музыка в этом видео", "Music in this video"), x0 + 16, dy + 8, 14, Th.Text, 700, mainW - 32);
+            dy += 34;
+            for (int mi = 0; mi < music.Count; mi++)
+            {
+                var (mTitle, mArtist, mVid) = music[mi];
+                var row = new R(x0 + 10, dy, mainW - 20, 40);
+                bool hov = UI.Hover(row);
+                if (hov) Gfx.Fill(row, Th.A(0.07f), Gfx.Corner(8));
+                var ic = new R(row.X + 6, row.Y + 4, 32, 32);
+                Gfx.Fill(ic, Th.A(0.10f), Gfx.Corner(6));
+                Gfx.Icon("\uEC4F", ic, 16, hov ? Th.Text : Th.Sub); // MusicNote
+                Gfx.Draw(mTitle, ic.X + ic.W + 10, row.Y + 3, 13.5f, Th.Text, 600, row.W - 60);
+                if (mArtist.Length > 0) Gfx.Draw(mArtist, ic.X + ic.W + 10, row.Y + 21, 12.5f, Th.Sub, 400, row.W - 60);
+                var song = mArtist.Length > 0 ? $"{mArtist} - {mTitle}" : mTitle;
+                if (UI.Click(UI.Id("dmus", mi * 7919 + _infoScroll), row))
+                {
+                    if (mVid is { Length: 11 }) Shell.OpenVideo(new VideoItem { VideoId = mVid, Title = mTitle, Channel = mArtist }, "music");
+                    else Shell.OpenSearch(song);
+                }
+                if (UI.RightClick(row))
+                    Sel.Popup([new(L.T("Копировать название трека", "Copy track name"), () => Cards.CopyText(song, L.T("Скопировано", "Copied")), icon: Th.Copy),
+                               new(L.T("Найти на YouTube", "Search on YouTube"), () => Shell.OpenSearch(song), icon: Th.Search)]);
+                dy += 44;
+            }
         }
         if (canToggle)
         {

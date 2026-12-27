@@ -1572,7 +1572,7 @@ public sealed class InnerTube
         info.ChannelId = owner.S("navigationEndpoint", "browseEndpoint", "browseId");
         info.Subscribers = owner.P("subscriberCountText").Text() ?? "";
         info.ChannelAvatar = LastThumb(owner.P("thumbnail", "thumbnails"));
-        info.Description = secondary.P("attributedDescription").Text() ?? secondary.P("description").Text() ?? "";
+        info.Description = DescriptionWithLinks(secondary.P("attributedDescription")) ?? secondary.P("description").Text() ?? "";
         J.Walk(secondary, (_, o) =>
         {
             if (info.Subscribed != null) return false;
@@ -1710,6 +1710,62 @@ public sealed class InnerTube
         return info;
     }
 
+    /// <summary>
+    /// The description as the author wrote it. YouTube's attributedDescription shows a link as a short label
+    /// ("/ @channel", "instagram.com/name", a channel icon and "•") and keeps the address in commandRuns, so the text
+    /// alone could not be copied or opened. Each such label is put back as its full address (YouTube's redirect
+    /// unwrapped); time codes and hashtags stay as written.
+    /// </summary>
+    internal static string? DescriptionWithLinks(JsonNode? ad)
+    {
+        var text = ad.S("content");
+        if (text == null) return ad.Text();
+        if (ad.P("commandRuns") is not JsonArray runs || runs.Count == 0) return text;
+        var parts = new List<(int Start, int Len, string Url)>();
+        foreach (var r in runs)
+        {
+            int start = (int)(r.P("startIndex")?.GetValue<double>() ?? -1), len = (int)(r.P("length")?.GetValue<double>() ?? 0);
+            if (start < 0 || len <= 0 || start + len > text.Length) continue;
+            var label = text.Substring(start, len).Trim();
+            if (label.StartsWith('#') || System.Text.RegularExpressions.Regex.IsMatch(label, @"^\d{1,2}(:\d{2}){1,2}$")) continue; // time code, hashtag
+            var cmd = r.P("onTap", "innertubeCommand");
+            var url = cmd.S("urlEndpoint", "url") ?? cmd.S("commandMetadata", "webCommandMetadata", "url");
+            if (string.IsNullOrEmpty(url)) continue;
+            url = FullLink(url);
+            if (url == null) continue;
+            parts.Add((start, len, url));
+        }
+        if (parts.Count == 0) return text;
+        var sb = new System.Text.StringBuilder(text.Length + parts.Count * 40);
+        int at = 0;
+        foreach (var (start, len, url) in parts.OrderBy(x => x.Start))
+        {
+            if (start < at) continue;
+            sb.Append(text, at, start - at);
+            // a link label often begins or ends with spaces or a separator: keep them around the address
+            var label = text.Substring(start, len);
+            int lead = label.Length - label.TrimStart().Length, trail = label.Length - label.TrimEnd().Length;
+            sb.Append(label, 0, lead).Append(url).Append(label, label.Length - trail, trail);
+            at = start + len;
+        }
+        sb.Append(text, at, text.Length - at);
+        return sb.ToString();
+    }
+
+    /// <summary>A link from YouTube's page data as an address a person can open: absolute, redirect unwrapped.</summary>
+    internal static string? FullLink(string url)
+    {
+        if (url.StartsWith('/')) url = "https://www.youtube.com" + url;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return null;
+        if (u.Host.EndsWith("youtube.com", StringComparison.OrdinalIgnoreCase) && u.AbsolutePath == "/redirect")
+        {
+            foreach (var kv in u.Query.TrimStart('?').Split('&'))
+                if (kv.StartsWith("q=", StringComparison.Ordinal))
+                    return Uri.UnescapeDataString(kv[2..].Replace('+', ' '));
+            return null;
+        }
+        return u.ToString();
+    }
     public async Task<List<string>> SuggestAsync(string q, CancellationToken ct = default)
     {
         var url = $"https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl={AppSettings.Current.Hl}&q={Uri.EscapeDataString(q)}";

@@ -26,3 +26,18 @@ Verified facts, with the numbers that showed them. Search here before trying a n
   2066.1 s. After it each press moves exactly 5 s and a held arrow travels back. 0 reopens on WebM and local files.
 - Open: each reopen costs a short reconnect (served from the proxy's disk cache, about 0.2 s). Scrubbing a seek bar
   over such a hole does not move the picture until release.
+
+## 2026-12-27: black picture on a downloaded video, links missing from descriptions, random comment pins
+
+- Black picture: the video was downloaded as sound only (`.m4a`, quality "audio"); playback always preferred the
+  download, so the watch page had no picture. Now a sound-only download plays only when sound is all that is
+  wanted (audio-only tab, quality "audio"); otherwise the stream plays, and the download is the fallback when the
+  stream cannot load. Checked: `--test-seek dCEhxk9eG5Y 600 L` plays the stream, frame numbers advance.
+- Description links: `attributedDescription.content` shows a link as a short label ("/ @channel", an icon and "•");
+  the address is in `commandRuns[].onTap.innertubeCommand` (`urlEndpoint.url` or
+  `commandMetadata.webCommandMetadata.url`, YouTube's `/redirect?q=` wraps outside links). Labels are now replaced
+  by the full address; time codes and hashtags stay. `--test-desc <id>` prints description, music list and pins.
+- Comment pins on the seek bar: when fewer than 10 comments had a time code, up to 22 others were placed at
+  hashed, made-up positions. Removed: only comments with a real time code are pinned, a comment with several
+  time codes gives one pin per line with that line's text. On dCEhxk9eG5Y 5 pins from 20 comments, on
+  ilYcRuNWUIY 1. Pins show only while the speech-bubble button on the player bar is on (a dot under it).

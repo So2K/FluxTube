@@ -432,60 +432,54 @@ public static partial class SoundCloudBar
         }
     }
 
-    /// <summary>Extracts timestamped comments (and popular fallback pins when none have timestamps) for the SoundCloud midline.</summary>
+    /// <summary>
+    /// The comments that name a moment ("25:51 Wook check point"), each pinned at that moment with its own words.
+    /// Only real time codes: comments without one used to be spread over the bar at made-up places, which looked
+    /// like they meant something there. A comment with several time codes (a track list, "best parts") gives one
+    /// pin per line, each with that line's text.
+    /// </summary>
     public static List<TimedMarker> ExtractMarkers(IReadOnlyList<Comment> comments, IReadOnlyList<(double Start, string Title)> chapters, double duration)
     {
-        var list = new List<TimedMarker>(32);
+        var list = new List<TimedMarker>(48);
         if (duration <= 5) return list;
-
+        // one pin per slot of the bar so avatars do not pile up (about 1/90 of the length; first comment wins)
+        const int buckets = 90;
         var usedBuckets = new HashSet<int>();
-        const int buckets = 44;
-
-        // 1. Real timestamped YouTube comments first (exact SoundCloud experience!)
         foreach (var c in comments)
         {
-            if (list.Count >= 30) break;
-            var m = TimestampRx().Match(c.Text);
-            if (!m.Success) continue;
-            int hrs = m.Groups[1].Success ? int.Parse(m.Groups[1].Value) : 0;
-            int mins = int.Parse(m.Groups[2].Value);
-            int secs = int.Parse(m.Groups[3].Value);
-            double ts = hrs * 3600 + mins * 60 + secs;
-            if (ts < 1 || ts > duration - 1) continue;
-            int bk = Math.Clamp((int)(ts / duration * buckets), 0, buckets - 1);
-            if (!usedBuckets.Add(bk)) continue;
-            var cleanTxt = c.Text.Replace('\r', ' ').Replace('\n', ' ').Trim();
-            if (cleanTxt.Length > 110) cleanTxt = cleanTxt[..107] + "…";
-            list.Add(new TimedMarker(ts, c.Author, c.Avatar, cleanTxt, true));
-        }
-
-        // 2. If few timestamped comments exist, distribute top popular comments gently along the track (SoundCloud vibe on every song!)
-        if (list.Count < 10 && comments.Count > 0)
-        {
-            int idx = 0;
-            foreach (var c in comments)
+            if (list.Count >= 48) break;
+            var text = (c.Text ?? "").Replace("\r", "");
+            var all = TimestampRx().Matches(text);
+            if (all.Count == 0) continue;
+            bool perLine = all.Count >= 2;
+            foreach (Match m in all)
             {
-                if (list.Count >= 22) break;
-                var cleanTxt = c.Text.Replace('\r', ' ').Replace('\n', ' ').Trim();
-                if (cleanTxt.Length > 110) cleanTxt = cleanTxt[..107] + "…";
-                var prefix = cleanTxt.Length > 20 ? cleanTxt[..20] : cleanTxt;
-                if (list.Any(x => x.Author == c.Author && x.Text.StartsWith(prefix, StringComparison.Ordinal))) continue;
-                // Deterministic aesthetic position from author+text hash (avoiding very start/end badges)
-                uint h = 2166136261u;
-                foreach (var ch in c.Author) h = (h ^ ch) * 16777619u;
-                foreach (var ch in cleanTxt.AsSpan(0, Math.Min(24, cleanTxt.Length))) h = (h ^ ch) * 16777619u;
-                float frac = 0.06f + ((h % 880u) / 1000f);
-                int bk = Math.Clamp((int)(frac * buckets), 1, buckets - 2);
-                if (!usedBuckets.Add(bk)) { idx++; continue; }
-                list.Add(new TimedMarker(frac * duration, c.Author, c.Avatar, cleanTxt, false));
-                idx++;
+                if (list.Count >= 48) break;
+                int hrs = m.Groups[1].Success ? int.Parse(m.Groups[1].Value) : 0;
+                int mins = int.Parse(m.Groups[2].Value);
+                int secs = int.Parse(m.Groups[3].Value);
+                double ts = hrs * 3600 + mins * 60 + secs;
+                if (ts < 1 || ts > duration - 1) continue;
+                int bk = Math.Clamp((int)(ts / duration * buckets), 0, buckets - 1);
+                if (!usedBuckets.Add(bk)) continue;
+                string shown;
+                if (perLine)
+                {
+                    // the line this time code is on, without the time code itself
+                    int ls = text.LastIndexOf('\n', Math.Max(0, m.Index - 1)) + 1;
+                    int le = text.IndexOf('\n', m.Index);
+                    var line = text[ls..(le < 0 ? text.Length : le)];
+                    shown = TimestampRx().Replace(line, "").Trim(' ', '-', '–', '—', ':', '|', '•', '.', '\t');
+                    if (shown.Length == 0) shown = line.Trim();
+                }
+                else shown = text.Replace('\n', ' ').Trim();
+                if (shown.Length > 110) shown = shown[..107] + "…";
+                list.Add(new TimedMarker(ts, c.Author, c.Avatar, shown, true));
             }
         }
-
         list.Sort((a, b) => a.Seconds.CompareTo(b.Seconds));
         return list;
     }
-
     // ---------------- Video Player Overlay Comment Avatars ("кругляшки над медиаплеером") ----------------
 
     private static readonly ConcurrentDictionary<string, string?> _overlayAvFiles = new(StringComparer.Ordinal);

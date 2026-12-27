@@ -20,6 +20,8 @@ public sealed class DownloadItem : INotifyPropertyChanged
     public double ClipFrom { get; set; } = -1;
     public double ClipTo { get; set; } = -1;
     public bool IsClip => ClipFrom >= 0 && ClipTo > ClipFrom;
+    /// <summary>Sound only (the "audio" quality, or a file type that holds no picture).</summary>
+    public bool IsAudioOnly => Quality == "audio" || (File is { } f && Path.GetExtension(f).ToLowerInvariant() is ".m4a" or ".opus" or ".mp3" or ".flac" or ".ogg" or ".wav" or ".aac" or ".mka");
     public string ClipText => IsClip ? $"{Fmt.Clock(ClipFrom)}–{Fmt.Clock(ClipTo)}" : "";
 
     private string _title = "";
