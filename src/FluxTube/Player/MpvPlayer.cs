@@ -810,6 +810,10 @@ public sealed class MpvPlayer : IDisposable
             _attachedSubFile = null;
         }
         CurrentUrl = url;
+        _vReadMax = Math.Max(0, startSeconds);
+        _reopenFlac = null;
+        _reopenWant = _reopenAt = double.NaN;
+        Volatile.Write(ref _reopenPending, false);
         CurrentAudioUrl = url;
         CurrentVideoId = videoId;
         IsLiveStream = false;
@@ -898,6 +902,10 @@ public sealed class MpvPlayer : IDisposable
         }
         CurrentUrl = s.Video;
         CurrentAudioUrl = s.Audio ?? s.Video;
+        _vReadMax = s.IsLive ? -1 : Math.Max(0, startSeconds);
+        _reopenFlac = null;
+        _reopenWant = _reopenAt = double.NaN;
+        Volatile.Write(ref _reopenPending, false);
         CurrentVideoId = s.VideoId;
         IsLiveStream = s.IsLive;
         _fileLoadedFlag = false;
@@ -1018,6 +1026,7 @@ public sealed class MpvPlayer : IDisposable
         ResetWatchdogState();
         Set("aid", "auto");
         Command("stop");
+        _reopenWant = _reopenAt = double.NaN; _reopenFlac = null; Volatile.Write(ref _reopenPending, false);
         CurrentUrl = null; CurrentAudioUrl = null; CurrentVideoId = null; IsLiveStream = false;
         _contentLoudnessDb = null;
         _losslessAudioUrl = null;
@@ -1129,7 +1138,109 @@ public sealed class MpvPlayer : IDisposable
     /// </summary>
     public bool NextLoadExactStart;
     private bool TakeExactStart() { bool v = NextLoadExactStart; NextLoadExactStart = false; return v; }
-    public void SeekExact(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+exact"); }
+    public void SeekExact(double s)
+    {
+        EofReached = false;
+        if (RetargetPendingReopen(s)) return;
+        if (ReopenIfStuck(s)) return;
+        Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+exact");
+    }
+
+    /// <summary>An exact jump by <paramref name="delta"/> seconds from where playback is (the arrow keys).</summary>
+    public void SeekRelativeExact(double delta)
+    {
+        EofReached = false;
+        // while a reopen is opening, presses count from where it is going (a held arrow keeps moving)
+        double from = double.IsNaN(_reopenWant) ? TimePos : _reopenWant;
+        double target = Math.Max(0, from + delta);
+        if (Duration > 0) target = Math.Min(target, Duration);
+        if (RetargetPendingReopen(target)) return;
+        if (ReopenIfStuck(target)) return;
+        Command("seek", delta.ToString(CultureInfo.InvariantCulture), "relative+exact");
+    }
+
+    // FFmpeg's MP4 demuxer cannot go back in YouTube's fragmented MP4 (h264/AV1 with a sidx index): once a later part was
+    // read, a seek to an earlier part it has not read gives that one fragment (about 5 s) and then carries on from where
+    // it had read to. ffprobe shows it alone: -read_intervals "2067%+3,1800%+15" gives packets 1799.1-1804.4 and nothing
+    // more (no demuxer option helps). mpv then joins its cache across the hole, so the picture froze and every seek back
+    // landed on the old spot again: a video opened at its saved place could not be rewound past that place. A demuxer
+    // that has read nothing yet has no such memory, so a jump back into what is not cached reopens the stream there.
+    private double _vReadMax = -1; // furthest point the video demuxer has read since it was opened (demuxer-cache-time)
+    private double _reopenWant = double.NaN, _reopenAt = double.NaN;
+    private bool _reopenPending; // from the loadfile of a reopen until its FileLoaded (or its failure, or another load) // where the user wants to be while a reopened stream is still opening
+
+    /// <summary>A seek that comes while a reopened stream opens: remembered, done once it has opened.</summary>
+    private bool RetargetPendingReopen(double target)
+    {
+        if (!Volatile.Read(ref _reopenPending)) return false;
+        _reopenWant = target;
+        return true;
+    }
+
+    private sealed record ReopenFlac(string Url, string Label, bool Select);
+    private ReopenFlac? _reopenFlac;
+
+    private void TrackReadMax(IntPtr ctx)
+    {
+        if (!_fileLoadedFlag) return;
+        if (mpv_get_property(ctx, "demuxer-cache-time", Format.Double, out double ct) >= 0 && double.IsFinite(ct) && ct > _vReadMax) _vReadMax = ct;
+    }
+
+    private bool ReopenIfStuck(double target)
+    {
+        if (!StuckTarget(target, out var url)) return false;
+        ReopenAt(target, url);
+        return true;
+    }
+
+    private bool StuckTarget(double target, out string url)
+    {
+        url = "";
+        try
+        {
+            if (!IsReady || !_fileLoadedFlag || IsLiveStream || !VideoEnabled || CurrentUrl is not { } cur) return false;
+            if (!cur.StartsWith("http://127.0.0.1", StringComparison.Ordinal)) return false; // a local file has a full index
+            if (GetString("path") != cur) return false; // an ABR upgrade plays a second track: the main demuxer's numbers are not its
+            if (target >= _vReadMax - 0.5) return false; // forward into what was never read: fine
+            if (!(GetString("file-format") ?? "").Contains("mp4", StringComparison.Ordinal)) return false; // WebM: mpv's own demuxer
+            if (InCachedRange(GetString("demuxer-cache-state"), target)) return false; // served from mpv's cache
+            url = cur;
+            return true;
+        }
+        catch (Exception e) { Paths.Log("seek reopen: " + e.Message); return false; }
+    }
+
+    internal static bool InCachedRange(string? cacheState, double t)
+    {
+        if (string.IsNullOrEmpty(cacheState)) return false;
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(cacheState, @"""start"":(-?[\d.eE+-]+),""end"":(-?[\d.eE+-]+)"))
+            if (double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var a)
+                && double.TryParse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var b)
+                && t >= a && t <= b - 0.3)
+                return true;
+        return false;
+    }
+
+    private void ReopenAt(double target, string url)
+    {
+        var opts = new List<string> { "start=" + target.ToString("0.000", CultureInfo.InvariantCulture), "hr-seek=yes" };
+        if (CurrentAudioUrl is { } au && au != url) opts.Add("audio-file=" + Escaped(au));
+        var title = GetString("force-media-title");
+        if (!string.IsNullOrEmpty(title)) opts.Add("force-media-title=" + Escaped(title));
+        // an attached FLAC track is an audio-add of this file: loadfile drops it, FileLoaded adds it back (subtitles likewise)
+        if (_losslessAudioUrl is { } flac)
+            _reopenFlac = new ReopenFlac(flac, $"FLAC ({LosslessSourceLabel})", _losslessAid > 0 && GetString("aid") == _losslessAid.ToString(CultureInfo.InvariantCulture));
+        double from = TimePos, readTo = _vReadMax;
+        _vReadMax = target;
+        _reopenWant = _reopenAt = target;
+        Volatile.Write(ref _reopenPending, true);
+        Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
+        // a runtime track choice (an ABR upgrade's vid=2, a FLAC aid) would carry over to the reopened file
+        Set("vid", "auto");
+        Set("aid", "auto");
+        Command("loadfile", url, "replace", "-1", string.Join(',', opts));
+        Paths.Log($"seek {from:F1}s -> {target:F1}s: before what the MP4 demuxer has read (to {readTo:F1}s) and not cached, stream reopened there");
+    }
     /// <summary>
     /// A seek the user asked for (click, timestamp, chapter, restart). Exact: with the global hr-seek=no a keyframe seek
     /// puts the picture on the keyframe before the target and mpv holds the sound back until the target itself, so the
@@ -1137,7 +1248,13 @@ public sealed class MpvPlayer : IDisposable
     /// </summary>
     public void SeekAbsolute(double s) => SeekExact(s);
     /// <summary>Keyframe seek, only for the moving steps of a drag on a seek bar (fast, the release commits exactly).</summary>
-    public void SeekScrub(double s) { EofReached = false; Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes"); }
+    public void SeekScrub(double s)
+    {
+        EofReached = false;
+        if (RetargetPendingReopen(s)) return;
+        if (StuckTarget(s, out _)) return; // the MP4 demuxer would jump back to where it had read: the release reopens there
+        Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
+    }
     /// <summary>Keyframe seek for internal recovery (the video watchdog), where landing on a keyframe is the point.</summary>
     public void SeekKeyframe(double s) => Command("seek", s.ToString(CultureInfo.InvariantCulture), "absolute+keyframes");
     public void ShowText(string text, int ms = 1800) => Command("show-text", text, ms.ToString());
@@ -1935,7 +2052,7 @@ public sealed class MpvPlayer : IDisposable
             var ctx = Volatile.Read(ref _ctx);
             if (ctx == IntPtr.Zero) return;
             var evPtr = mpv_wait_event(ctx, 0.5);
-            try { CheckVideoWatchdog(ctx); CheckAudioWatchdog(ctx); }
+            try { CheckVideoWatchdog(ctx); CheckAudioWatchdog(ctx); TrackReadMax(ctx); }
             catch (Exception e) { Paths.Log("watchdog: " + e.Message); } // this thread has no other guard: an exception here ended the app
             if (evPtr == IntPtr.Zero) continue;
             var ev = Marshal.PtrToStructure<MpvEvent>(evPtr);
@@ -1957,6 +2074,20 @@ public sealed class MpvPlayer : IDisposable
                         Set("sub-visibility", "yes");
                         Command("sub-add", subFile, "cached", _attachedSubTitle ?? "Subtitles", _attachedSubLang ?? "");
                         Set("sid", "auto");
+                    }
+                    // presses that came while the reopened stream opened: go to the last one
+                    if (Volatile.Read(ref _reopenPending))
+                    {
+                        double want = _reopenWant, at = _reopenAt;
+                        _reopenWant = _reopenAt = double.NaN;
+                        Volatile.Write(ref _reopenPending, false);
+                        if (!double.IsNaN(want) && Math.Abs(want - at) > 0.05)
+                            Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) SeekExact(want); });
+                    }
+                    if (Interlocked.Exchange(ref _reopenFlac, null) is { } rf && rf.Url == _losslessAudioUrl && gen == Volatile.Read(ref _loadGen))
+                    {
+                        Command("audio-add", rf.Url, rf.Select ? "select" : "auto", rf.Label, "flac");
+                        if (rf.Select) _ = Task.Run(async () => { await Task.Delay(120); if (int.TryParse(GetString("aid"), out var a) && a > 0) _losslessAid = a; });
                     }
                     Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) FileLoaded?.Invoke(); });
                     break;
@@ -2005,6 +2136,9 @@ public sealed class MpvPlayer : IDisposable
                     var ef = Marshal.PtrToStructure<MpvEventEndFile>(ev.data);
                     if (ef.reason == 4)
                     {
+                        // a reopen that failed must not keep swallowing seeks
+                        Volatile.Write(ref _reopenPending, false);
+                        _reopenWant = _reopenAt = double.NaN;
                         var gen = Volatile.Read(ref _loadGen);
                         var msg = PtrToUtf8(mpv_error_string(ef.error)) ?? "error";
                         Ui(() => { if (gen == Volatile.Read(ref _loadGen) && CurrentUrl != null) LoadFailed?.Invoke(msg); });

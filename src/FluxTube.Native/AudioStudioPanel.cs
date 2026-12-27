@@ -344,7 +344,7 @@ public static class AudioStudioPanel
                 _brakeState = 0;
                 double deltaSec = VinylEngine.EndScratch();
                 double backTo = Math.Max(0, mpv.TimePos + (deltaSec < -0.15 ? deltaSec : -1.5));
-                mpv.Command("seek", backTo.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+                mpv.SeekExact(backTo);
                 ScratchUnmute();
                 mpv.SetSpeed(_brakeTargetSpeed);
                 mpv.Command("set", "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
@@ -381,7 +381,7 @@ public static class AudioStudioPanel
                 if (Math.Abs(deltaSec) > 0.06)
                 {
                     double target = Math.Max(0, _scratchPos + deltaSec);
-                    mpv.Command("seek", target.ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+                    mpv.SeekExact(target);
                 }
                 ScratchUnmute();
             }

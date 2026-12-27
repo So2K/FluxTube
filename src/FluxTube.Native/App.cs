@@ -204,6 +204,81 @@ public static unsafe class App
     /// (as opened, a chapter picked, video chosen), then the Download button's own path enqueues the piece into
     /// prefix's folder; the result goes to the log and the entry is taken off the downloads list again.
     /// </summary>
+    private static void TestSeek(string videoId, double start, string keys)
+    {
+        var P = MpvPlayer.Instance;
+        var sw = Stopwatch.StartNew();
+        var log = new System.Text.StringBuilder();
+        Stopwatch? sw2 = null;
+        FluxTube.Models.DownloadItem? dl = null;
+        void Line(string s) { var l = $"{sw.ElapsedMilliseconds,6} {s}"; log.AppendLine(l); }
+        string State() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"{(dl != null ? $"dl {dl.Progress:0.0}% " : "")}pos {P.GetDouble("time-pos"):0.00} seeking {P.GetString("seeking")} cache {P.GetString("paused-for-cache")} frame {P.GetDouble("estimated-frame-number"):0} backcache {P.GetDouble("demuxer-cache-time"):0.0} seekable {P.GetString("seekable")}/{P.GetString("partially-seekable")} ranges {Ranges()}");
+        string Ranges()
+        {
+            var j = P.GetString("demuxer-cache-state") ?? "";
+            var m = System.Text.RegularExpressions.Regex.Matches(j, @"""start"":([\d.]+),""end"":([\d.]+)");
+            return string.Join(" ", m.Select(x => $"[{double.Parse(x.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture):0.0}-{double.Parse(x.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture):0.0}]"));
+        }
+        // keys starting with "B": the video first plays in a background tab (from its saved place) while another plays in
+        // front, then its tab is brought forward, the way a person switches to it; start < 0 keeps the place it reached
+        bool viaBg = keys.StartsWith('B'); if (viaBg) keys = keys[1..];
+        // "D": the same video is being downloaded whole meanwhile (into FLUX_TEST_DL_DIR), as when a person presses Download
+        bool withDl = keys.StartsWith('D'); if (withDl) keys = keys[1..];
+        if (viaBg)
+        {
+            Post(() => Shell.OpenVideo(new FluxTube.Models.VideoItem { VideoId = "dQw4w9WgXcQ", Title = "front" }, "test"));
+            After(4000, () => { Shell.OpenVideoInBgTab(new FluxTube.Models.VideoItem { VideoId = videoId, Title = videoId }); Line("background tab opened"); });
+            After(16000, () => { Line($"switch to tab {Shell.TabIndexOf(videoId)}"); Shell.GoTab(Shell.TabIndexOf(videoId)); sw2 = Stopwatch.StartNew(); });
+        }
+        else Post(() => Shell.OpenVideo(new FluxTube.Models.VideoItem { VideoId = videoId, Title = videoId }, "test"));
+        void WaitPlay()
+        {
+            if (!(P.HasMedia && P.GetDouble("time-pos") > 0.2) || viaBg && (sw2 == null || P.CurrentVideoId != videoId || sw2.ElapsedMilliseconds < 1500))
+            {
+                if (sw.Elapsed.TotalSeconds > 60) { Line("never started"); Finish(2); return; }
+                After(200, WaitPlay); return;
+            }
+            Line("playing " + State());
+            if (start >= 0) P.SeekAbsolute(start);
+            if (withDl)
+            {
+                AppSettings.Current.DownloadDir = Environment.GetEnvironmentVariable("FLUX_TEST_DL_DIR") ?? Path.GetTempPath();
+                dl = Downloader.Instance.Enqueue("https://www.youtube.com/watch?v=" + videoId, videoId, "", videoId, "1080");
+                Line($"download started: {dl?.Status}");
+            }
+            for (int i = 1; i <= 20; i++) { int ms = i * 500; After(ms, () => Line($"  play +{ms}ms " + State())); }
+            After(12000, Press); // plays on for a while so the back cache holds what a person would have watched
+        }
+        int k = 0;
+        void Press()
+        {
+            if (k >= keys.Length) { After(3000, () => { Line("end " + State()); Finish(0); }); return; }
+            char c = char.ToUpperInvariant(keys[k++]);
+            Line($"press {c} at " + State());
+            if (c is 'H' or 'G') // a held arrow: the keyboard repeats it about 30 times a second for 1.5 s (H left, G right)
+            {
+                for (int i = 0; i < 45; i++) After(i * 33, () => Shell.Key(c == 'H' ? W.VK_LEFT : W.VK_RIGHT, false, false));
+                for (int i = 1; i <= 30; i++) { int ms = i * 100; After(ms, () => Line($"  +{ms}ms " + State())); }
+                After(3100, Press);
+                return;
+            }
+            if (c == 'O') // the on-video bar's click 30 s back, as fluxosc.lua sends it
+                P.Command("script-message", "flux", "seek", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Math.Max(0, P.TimePos - 30):0.000} exact"));
+            else
+            Shell.Key(c == 'L' ? W.VK_LEFT : W.VK_RIGHT, false, false);
+            for (int i = 1; i <= 6; i++) { int ms = i * 100; After(ms, () => Line($"  +{ms}ms " + State())); }
+            After(650, Press);
+        }
+        void Finish(int code)
+        {
+            if (dl != null) { Line($"download {dl.Status} {dl.Progress:0.0}% {dl.Speed}"); Downloader.Instance.Cancel(dl); Thread.Sleep(1500); Downloader.Instance.Remove(dl, deleteFile: true); }
+            File.WriteAllText(Path.Combine(Paths.Logs, "test-seek.log"), log.ToString());
+            Environment.Exit(code);
+        }
+        After(500, WaitPlay);
+    }
+
     private static void TestUiClip(string videoId, string prefix)
     {
         void Shot(string name, Action next)
@@ -709,7 +784,11 @@ public static unsafe class App
         // --test-ui-clip <videoId> <out prefix>: the piece panel drawn off screen (no taskbar button, no focus, no sound),
         // frames written as BMP, one piece downloaded through the panel, then the process exits
         int uiClip = Array.IndexOf(args, "--test-ui-clip");
-        if (uiClip >= 0) Test = true;
+        // --test-seek <videoId> <start s> [keys]: plays off screen and muted, then presses the arrows like a person and logs
+        // where the position and the picture really go (keys: L/R letters, one every 600 ms; default "LRRLLL")
+        int seekTest = Array.IndexOf(args, "--test-seek");
+        if (seekTest >= 0) { uiClip = uiClip >= 0 ? uiClip : -2; }
+        if (uiClip >= 0 || seekTest >= 0) Test = true;
         if (Test) Mute = NoActivate = true;
 
         W.SetPreferredAppMode(2); // dark menus
@@ -736,9 +815,9 @@ public static unsafe class App
 
         var s = AppSettings.Current;
         var sys = W.GetDpiForSystem() / 96f;
-        Hwnd = W.CreateWindowExW(uiClip >= 0 ? 0x00000080u | 0x08000000u /*TOOLWINDOW|NOACTIVATE*/ : 0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
-            uiClip >= 0 ? -32000 : unchecked((int)0x80000000), uiClip >= 0 ? -32000 : unchecked((int)0x80000000),
-            uiClip >= 0 ? 1280 : (int)(s.WindowWidth * sys), uiClip >= 0 ? 820 : (int)(s.WindowHeight * sys), 0, 0, inst, 0);
+        Hwnd = W.CreateWindowExW(uiClip >= 0 || seekTest >= 0 ? 0x00000080u | 0x08000000u /*TOOLWINDOW|NOACTIVATE*/ : 0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
+            uiClip >= 0 || seekTest >= 0 ? -32000 : unchecked((int)0x80000000), uiClip >= 0 || seekTest >= 0 ? -32000 : unchecked((int)0x80000000),
+            uiClip >= 0 || seekTest >= 0 ? 1280 : (int)(s.WindowWidth * sys), uiClip >= 0 || seekTest >= 0 ? 820 : (int)(s.WindowHeight * sys), 0, 0, inst, 0);
         FrameColors();
         Themes.Changed += () => { FrameColors(); Edit.RepaintAll(); Shell.PushPlayerState(); };
         Themes.LiveChromeChanged += () => { FrameColors(); Shell.PushPlayerAccent(); };
@@ -766,6 +845,7 @@ public static unsafe class App
         if (Test) W.SetWindowPos(Hwnd, 1, 0, 0, 0, 0, W.SWP_NOMOVE | W.SWP_NOSIZE | W.SWP_NOACTIVATE);
         W.SetTimer(Hwnd, 1, 500, 0);
         if (uiClip >= 0 && uiClip + 2 < args.Length) TestUiClip(args[uiClip + 1], args[uiClip + 2]);
+        if (seekTest >= 0 && seekTest + 2 < args.Length) TestSeek(args[seekTest + 1], double.Parse(args[seekTest + 2], System.Globalization.CultureInfo.InvariantCulture), seekTest + 3 < args.Length && !args[seekTest + 3].StartsWith("--") ? args[seekTest + 3] : "LRRLLL");
 
         try
         {

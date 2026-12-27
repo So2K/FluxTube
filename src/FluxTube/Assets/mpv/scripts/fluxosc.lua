@@ -1213,13 +1213,13 @@ local function seek_to_mouse(final)
         S.last_seek = t
         S.last_seek_pct = S.drag_pct
         app("manual-seek", string.format("%.3f", S.time))
-        mp.commandv("seek", tostring(S.drag_pct * 100), "absolute-percent+exact")
+        app("seek", string.format("%.3f exact", S.time)) -- through the app: a jump back may need the stream reopened
     elseif math.abs(S.drag_pct - S.last_seek_pct) >= 0.003 and (t - S.last_seek) >= 0.045 then
         S.last_seek = t
         S.last_seek_pct = S.drag_pct
         S.time = S.drag_pct * S.dur
         S.disp_time = S.time
-        mp.commandv("seek", tostring(S.drag_pct * 100), "absolute-percent+keyframes")
+        app("seek", string.format("%.3f scrub", S.time))
     end
 end
 
@@ -1240,7 +1240,7 @@ end
 local function toggle_play_or_replay()
     local eof = mp.get_property_bool("eof-reached", false)
     if S.paused and (eof or (S.dur and S.dur > 1 and S.time and S.time >= S.dur - 0.6)) then
-        mp.commandv("seek", "0", "absolute+exact")
+        app("seek", "0 exact")
         mp.set_property_bool("pause", false)
     else
         mp.commandv("cycle", "pause")
@@ -1282,7 +1282,7 @@ local function activate(id)
         local m = idx and S.sc_comments and S.sc_comments[idx]
         if m and m.t then
             S.time = m.t; S.disp_time = m.t
-            mp.commandv("seek", tostring(m.t), "absolute+exact")
+            app("seek", string.format("%.3f exact", m.t))
             wake(true)
         end
     elseif id == "loop" then

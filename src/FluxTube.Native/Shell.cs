@@ -412,6 +412,9 @@ public static class Shell
         App.Invalidate();
     }
 
+    /// <summary>Test hook: the index of the video tab for this id, or -1.</summary>
+    internal static int TabIndexOf(string videoId) => _tabs.FindIndex(t => t.Kind == "video" && t.Arg == videoId);
+
     public static void ReopenClosedTab()
     {
         if (_closedTabs.Count == 0) return;
@@ -2164,6 +2167,16 @@ public static class Shell
                 if (double.TryParse(arg, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var unskipAt))
                     T.UnskipSegment(unskipAt);
                 break;
+            case "seek": // the on-video bar: "<seconds> exact|scrub"
+            {
+                var sp = arg.Split(' ');
+                if (double.TryParse(sp[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var seekAt))
+                {
+                    if (sp.Length > 1 && sp[1] == "scrub") P.SeekScrub(Math.Max(0, seekAt));
+                    else P.SeekExact(Math.Max(0, seekAt));
+                }
+                break;
+            }
             case "manual-seek":
                 if (double.TryParse(arg, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var manualAt))
                     T.OnManualSeek(manualAt);
@@ -3320,13 +3333,13 @@ public static class Shell
         if (UI.IconButton(UI.Id("np:eq"), rEq, Th.Headphones, 15, AppSettings.Current.AudioFxEnabled ? Th.Brand : Th.Text)) AudioStudioPanel.Toggle();
         MusicBounce.Pop(tf1);
         var rRew = new R(bx + 40, by, 36, 36); var tf2 = MusicBounce.Push(rRew, 9, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) { T.OnManualSeek(Math.Max(0, P.TimePos - 10)); P.Command("seek", "-10", "relative+exact"); }
+        if (UI.IconButton(UI.Id("np:b"), rRew, Th.Rewind)) { T.OnManualSeek(Math.Max(0, P.TimePos - 10)); P.SeekRelativeExact(-10); }
         MusicBounce.Pop(tf2);
         var rPlay = new R(bx + 80, by, 36, 36); var tf3 = MusicBounce.Push(rPlay, 2, amp: 1.15f);
         if (UI.IconButton(UI.Id("np:p"), rPlay, P.Paused ? Th.Play : Th.Pause)) P.TogglePause();
         MusicBounce.Pop(tf3);
         var rFwd = new R(bx + 120, by, 36, 36); var tf4 = MusicBounce.Push(rFwd, 14, amp: 0.95f);
-        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) { T.OnManualSeek(P.TimePos + 10); P.Command("seek", "10", "relative+exact"); }
+        if (UI.IconButton(UI.Id("np:f"), rFwd, Th.Forward)) { T.OnManualSeek(P.TimePos + 10); P.SeekRelativeExact(10); }
         MusicBounce.Pop(tf4);
         var rExp = new R(bx + 160, by, 36, 36); var tf5 = MusicBounce.Push(rExp, 19, amp: 0.95f);
         if (UI.IconButton(UI.Id("np:o"), rExp, Th.Expand)) App.Post(OpenCurrentVideo);
@@ -3729,7 +3742,7 @@ public static class Shell
             {
                 double delta = vk == W.VK_LEFT ? -5.0 : 5.0;
                 T.OnManualSeek(Math.Max(0, P.TimePos + delta));
-                P.Command("seek", delta.ToString(System.Globalization.CultureInfo.InvariantCulture), "relative+exact");
+                P.SeekRelativeExact(delta);
                 P.ShowText(delta < 0 ? L.T("-5 сек", "-5s") : L.T("+5 сек", "+5s"), 700);
                 return true;
             }
@@ -3752,7 +3765,14 @@ public static class Shell
                     >= '0' and <= '9' when P.Duration > 0 => P.Duration * (vk - '0') / 10.0,
                     _ => null,
                 };
-                if (target is { } tgt) T.OnManualSeek(Math.Max(0, tgt));
+                if (target is { } tgt)
+                {
+                    // the same jumps as input.conf, through the player so a jump back can reopen a stuck MP4 stream
+                    T.OnManualSeek(Math.Max(0, tgt));
+                    if (vk is 'J' or 'L') { P.SeekRelativeExact(vk == 'J' ? -10 : 10); P.ShowText(vk == 'J' ? L.T("-10 сек", "-10s") : L.T("+10 сек", "+10s"), 700); }
+                    else P.SeekExact(Math.Max(0, tgt));
+                    return true;
+                }
                 P.Command("keypress", key);
                 return true;
             }

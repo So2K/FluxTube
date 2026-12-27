@@ -432,8 +432,8 @@ public sealed class Downloader
                     if (IsOutOfSpaceError(errCopy) || (postFree >= 0 && postFree < 32L * 1024 * 1024))
                         d.Error = L.T($"На диске {postRoot} закончилось место", $"Disk {postRoot} is out of space");
                     else
-                        d.Error = errCopy.Length > 0
-                            ? LastErrorLine(errCopy)
+                        d.Error = LastErrorLine(errCopy) is { Length: > 0 } lastErr
+                            ? lastErr
                             : exitCode == 0
                                 ? L.T("Файл не создан или пустой", "Output file is missing or empty")
                                 : $"код {exitCode}";
@@ -444,7 +444,7 @@ public sealed class Downloader
         }
         catch (Exception e)
         {
-            Paths.Log($"download exception {d.VideoId ?? d.Url}: {e.Message}");
+            Paths.Log($"download exception {d.VideoId ?? d.Url}: {e.GetType().Name}: {e.Message} at {e.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}");
             Ui(() =>
             {
                 if (d.Status == "canceled") return;
@@ -736,8 +736,12 @@ public sealed class Downloader
         catch { }
     }
 
-    private static string LastErrorLine(string err) =>
-        err.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1].Trim().Replace("ERROR: ", "");
+    private static string LastErrorLine(string err)
+    {
+        // only blank lines (yt-dlp killed by a cancel) left an empty array here: [^1] threw, the item never left "downloading"
+        var lines = err.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return lines.Length == 0 ? "" : lines[^1].Replace("ERROR: ", "");
+    }
 
     private static bool IsMissingMetric(string s) =>
         string.IsNullOrEmpty(s) ||

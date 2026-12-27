@@ -3194,8 +3194,8 @@ public sealed class WatchPage : IPage
                 mpv.Command("set", "loop-file", _musicLoop ? "inf" : "no");
                 Shell.Toast(_musicLoop ? L.T("Повтор трека включён", "Track repeat ON") : L.T("Повтор трека выключен", "Track repeat OFF"), _musicLoop ? Th.Good : Th.Sub, 1400);
             });
-            CircleBtn("ms:fwd", Th.Forward, 15, false, null, () => { PlaybackTracker.Instance.OnManualSeek(mpv.TimePos + 10); mpv.Command("seek", "10", "relative+exact"); });
-            CircleBtn("ms:rew", Th.Rewind, 11, false, null, () => { PlaybackTracker.Instance.OnManualSeek(Math.Max(0, mpv.TimePos - 10)); mpv.Command("seek", "-10", "relative+exact"); });
+            CircleBtn("ms:fwd", Th.Forward, 15, false, null, () => { PlaybackTracker.Instance.OnManualSeek(mpv.TimePos + 10); mpv.SeekRelativeExact(10); });
+            CircleBtn("ms:rew", Th.Rewind, 11, false, null, () => { PlaybackTracker.Instance.OnManualSeek(Math.Max(0, mpv.TimePos - 10)); mpv.SeekRelativeExact(-10); });
 
             // Middle-Right: Interactive Volume Capsule (Mute + 0..150% Slider + Wheel!)
             float volPillW = barR.W < 700 ? 128f : 162f;
