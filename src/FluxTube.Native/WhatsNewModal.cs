@@ -17,6 +17,31 @@ public static class WhatsNewModal
     private static readonly NoteItem[] Notes =
     [
         new(
+            "Скачать фрагмент",
+            "Выбери начало и конец, и сохранится только этот кусок видео или звука. Удобно, когда из длинного микса нужен один трек.",
+            "Download a piece",
+            "Pick a start and an end, and only that part of the video or sound is saved. Handy when you want one track out of a long mix."),
+        new(
+            "Shazam находит больше",
+            "Узнаёт ускоренные и замедленные версии. Сомнительный ответ перепроверяет на другом куске звука. Если YouTube сам называет музыку в описании, эти данные тоже учитываются.",
+            "Shazam finds more",
+            "It recognizes sped-up and slowed versions. A doubtful answer is checked against another part of the sound. If YouTube names the music in the description, that is used too."),
+        new(
+            "Вкладки помнят своё место",
+            "Вкладка сохраняет место, паузу и скорость. Одно видео не играет дважды, когда вкладка продублирована или отправлена в фон. Быстрое переключение туда и обратно больше не оставляет видео на паузе. Когда вкладок много, активная всегда видна.",
+            "Tabs keep their place",
+            "A tab keeps its position, pause and speed. One video no longer plays twice when its tab is duplicated or sent to the background. Switching away and quickly back no longer leaves the video paused. With many tabs open, the active one is always visible."),
+        new(
+            "Меньше зависаний и обрывов",
+            "Первый вход в режим «Только звук» больше не подвешивает окно на секунду. Лента, комментарии и история после сбоя сети догружаются сами. Перемотка назад снова работает на видео в MP4. Видео играет, даже когда диск почти полон.",
+            "Fewer freezes and dead ends",
+            "Opening audio-only mode for the first time no longer freezes the window for a second. The feed, comments and history go on loading after a network failure. Seeking back works again on MP4 videos. Videos play even when the disk is almost full."),
+        new(
+            "Описание и комментарии на полосе",
+            "Ссылки в описании показаны целиком, их можно скопировать, и там же есть список музыки. На полосе перемотки видны только комментарии с таймкодом. Они включаются кнопкой с облачком на панели плеера.",
+            "Description and comments on the seek bar",
+            "Links in the description are shown in full and can be copied, and there is a music list. The seek bar shows only comments with a timestamp. Turn them on with the speech bubble button on the player bar."),
+        new(
             "Меньше памяти",
             "После сворачивания окна или перехода на другую страницу видео возвращается на тот же декодер видеокарты. Раньше плеер мог переключиться на CUDA и занять до гигабайта вместо 400 МБ. Кэш ответов YouTube и страниц видео стал меньше, старые записи уходят первыми.",
             "Less memory",
