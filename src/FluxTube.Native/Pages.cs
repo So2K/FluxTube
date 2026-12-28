@@ -425,6 +425,8 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
     private int _sSort = TestSort, _sDate, _sType = 0, _sDur;
     private bool _strict = AppSettings.Current.SearchStrict;
     private int _hidden, _autoMore;
+    private int _moreFails;
+    private long _moreRetryAt; // after a failed "load more": not before this moment (the list used to end there for good)
     private string[][]? _need; // per query word: the spellings that count as a match
 
     private static readonly string[] SortNamesRu = ["По релевантности", "По рейтингу", "Сначала новые", "По просмотрам", "Сначала старые"];
@@ -830,9 +832,14 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
                     _fromDisk = false;
                     if (wasDisk && page.Items.Count > 0 && Shell.Current == this && UI.ScrollTarget(_scroll) > 120)
                     {
+                        if (_items.Take(8).Select(i => i.VideoId).SequenceEqual(page.Items.Take(8).Select(i => i.VideoId)))
+                        {
+                            // the same feed as the saved copy: join its continuation, or the list ended after one screen
+                            Append(page);
+                            return;
+                        }
                         _fresh = page;
-                        if (!_items.Take(8).Select(i => i.VideoId).SequenceEqual(page.Items.Take(8).Select(i => i.VideoId)))
-                            Say(L.T("Лента обновилась. Нажмите «Обновить», чтобы показать новую.", "Feed updated. Click \"Refresh\" to show the latest."), Th.Sub);
+                        Say(L.T("Лента обновилась. Нажмите «Обновить», чтобы показать новую.", "Feed updated. Click \"Refresh\" to show the latest."), Th.Sub);
                         return;
                     }
                     if (kind == "home")
@@ -953,13 +960,14 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
                     if (gen != _gen) return;
                     Append(page);
                     _loadingMore = false;
+                    _moreFails = 0;
                     if (_items.Count == 0 && _cont == null) Say(kind == "search" && _strict ? L.T("По теме ничего не нашлось. Выключите «Только по теме», чтобы увидеть всё, что отдал YouTube.", "No exact matches. Turn off \"On-topic only\" to see all YouTube results.") : L.T("Здесь пока пусто.", "Nothing here yet."), Th.Sub);
                 });
             }
             catch (Exception e)
             {
                 Paths.Log("feed more: " + e.Message);
-                App.Post(() => { if (gen == _gen) { _loadingMore = false; _cont = null; } });
+                App.Post(() => { if (gen == _gen) { _loadingMore = false; _moreRetryAt = App.RetrySoon(ref _moreFails); } });
             }
         });
     }
@@ -1108,7 +1116,7 @@ public sealed class FeedPage(string kind, string? arg, string? title) : IPage
         if (_loadingMore) UI.Spinner(view.X + usable / 2, view.Y + rows * rowH - scroll + 26, 10, Th.Sub);
         UI.EndScroll();
 
-        if (_cont != null && (UI.ScrollMax(_scroll) > 0 && UI.ScrollTarget(_scroll) > UI.ScrollMax(_scroll) - rowH * 2
+        if (_cont != null && UI.Now >= _moreRetryAt && (UI.ScrollMax(_scroll) > 0 && UI.ScrollTarget(_scroll) > UI.ScrollMax(_scroll) - rowH * 2
             || UI.ScrollMax(_scroll) == 0 && _autoMore < 5))
         {
             if (UI.ScrollMax(_scroll) == 0) _autoMore++;
@@ -1357,9 +1365,10 @@ public sealed class WatchPage : IPage
         }
         else
         {
+            Shell.ReclaimMainFromBg();
             if (!string.IsNullOrEmpty(_subFile) && _subKey.Length > 0)
                 MpvPlayer.Instance.AttachSubtitle(Video.VideoId, _subFile, _subTitle, _subLang);
-            if (!startPaused && AppSettings.Current.AutoPlayOpenedTabs && MpvPlayer.Instance.Paused)
+            if (!startPaused && AppSettings.Current.AutoPlayOpenedTabs && MpvPlayer.Instance.Paused && MpvPlayer.Instance.CurrentVideoId == Video.VideoId)
                 MpvPlayer.Instance.SetPause(false);
         }
         var sp = MpvPlayer.Instance.Speed;
@@ -1679,21 +1688,30 @@ public sealed class WatchPage : IPage
     /// <summary>A click on a time code, a link or a hashtag in the description or a comment.</summary>
     private void OnLink(TextLink l)
     {
-        var mine = PlaybackTracker.Instance.Current?.VideoId == Video.VideoId;
+        void GoTo(double sec)
+        {
+            var p = MpvPlayer.Instance;
+            // the player has this video loaded: jump. Otherwise the jump hit whatever it was still holding (another video,
+            // or the one in the floating window).
+            if (PlaybackTracker.Instance.Current?.VideoId == Video.VideoId && p.CurrentVideoId == Video.VideoId && p.HasMedia)
+            {
+                p.SeekAbsolute(sec);
+                p.SetPause(false);
+            }
+            else Shell.Play(Video, _source, startAt: sec);
+        }
         switch (l.Kind)
         {
             case 't':
-                if (!mine) Shell.Play(Video, _source);
-                MpvPlayer.Instance.SeekAbsolute(l.Seconds);
-                MpvPlayer.Instance.SetPause(false);
+                GoTo(l.Seconds);
                 break;
             case '#': Shell.OpenSearch(l.Value); break;
             default:
                 var vid = Shell.ExtractYouTubeId(l.Value);
                 if (vid == null) { W.Open(l.Value); break; }
-                var at = System.Text.RegularExpressions.Regex.Match(l.Value, @"[?&]t=(\d+)");
-                if (vid == Video.VideoId) { if (at.Success && mine) if (int.TryParse(at.Groups[1].Value, out var atSec)) MpvPlayer.Instance.SeekAbsolute(atSec); }
-                else Shell.OpenVideo(new VideoItem { VideoId = vid }, "link");
+                var at = Shell.ExtractYouTubeTime(l.Value); // "90", "90s" and "1m30s" alike
+                if (vid == Video.VideoId) { if (at > 0) GoTo(at); }
+                else Shell.OpenVideo(new VideoItem { VideoId = vid }, "link", startAt: at > 0 ? at : null);
                 break;
         }
     }
@@ -1905,7 +1923,7 @@ public sealed class WatchPage : IPage
     private void LoadComments(string? fromToken = null)
     {
         var tok = fromToken ?? (_commentsStarted ? _commentTok : _info?.CommentsToken);
-        if (tok == null || _commentsLoading) return;
+        if (tok == null || _commentsLoading || fromToken == null && UI.Now < _commentRetryAt) return;
         _commentsStarted = true;
         _commentsLoading = true;
         var gen = _commentGen;
@@ -1922,6 +1940,7 @@ public sealed class WatchPage : IPage
                     _commentCount ??= page.Count;
                     if (!string.IsNullOrEmpty(page.CreateCommentParams)) _createCommentParams = page.CreateCommentParams;
                     _commentsLoading = false;
+                    _commentFails = 0;
                     if (AppSettings.Current.SoundCloudWave && !AppSettings.Current.AudioOnlyMode)
                         Shell.PushPlayerState();
                     App.Invalidate();
@@ -1930,7 +1949,7 @@ public sealed class WatchPage : IPage
             catch (Exception e)
             {
                 Paths.Log("comments: " + e.Message);
-                App.Post(() => { if (gen != _commentGen) return; _commentsLoading = false; _commentTok = null; _commentsOff = _comments.Count == 0; App.Invalidate(); });
+                App.Post(() => { if (gen != _commentGen) return; _commentsLoading = false; _commentTok = tok; _commentRetryAt = App.RetrySoon(ref _commentFails); App.Invalidate(); });
             }
         });
     }
@@ -1944,6 +1963,9 @@ public sealed class WatchPage : IPage
         _sortTitle = title;
         LoadComments(token);
     }
+
+    private long _commentRetryAt, _relRetryAt;
+    private int _commentFails, _relFails;
 
     private void LoadReplies(CRow row)
     {
@@ -1960,9 +1982,9 @@ public sealed class WatchPage : IPage
             {
                 if (gen != _commentGen) return;
                 row.Loading = false;
-                row.RepliesLoaded = true;
-                if (page != null) { foreach (var c in page.Items) row.Replies.Add(new CRow { RowId = ++_nextRowId, C = c }); row.More = page.Items.Count == 0 ? null : page.Continuation; }
-                else row.More = null;
+                if (page != null) { row.RepliesLoaded = true; foreach (var c in page.Items) row.Replies.Add(new CRow { RowId = ++_nextRowId, C = c }); row.More = page.Items.Count == 0 ? null : page.Continuation; }
+                else if (!row.RepliesLoaded) { row.Shown = false; Shell.Toast(L.T("Ответы не загрузились, нажмите ещё раз", "Replies did not load, click again"), Th.Warn); }
+                else Shell.Toast(L.T("Ответы не загрузились, нажмите ещё раз", "Replies did not load, click again"), Th.Warn);
                 App.Invalidate();
             });
         });
@@ -3656,7 +3678,7 @@ public sealed class WatchPage : IPage
 
     private void LoadMoreRelated()
     {
-        if (_relCont == null || _relLoadingMore) return;
+        if (_relCont == null || _relLoadingMore || UI.Now < _relRetryAt) return;
         _relLoadingMore = true;
         var tok = _relCont;
         var vid = Video.VideoId;
@@ -3679,13 +3701,14 @@ public sealed class WatchPage : IPage
                     }
                     _relCont = page.Items.Count > 0 ? page.Continuation : null;
                     _relLoadingMore = false;
+                    _relFails = 0;
                     App.Invalidate();
                 });
             }
             catch (Exception e)
             {
                 Paths.Log("related more: " + e.Message);
-                App.Post(() => { _relLoadingMore = false; _relCont = null; App.Invalidate(); });
+                App.Post(() => { _relLoadingMore = false; _relRetryAt = App.RetrySoon(ref _relFails); App.Invalidate(); });
             }
         });
     }
@@ -4350,7 +4373,7 @@ public sealed class WatchPage : IPage
             new(L.T("Скорость", "Playback speed") + $" ({Speed})", SpeedMenu, icon: Th.Speed),
             new(L.T("Стиль плеера", "Player style"), null, styleSub, icon: Th.Settings),
             new(L.T("Широкий экран (Кинотеатр)", "Theater mode"), ToggleTheater, check: s.TheaterMode, icon: Th.Theater, shortcut: "T"),
-            new(L.T("Картинка в картинке (PiP)", "Picture-in-Picture"), () => App.Post(Pip.Toggle), check: Pip.Active, icon: "\uE8A7"),
+            new(L.T("Картинка в картинке (PiP)", "Picture-in-Picture"), () => App.Post(Shell.TogglePip), check: Pip.Active, icon: "\uE8A7"),
             new(L.T("Видео в бит", "Video beat"), Shell.ToggleVideoBeatShake, check: s.VideoBeatShake, icon: Th.Headphones),
             new(L.T("Стабильная громкость", "Stable Volume"), () =>
             {

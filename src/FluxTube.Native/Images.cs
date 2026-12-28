@@ -241,6 +241,8 @@ public sealed unsafe class Img
     public int State;           // 0 queued, 1 in the pack, 2 on GPU, 3 failed, 4 dropped from the queue, 5 warming
     public long WantedFrame;    // last frame something asked to draw it
     public long ReadyTick, FailedAt;
+    /// <summary>How long a picture that failed this many times is left alone.</summary>
+    internal static int RetryMs(int fails) => fails <= 1 ? 3_500 : fails == 2 ? 10_000 : fails == 3 ? 25_000 : 180_000;
     public int FailCount;
     public int Generation;
     public bool Warm;           // came from the pack: no fade-in
@@ -389,7 +391,7 @@ public static partial class Images
                 }
             }
             else if (st == 1) TryUploadNow(img);
-            else if (st == 4 || (st == 3 && UI.Now - img.FailedAt > (img.FailCount <= 1 ? 3_500L : img.FailCount == 2 ? 10_000L : 25_000L)))
+            else if (st == 4 || (st == 3 && UI.Now - img.FailedAt > Img.RetryMs(img.FailCount)))
             {
                 Volatile.Write(ref img.State, 0);
                 Enqueue(img);
@@ -628,6 +630,13 @@ public static partial class Images
                     img.FailCount++;
                     img.FailedAt = Environment.TickCount64;
                     Volatile.Write(ref img.State, 3);
+                    // the retry is decided while drawing: without a frame the grey square stayed until the mouse moved
+                    // (a picture that is really gone does not keep waking the window: after three tries only a redraw for another reason asks again)
+                    if (img.FailCount <= 3)
+                    {
+                        int again = Img.RetryMs(img.FailCount) + 100;
+                        App.Post(() => App.After(again, App.Invalidate));
+                    }
                     if (img.FailCount <= 2) Paths.Log($"image {img.Url}: {e.Message}");
                 }
             }

@@ -123,6 +123,9 @@ public sealed class StreamProxy
     private static long _sessionBytes;
     private static double _lastMbps;
 
+    private static long _currentBytes;
+    /// <summary>Bytes that arrived for the video on the main player only: a background tab's traffic is no sign that it is alive.</summary>
+    public static long CurrentVideoBytes => Interlocked.Read(ref _currentBytes);
     public static long SessionBytes => Interlocked.Read(ref _sessionBytes);
     public static double LastMbps => Volatile.Read(ref _lastMbps);
 
@@ -200,6 +203,8 @@ public sealed class StreamProxy
         public DateTime Touched = DateTime.UtcNow;
         public DateTime RefreshedAt;
         public int AuthFails;
+        public bool RefreshedQuick; // the last refresh asked the quick way only
+        public int ServeSeq;       // as CachedStream.ServeSeq, for a stream without a cache file
         /// <summary>Its own way to a fresh link, for streams not named videoId.itag (a dubbed audio track).</summary>
         public Func<Task<(string Url, string? UA)?>>? Relink;
         public bool NoCache;       // its cache file belongs to another track of the same format number
@@ -256,6 +261,8 @@ public sealed class StreamProxy
     }
 
     private static long _newConnections;
+    /// <summary>Set by the connect callback on the request a connection was opened for.</summary>
+    private static readonly HttpRequestOptionsKey<System.Runtime.CompilerServices.StrongBox<bool>> OpenedKey = new("fluxtube.opened");
     /// <summary>TCP connections opened to googlevideo so far (a request on a pooled connection opens none).</summary>
     public static long NewConnections => Interlocked.Read(ref _newConnections);
 
@@ -306,6 +313,7 @@ public sealed class StreamProxy
                     long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     await sock.ConnectAsync(new IPEndPoint(ip, ctx.DnsEndPoint.Port), token).ConfigureAwait(false);
                     Interlocked.Increment(ref _newConnections);
+                    if (ctx.InitialRequestMessage.Options.TryGetValue(OpenedKey, out var opened)) opened.Value = true;
                     Paths.LogVerbose($"proxy: new connection to {ctx.DnsEndPoint.Host} (tcp {System.Diagnostics.Stopwatch.GetElapsedTime(c0).TotalMilliseconds:0} ms)");
                     return new NetworkStream(sock, ownsSocket: true);
                 }
@@ -1380,10 +1388,14 @@ public sealed class StreamProxy
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(timeoutMs);
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        // opening a connection (DNS, TCP, TLS) is several round trips on top of the answer: counted in, lines of 50-170 Mbit/s
+        // were taken for slow ones and lost their prefetch
+        var opened = new System.Runtime.CompilerServices.StrongBox<bool>();
+        req.Options.Set(OpenedKey, opened);
         try
         {
             var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
-            NetProfile.ObserveLatency(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
+            if (!Volatile.Read(ref opened.Value)) NetProfile.ObserveLatency(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
             return resp;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -1501,8 +1513,10 @@ public sealed class StreamProxy
         string? old;
         lock (e)
         {
-            if (DateTime.UtcNow - e.RefreshedAt < cooldown) return Task.FromResult(false);
+            // (the quick way gave another refused link: yt-dlp is the next step, not a repeat to be held back)
+            if (DateTime.UtcNow - e.RefreshedAt < cooldown && !(preferResolver && e.RefreshedQuick)) return Task.FromResult(false);
             e.RefreshedAt = DateTime.UtcNow;
+            e.RefreshedQuick = false;
             old = e.Url;
         }
 
@@ -1520,11 +1534,13 @@ public sealed class StreamProxy
                 if (!preferResolver && e.AuthFails < 2 && !QuickStream.IsBlocked)
                 {
                     QuickStream.Forget(id);
+                    e.RefreshedQuick = true;
                     try { s = await QuickStream.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false); }
                     catch { }
                 }
                 if (s == null || e.Url == old)
                 {
+                    e.RefreshedQuick = false;
                     try { s = await Resolver.Instance.GetExactAsync(id, vitag, aitag).WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false); }
                     catch { }
                 }
@@ -1618,6 +1634,7 @@ public sealed class StreamProxy
         if (e.Url == null) await e.UrlReady.Task.WaitAsync(TimeSpan.FromSeconds(45), ct);
         var wait = e.AvailableAt - DateTime.UtcNow;
         if (wait > TimeSpan.Zero) await Task.Delay(wait + TimeSpan.FromMilliseconds(40), ct);
+        int refreshes = 0; // two fresh links refused in a row: give up and let the player start over, instead of asking for ever
         for (int attempt = 0; ; attempt++)
         {
             var resp = await SendHedgedAsync(e.Url!, e.Headers, from, to, allowHedge: hedge && attempt == 0, forceNewConnection: forceNewConnection || attempt > 0, ct).ConfigureAwait(false);
@@ -1627,10 +1644,10 @@ public sealed class StreamProxy
             if (code is 401 or 403) e.AuthFails++;
             if (e.Fragile || attempt >= e.Retries || code is not (401 or 403 or 404 or 410 or 429 or 500 or 502 or 503))
             {
-                if (code is (401 or 403 or 404 or 410 or 429 or 503) && mayRefresh && !e.Fragile && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: code is 401 or 403)) { attempt = -1; continue; }
+                if (code is (401 or 403 or 404 or 410 or 429 or 503) && mayRefresh && !e.Fragile && refreshes < 2 && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: e.AuthFails >= 2)) { refreshes++; attempt = -1; continue; }
                 throw new HttpRequestException($"googlevideo {code}");
             }
-            if (code is (401 or 403 or 410) && mayRefresh && !e.Fragile && (code is 401 or 403 || attempt == 1) && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: code is 401 or 403)) { attempt = -1; continue; }
+            if (code is (401 or 403 or 410) && mayRefresh && !e.Fragile && (code is 401 or 403 || attempt == 1) && refreshes < 2 && await RefreshLinkAsync(e, force: code is 401 or 403, preferResolver: e.AuthFails >= 2)) { refreshes++; attempt = -1; continue; }
             await Task.Delay(180 * (attempt + 1), ct);
         }
     }
@@ -1664,6 +1681,7 @@ public sealed class StreamProxy
         var net = client.GetStream();
         using var cts = new CancellationTokenSource();
         CachedStream? user = null;
+        Entry? served = null;
         int mySeq = 0;
         bool isProbe = false;
         var buf = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
@@ -1702,6 +1720,8 @@ public sealed class StreamProxy
 
             var cache = e.Cache;
             if (cache != null) { Interlocked.Increment(ref cache.Users); user = cache; mySeq = isProbe ? -1 : Interlocked.Increment(ref cache.ServeSeq); }
+            else mySeq = isProbe ? -1 : Interlocked.Increment(ref e.ServeSeq);
+            served = e;
             // a cached file that does not begin like a media file would make the player say "unrecognized file format"
             if (start == 0 && cache != null && cache.Covered(0) >= 16)
             {
@@ -1763,6 +1783,7 @@ public sealed class StreamProxy
                 }
                 // 2. adaptive chunk sizing: tiny 256 KB first chunk on mid-stream seeks for instant keyframe TTFB, full 1.5 MB stream on start=0 so 4K60 keyframes never pay 4 sequential RTTs!
                 long maxChunk = NetProfile.Slow ? Math.Min(e.Chunk, 1024 * 1024) : e.Chunk;
+                bool opening = first; // the first bytes after a seek are waited for: a silent server gets a second request beside it, as at a start
                 var size = first ? Math.Min(maxChunk, (start > 0 || NetProfile.Slow) ? 256 * 1024 : 1536 * 1024) : Math.Clamp(adaptiveChunk, 256 * 1024, maxChunk);
                 first = false;
                 var to = Math.Min(end, pos + size - 1);
@@ -1773,7 +1794,7 @@ public sealed class StreamProxy
                 bool upstreamFailed = false;
                 try
                 {
-                    using var resp = await FetchAsync(e, pos, to, cts.Token, mayRefresh: true, forceNewConnection: upstreamErrors > 0);
+                    using var resp = await FetchAsync(e, pos, to, cts.Token, mayRefresh: true, forceNewConnection: upstreamErrors > 0, fastHedge: opening);
                     // an answer that ignores the range would put the wrong bytes at this position, in the file and in the player
                     if (resp.StatusCode != HttpStatusCode.PartialContent && pos != 0) throw new HttpRequestException($"range ignored ({(int)resp.StatusCode})");
                     await using var body = await resp.Content.ReadAsStreamAsync(cts.Token);
@@ -1825,6 +1846,7 @@ public sealed class StreamProxy
                     long elapsedMs = Math.Max(1, readTicks * 1000 / System.Diagnostics.Stopwatch.Frequency);
                     long gotBytes = pos - before;
                     Interlocked.Add(ref _sessionBytes, gotBytes);
+                    if (!isProbe && MediaCache.Pinned is { Length: > 0 } cur && e.Key.StartsWith(cur, StringComparison.Ordinal)) Interlocked.Add(ref _currentBytes, gotBytes);
                     long bps = gotBytes * 1000L / elapsedMs;
                     ObserveThroughput(gotBytes, elapsedMs);
                     if (bps >= 2_500_000) adaptiveChunk = Math.Min(maxChunk, adaptiveChunk * 2);
@@ -1863,14 +1885,12 @@ public sealed class StreamProxy
             // Notify PlaybackTracker if a non-external YouTube stream died mid-playback (prevents frozen/black video while --audio-file continues!)
             // A connection mpv already replaced (seek, sponsor skip) is not the stream dying: reporting it reloaded the
             // video right after the jump.
-            bool orphaned = user != null && Volatile.Read(ref user.ServeSeq) != mySeq;
-            if (orphaned) Paths.Log($"proxy {user!.VideoId}.{user.Itag}: an old connection failed after a newer one opened, not reloading");
-            if (user != null && !isProbe && !orphaned)
-            {
-                var dot = user.VideoId.Length == 11 ? 11 : -1;
-                if (dot == 11 && user.Itag != LosslessResolver.LosslessItag)
-                    StreamDied?.Invoke(user.VideoId, ex.Message);
-            }
+            bool orphaned = served != null && Volatile.Read(ref (user != null ? ref user.ServeSeq : ref served.ServeSeq)) != mySeq;
+            if (orphaned && !isProbe) Paths.Log($"proxy {served!.Key}: an old connection failed after a newer one opened, not reloading");
+            // (also with the disk cache off, or without room for it: such a video used to stay frozen)
+            if (served is { External: false } dead && !isProbe && !orphaned && dead.Key.IndexOf('.') == 11
+                && int.TryParse(dead.Key.AsSpan(12), out var deadItag) && deadItag != LosslessResolver.LosslessItag)
+                StreamDied?.Invoke(dead.Key, ex.Message);
         }
         catch (Exception ex) { Paths.LogError("Proxy", "unexpected serve error", ex); }
         finally

@@ -57,11 +57,15 @@ public sealed class PlaybackTracker
         _p.BufferingChanged += OnBufferingChanged;
         _p.VideoStalled += OnVideoStalled;
         _p.PlaybackHealthy += () => { _retryCount = 0; };
-        StreamProxy.Instance.StreamDied += (vid, reason) =>
+        StreamProxy.Instance.StreamDied += (key, reason) =>
         {
+            var vid = key[..11];
             UiThread.Post(() =>
             {
                 if (IsLocal || Current == null || Current.VideoId != vid || _p.IsLiveStream || !_fileLoaded) return;
+                // a connection of the quality that was switched away from may fail late: the new stream is fine
+                bool InUse(string? url) => url == null || !url.Contains("127.0.0.1", StringComparison.Ordinal) || url.Contains("/" + key, StringComparison.Ordinal);
+                if (!InUse(_p.CurrentUrl) && !InUse(_p.CurrentAudioUrl) && (_p.StarterUrl == null || !InUse(_p.StarterUrl))) { Paths.Log($"proxy {key}: failed, but it is not the stream being played"); return; }
                 Paths.Log($"proxy stream died {vid} at {_p.TimePos:F1}s ({reason}): triggering seamless recovery");
                 OnLoadFailed("proxy stream died: " + reason);
             });
@@ -103,12 +107,12 @@ public sealed class PlaybackTracker
             // A line slower than the video keeps buffering for a long time while data still arrives. Reloading then throws
             // the buffered part away and starts over: on a slow connection that became an endless loop. Only a link that
             // delivers (almost) nothing for 10 s is treated as dead.
-            long bytesBefore = StreamProxy.SessionBytes;
+            long bytesBefore = StreamProxy.CurrentVideoBytes;
             for (int round = 0; ; round++)
             {
                 await Task.Delay(10_000);
                 if (bg != Volatile.Read(ref _bufGen) || gen != _gen) return;
-                long bytesNow = StreamProxy.SessionBytes;
+                long bytesNow = StreamProxy.CurrentVideoBytes;
                 bool flowing = bytesNow - bytesBefore >= 192 * 1024;
                 bytesBefore = bytesNow;
                 if (flowing && round < 12)
@@ -156,15 +160,6 @@ public sealed class PlaybackTracker
         var v = Current;
         if (v == null || IsLocal) return;
         var id = v.VideoId;
-        // no stream (offline, blocked) but the sound is downloaded: play that rather than nothing
-        if (Downloader.Instance.IsDownloaded(id, out var dlAudio) && dlAudio!.IsAudioOnly && !string.IsNullOrEmpty(dlAudio.File))
-        {
-            Paths.Log($"load failed {id}: {msg} -> playing the downloaded sound");
-            IsLocal = true;
-            _lastPlayVia = "local";
-            _p.Load(dlAudio.File, id, Math.Max(0, _p.TimePos > 0.5 ? _p.TimePos : _startPos), false);
-            return;
-        }
         var now = Environment.TickCount64;
         bool escalateToResolver = _lastPlayVia == "quick" || _retryCount >= 1;
         if (_retried == id)
@@ -174,7 +169,10 @@ public sealed class PlaybackTracker
             if (now - _retriedAt < minGap || _retryCount >= 3)
             {
                 Paths.LogError("Playback", $"load failed {id}: {msg} -> retry stopped (count={_retryCount}, gap={now - _retriedAt}ms, via={_lastPlayVia})");
+                bool inFlight = Retrying && _retryCount < 3; // a second report of the failure that is being dealt with
+                if (inFlight) return;
                 Retrying = false;
+                if (TryPlayDownloadedSound(msg, _timeValid && _p.TimePos > 0.5 ? _p.TimePos : _lastPos, _p.Paused)) return;
                 if (_retryCount >= 3)
                 {
                     // Given up for good: say so instead of leaving a frozen picture with no message.
@@ -209,9 +207,30 @@ public sealed class PlaybackTracker
             {
                 if (gen != _gen) return;
                 Paths.Log($"retrying {id} with fresh links at {resumeAt ?? 0:0.0}s (attempt {_retryCount}{(escalateToResolver ? ", full yt-dlp" : "")})");
-                Play(v, src, resumeAt, bypassQuickStream: escalateToResolver);
+                Play(v, src, resumeAt, startPaused: _p.Paused, bypassQuickStream: escalateToResolver);
             });
         });
+    }
+
+    internal bool TestGiveUp(string why) => TryPlayDownloadedSound(why, _p.TimePos, _p.Paused);
+
+    /// <summary>
+    /// The stream is given up (offline, blocked, broken for good) but the sound of this video is downloaded: play that
+    /// rather than nothing. Only as the last resort: a single hiccup of the stream must not cost the picture.
+    /// </summary>
+    private bool TryPlayDownloadedSound(string why, double pos, bool paused)
+    {
+        if (Current is not { } v || IsLocal) return false;
+        if (!Downloader.Instance.IsDownloaded(v.VideoId, out var dl) || !dl!.IsAudioOnly || string.IsNullOrEmpty(dl.File)) return false;
+        Paths.Log($"play {v.VideoId}: no stream ({why}), playing the downloaded sound");
+        _gen++; // links still on their way belong to the stream that was given up
+        IsLocal = true;
+        IsPreview = false;
+        Retrying = false;
+        _lastPlayVia = "local";
+        _p.Load(dl.File, v.VideoId, Math.Max(0, pos), paused);
+        CurrentChanged?.Invoke();
+        return true;
     }
 
     public void Play(VideoItem v, string source, double? startOverride = null, bool startPaused = false, bool bypassQuickStream = false)
@@ -422,6 +441,7 @@ public sealed class PlaybackTracker
                             else
                             {
                                 QuickStream.ClearForegroundStarting();
+                                if (TryPlayDownloadedSound("no link", start, startPaused)) return;
                                 _p.Stop();
                                 var error = Resolver.Instance.FailureFor(id);
                                 var needsLogin = error?.Contains("Sign in to confirm", StringComparison.OrdinalIgnoreCase) == true
@@ -744,7 +764,9 @@ public sealed class PlaybackTracker
 
     public void PlayFile(DownloadItem d)
     {
-        var v = new VideoItem { VideoId = d.VideoId ?? d.File ?? d.Url, Title = d.Title, Channel = d.Channel };
+        // a piece is not the video: under the video's id it took over its place in the history and its resume point
+        var ownId = d.IsClip ? null : d.VideoId;
+        var v = new VideoItem { VideoId = ownId ?? d.File ?? d.Url, Title = d.Title, Channel = d.Channel };
         Flush();
         ++_gen;
         Interlocked.Increment(ref _losslessGen);
@@ -758,9 +780,9 @@ public sealed class PlaybackTracker
         MediaCache.Pinned = null;
         _segments = [];
         _skipped.Clear();
-        var start = d.VideoId != null ? Db.ResumePosition(d.VideoId) ?? 0 : 0;
+        var start = ownId != null ? Db.ResumePosition(ownId) ?? 0 : 0;
         _startPos = _lastPos = _lastSavedAt = start;
-        _sessionId = d.VideoId != null ? Db.StartWatch(v, "downloads") : 0;
+        _sessionId = ownId != null ? Db.StartWatch(v, "downloads") : 0;
         if (_sessionId != 0 && start > 0) Db.UpdateWatch(_sessionId, null, null, start, 0, 0);
         _lastSaveTime = DateTime.UtcNow;
         _p.Load(d.File!, v.VideoId, start);

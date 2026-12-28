@@ -812,29 +812,45 @@ float4 PS_GpuFire(VSOut i) : SV_Target
         _failed = false;
     }
 
-    private static bool EnsureInit()
+    private static readonly string[] Shaders = ["VS_Quad", "PS_MilkdropStep", "PS_MilkdropDisplay", "PS_Plasma", "PS_Tunnel", "PS_Kaleidoscope", "PS_Synthwave", "PS_WaterStep", "PS_WaterDisplay", "PS_Ferro", "PS_NeuralWeb", "PS_CaInit", "PS_CaStep", "PS_CaDisplay", "PS_GpuFire"];
+    private static Task<Dictionary<string, byte[]>>? _code; // compiled once per run, also survives a lost GPU device
+
+    /// <summary>
+    /// Compiling the shaders takes about a second. Done inside a frame, it froze the whole window the first time the
+    /// music screen opened, so it runs on a worker and the effect appears when it is ready.
+    /// </summary>
+    private static bool EnsureInit(bool wait = false)
     {
         if (_failed) return false;
         if (_d2dBmp != null && _devGen == Gfx.DeviceGeneration) return true;
+        _code ??= Task.Run(() =>
+        {
+            var d = new Dictionary<string, byte[]>();
+            foreach (var s in Shaders) d[s] = CompileHlsl(HlslSource, s, s.StartsWith("VS_", StringComparison.Ordinal) ? "vs_5_0" : "ps_5_0");
+            App.WakeUi();
+            return d;
+        });
+        if (!wait && !_code.IsCompleted) { UI.Animate(); return false; }
         DisposeResources();
         try
         {
+            var code = _code.GetAwaiter().GetResult();
             var dev = Gfx.D3DDevice;
-            _vsQuad = dev.CreateVertexShader(CompileHlsl(HlslSource, "VS_Quad", "vs_5_0"));
-            _psMilkStep = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_MilkdropStep", "ps_5_0"));
-            _psMilkDisp = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_MilkdropDisplay", "ps_5_0"));
-            _psPlasma = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Plasma", "ps_5_0"));
-            _psTunnel = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Tunnel", "ps_5_0"));
-            _psKaleid = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Kaleidoscope", "ps_5_0"));
-            _psSynth = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Synthwave", "ps_5_0"));
-            _psWaterStep = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_WaterStep", "ps_5_0"));
-            _psWaterDisp = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_WaterDisplay", "ps_5_0"));
-            _psFerro = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Ferro", "ps_5_0"));
-            _psNeural = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_NeuralWeb", "ps_5_0"));
-            _psCaInit = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_CaInit", "ps_5_0"));
-            _psCaStep = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_CaStep", "ps_5_0"));
-            _psCaDisp = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_CaDisplay", "ps_5_0"));
-            _psGpuFire = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_GpuFire", "ps_5_0"));
+            _vsQuad = dev.CreateVertexShader(code["VS_Quad"]);
+            _psMilkStep = dev.CreatePixelShader(code["PS_MilkdropStep"]);
+            _psMilkDisp = dev.CreatePixelShader(code["PS_MilkdropDisplay"]);
+            _psPlasma = dev.CreatePixelShader(code["PS_Plasma"]);
+            _psTunnel = dev.CreatePixelShader(code["PS_Tunnel"]);
+            _psKaleid = dev.CreatePixelShader(code["PS_Kaleidoscope"]);
+            _psSynth = dev.CreatePixelShader(code["PS_Synthwave"]);
+            _psWaterStep = dev.CreatePixelShader(code["PS_WaterStep"]);
+            _psWaterDisp = dev.CreatePixelShader(code["PS_WaterDisplay"]);
+            _psFerro = dev.CreatePixelShader(code["PS_Ferro"]);
+            _psNeural = dev.CreatePixelShader(code["PS_NeuralWeb"]);
+            _psCaInit = dev.CreatePixelShader(code["PS_CaInit"]);
+            _psCaStep = dev.CreatePixelShader(code["PS_CaStep"]);
+            _psCaDisp = dev.CreatePixelShader(code["PS_CaDisplay"]);
+            _psGpuFire = dev.CreatePixelShader(code["PS_GpuFire"]);
 
             _cb = dev.CreateBuffer(new BufferDescription((uint)sizeof(FxCB), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write));
             _sampler = dev.CreateSamplerState(new SamplerDescription(Vortice.Direct3D11.Filter.MinMagMipLinear, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp));
@@ -1046,7 +1062,7 @@ float4 PS_GpuFire(VSOut i) : SV_Target
     internal static (bool Ok, string Summary) SelfTestAllModes()
     {
         DisposeResources();
-        if (!EnsureInit()) return (false, "init failed");
+        if (!EnsureInit(wait: true)) return (false, "init failed");
         var dev = Gfx.D3DDevice;
         using var stage = dev.CreateTexture2D(new Texture2DDescription
         {

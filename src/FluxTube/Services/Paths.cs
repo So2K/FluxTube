@@ -6,9 +6,11 @@ public static class Paths
     /// %USERPROFILE%\.fluxtube, not AppData: packaged launchers virtualize AppData, which would split
     /// the login and history between "started from a terminal" and "started from the shortcut".
     /// </summary>
-    public static string Data { get; } = Dir(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fluxtube"));
+    /// <remarks>FLUX_DATA_DIR: hidden tests keep their history, settings and caches away from the user's.</remarks>
+    public static string Data { get; } = Dir(Environment.GetEnvironmentVariable("FLUX_DATA_DIR") is { Length: > 0 } d ? d : HomeData);
+    private static string HomeData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".fluxtube");
     public static string YtCache => Dir(Path.Combine(Data, "ytcache"));
-    public static string PyEnv => Path.Combine(Data, "py");
+    public static string PyEnv => Path.Combine(HomeData, "py");
     public static string PyExe => Path.Combine(PyEnv, "Scripts", "python.exe");
     public static string Cookies => Path.Combine(Data, "cookies.txt");
     public static string Database => Path.Combine(Data, "fluxtube.db");

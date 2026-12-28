@@ -159,6 +159,7 @@ public static class MediaCache
 {
     public static string Dir => Path.Combine(Paths.Data, "media");
     private static readonly ConcurrentDictionary<(string, int), CachedStream> _open = new();
+    private static readonly ConcurrentDictionary<(string, int), long> _startedOver = new();
     private static Timer? _timer;
     private static int _flushing;
     private static long _lastEnforce;
@@ -204,14 +205,29 @@ public static class MediaCache
             var t = new Timer(_ => Flush(), null, 5000, 5000);
             if (Interlocked.CompareExchange(ref _timer, t, null) != null) t.Dispose();
         }
+        // YouTube encoded the stream anew (or another sound track took this number): the bytes on disk belong to the old
+        // one, and mixing the two gave a broken picture. Start the file over.
+        if (_open.TryGetValue((videoId, itag), out var live) && live.Length != length
+            && _open.TryRemove(new KeyValuePair<(string, int), CachedStream>((videoId, itag), live)))
+        {
+            Paths.Log($"cache {videoId}.{itag}: another length ({live.Length} -> {length}), starting the file over");
+            live.Close();
+            live = null;
+        }
+        // almost no space left: nothing can be stored, and a start judged by what reached the disk looked failed every
+        // time (each click then waited for yt-dlp). Without a file the stream plays from memory.
+        if (!HasDiskHeadroom() && (live == null ? Db.CacheStream(videoId, itag) is not { } onDisk || onDisk.Length != length || !onDisk.Ranges.StartsWith("0-", StringComparison.Ordinal) : live.Covered(0) == 0)) return null;
         return _open.GetOrAdd((videoId, itag), _ =>
         {
             var cs = new CachedStream { VideoId = videoId, Itag = itag, Length = length, Mime = mime };
             var row = Db.CacheStream(videoId, itag);
-            if (row != null && row.Value.Length == length && File.Exists(cs.Path)) cs.LoadRanges(row.Value.Ranges);
+            // the database is written with a delay: a map of the length before the last one must not be laid over the new bytes
+            bool stale = _startedOver.TryGetValue((videoId, itag), out var newest) && newest != length;
+            if (row != null && row.Value.Length == length && !stale && File.Exists(cs.Path)) cs.LoadRanges(row.Value.Ranges);
             else
             {
                 try { if (File.Exists(cs.Path)) File.Delete(cs.Path); } catch { }
+                if (row != null) _startedOver[(videoId, itag)] = length;
                 cs.Dirty = true;
             }
             return cs;

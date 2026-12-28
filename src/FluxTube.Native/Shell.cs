@@ -97,11 +97,14 @@ public static class Shell
     {
         var v = (_cur as WatchPage)?.Video ?? T.Current;
         if (v == null || string.IsNullOrEmpty(v.VideoId)) return;
+        if (Pip.Active && T.Current?.VideoId != v.VideoId) return; // the floating window keeps its own video
         double pos = (P.CurrentVideoId == v.VideoId && P.TimePos > 1.0 && (P.Duration <= 0 || P.TimePos < P.Duration - 2.0)) ? P.TimePos : 0;
         bool wasPaused = P.Paused;
         QuickStream.Forget(v.VideoId);
         Resolver.Instance.Forget(v.VideoId);
         Toast(L.T("Переоткрываю видео…", "Reloading video…"), Th.Brand, 1600);
+        // the player may be holding another tab's video: that one has to be handed over first, not just replaced
+        if (_cur is WatchPage && (!CurrentTabOwnsMainPlayer || T.Current?.VideoId != v.VideoId)) { Play(v, "reload"); return; }
         T.Play(v, T.CurrentSource ?? "reload", pos, wasPaused);
     }
 
@@ -122,6 +125,14 @@ public static class Shell
         }
         else
         {
+            // a downloaded sound has no picture to bring back: take the stream, at the same place
+            if (T.IsLocal && T.Current is { } snd && Downloader.Instance.IsDownloaded(snd.VideoId, out var sdl) && sdl!.IsAudioOnly && P.HasMedia)
+            {
+                var (at, wasPaused) = (P.TimePos, P.Paused);
+                P.SetVideoEnabled(true); // first: with the picture off the tracker picks the sound file again
+                VideoReady = false;
+                T.Play(snd, T.CurrentSource ?? "tab", at, wasPaused);
+            }
             // When switching back to video on WatchPage, defer SetVideoEnabled(true) until AfterFrame() makes
             // App.VideoHwnd visible & sized so mpv's D3D11 gpu-next VO never initializes on a hidden SW_HIDE HWND!
             if (!Pip.Active && _cur is WatchPage && P.HasMedia)
@@ -397,10 +408,26 @@ public static class Shell
         Sfx.Tab();
         if (_tab < 0) SetTab("root", "home", "");
         var existing = _tabs.Find(t => t.Kind == "video" && t.Arg == v.VideoId);
+        if (existing != null) { existing.KeepInBg = true; existing.StartPaused = false; }
+        // the main player already has it (its tab, or the mini-player over Home): a second player would only double the sound
+        if (T.Current?.VideoId == v.VideoId && MainPos(v.VideoId) != null)
+        {
+            // it needs a tab of its own: the one it was started in has moved on to another page and would drop it
+            if (!_tabs.Any(t => t.Key == _mainTabKey && t.Kind == "video" && t.Arg == v.VideoId))
+            {
+                if (existing == null)
+                {
+                    existing = new Tab { Kind = "video", Arg = v.VideoId, Title = v.Title, Sub = v.Channel, KeepInBg = true };
+                    _tabs.Insert(Math.Min(_tab + 1, _tabs.Count), existing);
+                }
+                _mainTabKey = existing.Key;
+            }
+            P.SetPause(false);
+            App.Invalidate();
+            return;
+        }
         if (existing != null)
         {
-            existing.KeepInBg = true;
-            existing.StartPaused = false;
             BgPlayers.Play(existing.PlayKey);
             App.Invalidate();
             return;
@@ -432,8 +459,9 @@ public static class Shell
         Sfx.Tab();
         var s = _tabs[i];
         _tabs.Insert(i + 1, new Tab { Kind = s.Kind, Arg = s.Arg, Title = s.Title, Sub = s.Sub, KeepInBg = s.KeepInBg, AudioOnly = s.AudioOnly,
-            Position = s.Kind == "video" && s.Key == _mainTabKey ? CurrentLivePos() : s.Position,
-            StartPaused = s.Kind == "video" && s.Key == _mainTabKey ? P.Paused : s.StartPaused });
+            Position = s.Kind == "video" && s.Key == _mainTabKey ? MainPos(s.Arg) ?? s.Position : s.Position,
+            StartPaused = s.Kind == "video" && s.Key == _mainTabKey && MainPos(s.Arg) != null ? P.Paused : s.StartPaused });
+        if (_tab > i) _tab++; // the active tab moved right; without this the copy counted as already open
         GoTab(i + 1);
     }
 
@@ -478,7 +506,7 @@ public static class Shell
     {
         int handoffVol = owner.CustomVolume >= 0 ? owner.CustomVolume : Math.Clamp((int)Math.Round(P.Volume), 0, MpvPlayer.MaxVolume);
         bool handoffMuted = App.Mute || _userMuted || owner.CustomMuted;
-        var hint = new BgHandoffHint(P.ActiveAudioUrl, P.ContentLoudnessDb, P.IsLosslessAudio);
+        var hint = new BgHandoffHint(P.ActiveAudioUrl, P.ContentLoudnessDb, P.IsLosslessAudio, _space2x ? _spaceSavedSpeed : P.Speed); // a held key's 2x stays with the key
         var outKey = owner.PlayKey;
         int outGen = ++_outgoingBgGen;
         _outgoingBgKey = outKey;
@@ -540,7 +568,63 @@ public static class Shell
     public static double? GetSavedTabPos(string videoId)
         => _tabPos.TryGetValue(videoId, out var p) && p > 0.3 ? p : null;
 
-    private static double CurrentLivePos() => P.TimePos;
+    /// <summary>
+    /// Where the main player is in this video, or null while it has not got to it yet. Right after a switch the player
+    /// still holds the previous video, and its time used to be saved as the place in the new one.
+    /// </summary>
+    private static double? MainPos(string videoId)
+        => P.CurrentVideoId == videoId && P.PosIsCurrent && P.TimePos > 0.05 ? P.TimePos : null;
+
+    /// <summary>A background player went away (stopped, pushed out by a newer one, freed after a long pause): its tab
+    /// remembers the place, or it would open where it was when it was sent to the background.</summary>
+    internal static void BgStopped(string key, double pos, bool paused)
+    {
+        if (pos <= 0.3 || _tabs.Find(t => t.PlayKey == key) is not { } tab) return;
+        tab.Position = pos;
+        if (paused && tab.Key != ActiveTabKey) tab.StartPaused = true;
+        SaveTabPos(tab.Arg, pos);
+    }
+
+    /// <summary>
+    /// Back to a tab before its hand-off to the background was over: the main player still holds its video. The background
+    /// one goes away and the main one carries on (before, the two raced and the tab was left paused or silent).
+    /// </summary>
+    internal static void ReclaimMainFromBg()
+    {
+        if (_tab < 0 || _tab >= _tabs.Count || !CurrentTabOwnsMainPlayer) return;
+        var tab = _tabs[_tab];
+        if (tab.Kind != "video") return;
+        // the other way round: this tab's video is still on its way from the background into the main player, which holds
+        // another one. That hand-over ends by itself.
+        if (_pendingBgHandoff == tab.PlayKey || P.CurrentVideoId != tab.Arg) return;
+        _playReqGen++;      // the load of the other tab's video is off
+        _outgoingBgGen++;
+        _outgoingBgKey = null;
+        if (!BgPlayers.Has(tab.PlayKey)) return;
+        bool paused = BgPlayers.IsPaused(tab.PlayKey);
+        var live = BgPlayers.Stop(tab.PlayKey, saveToDb: false);
+        SetProgrammaticMute(App.Mute || _userMuted || tab.CustomMuted);
+        if (live > P.TimePos + 1.2) P.SeekExact(live);
+        P.SetPause(paused);
+        VideoReady = true;
+    }
+
+    /// <summary>The floating window is gone while another video's page is open: its own video takes the player, paused.</summary>
+    private static void AfterPip()
+    {
+        if (Pip.Active || _cur is not WatchPage w || T.Current?.VideoId == w.Video.VideoId && P.HasMedia) return;
+        // (one that was already heard in the background just goes on)
+        var tab = _tab >= 0 && _tab < _tabs.Count ? _tabs[_tab] : null;
+        bool heard = tab != null && BgPlayers.Has(tab.PlayKey) && !BgPlayers.IsPaused(tab.PlayKey);
+        Play(w.Video, "tab", startPaused: !heard);
+    }
+
+    public static void TogglePip()
+    {
+        bool was = Pip.Active;
+        Pip.Toggle();
+        if (was) AfterPip();
+    }
 
     private static bool VideoStillOpenInOtherTab(string videoId, int excludeIdx)
     {
@@ -556,12 +640,12 @@ public static class Shell
     /// </summary>
     private static void MaybeHandoffToBg(string newVideoId)
     {
-        if (Pip.Active) return;
         var cur = T.Current;
-        if (cur == null || cur.VideoId == newVideoId || !P.HasMedia || T.CurrentSource == "shorts") return;
-        var pos = CurrentLivePos();
+        if (cur == null || cur.VideoId == newVideoId || T.CurrentSource == "shorts") return;
+        if (MainPos(cur.VideoId) is not { } pos) return;
         SaveTabPos(cur.VideoId, pos);
-        if (P.Paused) return;
+        if (_tabs.Find(t => t.Key == _mainTabKey) is { Kind: "video" } mt && mt.Arg == cur.VideoId) mt.Position = pos;
+        if (Pip.Active || P.Paused) return;
         // Only keep playing in background if that video is open in another tab with KeepInBg enabled
         bool allowBg = false;
         for (int i = 0; i < _tabs.Count; i++)
@@ -590,13 +674,14 @@ public static class Shell
         if (!Pip.Active && _tab >= 0 && _tab < _tabs.Count)
         {
             var prev = _tabs[_tab];
-            if (prev.Kind == "video" && _mainTabKey == prev.Key && T.Current?.VideoId == prev.Arg && P.HasMedia)
+            if (prev.Kind == "video" && _mainTabKey == prev.Key && T.Current?.VideoId == prev.Arg
+                && !BgPlayers.Has(prev.PlayKey) && MainPos(prev.Arg) is { } pos)
             {
-                var pos = CurrentLivePos();
                 prev.Position = pos;
                 prev.StartPaused = P.Paused;
                 SaveTabPos(prev.Arg, pos);
-                if (target.Kind == "video" && target.Key != prev.Key && !P.Paused && prev.KeepInBg && !BgPlayers.Has(prev.PlayKey))
+                // the other tab with the same video is about to play it itself
+                if (target.Kind == "video" && target.Arg != prev.Arg && !P.Paused && prev.KeepInBg)
                 {
                     BeginOutgoingBgHandoff(prev, pos);
                 }
@@ -606,7 +691,7 @@ public static class Shell
         if (!Pip.Active && target.Kind == "video" && BgPlayers.Has(target.PlayKey))
         {
             var pos = BgPlayers.GetTimePos(target.PlayKey);
-            target.Position = pos;
+            if (pos > 0.3) target.Position = pos;
             target.StartPaused = BgPlayers.IsPaused(target.PlayKey);
             SaveTabPos(target.Arg, pos);
         }
@@ -654,7 +739,10 @@ public static class Shell
         Sfx.Back();
         var removed = _tabs[i];
         var wasActive = i == _tab;
-        var wasPaused = removed.Kind == "video" && _mainTabKey == removed.Key && P.HasMedia ? P.Paused : removed.StartPaused;
+        bool pip = Pip.Active;
+        bool bg = removed.Kind == "video" && BgPlayers.Has(removed.PlayKey);
+        double? livePos = bg ? BgPlayers.GetTimePos(removed.PlayKey) : removed.Kind == "video" && _mainTabKey == removed.Key ? MainPos(removed.Arg) : null;
+        var wasPaused = bg ? BgPlayers.IsPaused(removed.PlayKey) : livePos != null ? P.Paused : removed.StartPaused;
         _tabs.RemoveAt(i);
 
         if (removed.Kind == "video")
@@ -665,7 +753,7 @@ public static class Shell
             if (_mainTabKey == removed.Key && T.CurrentSource != "shorts")
             {
                 if (Pip.Active) Pip.Exit();
-                _playReqGen++;
+                if (wasActive) _playReqGen++; // otherwise the request on its way is the active tab's own
                 ClearPendingHandoff(restoreMute: true);
                 T.Stop();
                 _mainTabKey = null;
@@ -677,7 +765,7 @@ public static class Shell
             _mainTabKey = null;
             ClearPendingHandoff(restoreMute: true);
         }
-        _closedTabs.Add(new Tab { Kind = removed.Kind, Arg = removed.Arg, Title = removed.Title, Sub = removed.Sub, KeepInBg = removed.KeepInBg, StartPaused = wasPaused, Position = removed.Position });
+        _closedTabs.Add(new Tab { Kind = removed.Kind, Arg = removed.Arg, Title = removed.Title, Sub = removed.Sub, KeepInBg = removed.KeepInBg, AudioOnly = removed.AudioOnly, StartPaused = wasPaused, Position = livePos is > 0.3 ? livePos.Value : removed.Position });
         if (_closedTabs.Count > 12) _closedTabs.RemoveAt(0);
 
         if (_tabs.Count == 0) { _tab = -1; _back.Clear(); OpenRoot("home"); return; }
@@ -686,7 +774,11 @@ public static class Shell
             _tab = -1;
             GoTab(Math.Min(i, _tabs.Count - 1));
         }
-        else if (i < _tab) _tab--;
+        else
+        {
+            if (i < _tab) _tab--;
+            if (pip) AfterPip(); // the floating window went with its tab: the open page's own video takes the player
+        }
         App.Invalidate();
     }
 
@@ -695,7 +787,7 @@ public static class Shell
         if (keep < 0 || keep >= _tabs.Count) return;
         Sfx.Back();
         var kept = _tabs[keep];
-        bool needSwitch = _tab != keep;
+        bool needSwitch = _tab != keep, pip = Pip.Active;
         for (int i = _tabs.Count - 1; i >= 0; i--)
         {
             if (i == keep) continue;
@@ -707,7 +799,7 @@ public static class Shell
                 if (_mainTabKey == rem.Key && T.CurrentSource != "shorts")
                 {
                     if (Pip.Active) Pip.Exit();
-                    _playReqGen++;
+                    if (needSwitch) _playReqGen++;
                     ClearPendingHandoff(restoreMute: true);
                     T.Stop();
                     _mainTabKey = null;
@@ -740,6 +832,7 @@ public static class Shell
             SharePanel.Close();
             Navigate(PageFor(kept), push: false);
         }
+        else if (pip) AfterPip();
         App.Invalidate();
     }
 
@@ -747,7 +840,7 @@ public static class Shell
     {
         if (from < 0 || from >= _tabs.Count - 1) return;
         Sfx.Back();
-        var needGo = _tab > from;
+        bool needGo = _tab > from, pip = Pip.Active;
         for (int i = _tabs.Count - 1; i > from; i--)
         {
             var rem = _tabs[i];
@@ -759,7 +852,7 @@ public static class Shell
                 if (_mainTabKey == rem.Key && T.CurrentSource != "shorts")
                 {
                     if (Pip.Active) Pip.Exit();
-                    _playReqGen++;
+                    if (needGo) _playReqGen++;
                     ClearPendingHandoff(restoreMute: true);
                     T.Stop();
                     _mainTabKey = null;
@@ -768,6 +861,7 @@ public static class Shell
             }
         }
         if (needGo) { _tab = -1; GoTab(from); }
+        else if (pip) AfterPip();
         App.Invalidate();
     }
 
@@ -825,6 +919,8 @@ public static class Shell
             }
     }
 
+    private static int _tabFirst; // the first tab shown when they do not all fit
+
     private static void DrawTabs(R strip)
     {
         Gfx.FillFrosted(strip, Th.Panel, 0, opacity: 0.84f);
@@ -834,15 +930,25 @@ public static class Shell
         float maxRight = strip.Right - addW - 24;
         float avail = MathF.Max(100, strip.W - 48 - addW - 8);
         float tw = Math.Clamp(avail / Math.Max(1, _tabs.Count), 68, 250);
-        int visibleCount = 0;
-        for (int i = 0; i < _tabs.Count && xStart + (i + 1) * tw <= maxRight + 1f; i++) visibleCount++;
-        if (visibleCount == 0 && _tabs.Count > 0) visibleCount = 1;
+        // more tabs than fit: the strip shows the part with the active one (it used to stay on the first ones, and a tab
+        // opened at the end could be neither seen nor closed)
+        int fit = Math.Max(1, (int)MathF.Floor((maxRight + 1f - xStart) / tw));
+        if (_tabs.Count <= fit) _tabFirst = 0;
+        else
+        {
+            if (!_draggingTab && _tab >= 0) _tabFirst = Math.Clamp(_tabFirst, _tab - fit + 1, _tab);
+            _tabFirst = Math.Clamp(_tabFirst, 0, _tabs.Count - fit);
+        }
+        int firstTab = _tabFirst;
+        float stripX = xStart;
+        xStart -= firstTab * tw; // the place of tab i is xStart + i * tw either way
+        int visibleCount = Math.Min(_tabs.Count, firstTab + fit); // index after the last one shown
 
         // Liquid spring-gliding active tab pill & glowing accent underline
-        if (_tab >= 0 && _tab < visibleCount)
+        if (_tab >= firstTab && _tab < visibleCount)
         {
             float tgtPillX = (_draggingTab && _dragTabKey == _tabs[_tab].Key)
-                ? Math.Clamp(UI.MX - _dragGrabOffset, xStart, xStart + Math.Max(0, visibleCount - 1) * tw)
+                ? Math.Clamp(UI.MX - _dragGrabOffset, stripX, xStart + Math.Max(0, visibleCount - 1) * tw)
                 : xStart + _tab * tw;
             float tgtPillW = tw - 6;
             if (_activePillX < 0 || _activePillW <= 0)
@@ -908,7 +1014,7 @@ public static class Shell
         if (_dragTabKey != null && UI.Down)
         {
             dragIdx = _tabs.FindIndex(t => t.Key == _dragTabKey);
-            if (dragIdx < 0 || dragIdx >= visibleCount || visibleCount <= 1)
+            if (dragIdx < firstTab || dragIdx >= visibleCount || visibleCount <= 1)
             {
                 _dragTabKey = null;
                 _draggingTab = false;
@@ -920,10 +1026,10 @@ public static class Shell
                     _draggingTab = true;
                 if (_draggingTab)
                 {
-                    float minX = xStart;
+                    float minX = stripX;
                     float maxX = xStart + Math.Max(0, visibleCount - 1) * tw;
                     dragVisualX = Math.Clamp(UI.MX - _dragGrabOffset, minX, maxX);
-                    int targetIdx = Math.Clamp((int)MathF.Floor((dragVisualX - xStart + tw * 0.5f) / tw), 0, visibleCount - 1);
+                    int targetIdx = Math.Clamp((int)MathF.Floor((dragVisualX - xStart + tw * 0.5f) / tw), firstTab, visibleCount - 1);
                     if (targetIdx != dragIdx)
                     {
                         MoveTab(dragIdx, targetIdx);
@@ -1080,7 +1186,7 @@ public static class Shell
         }
 
         // Draw stationary/sliding tabs first, then the dragged tab on top!
-        for (int i = 0; i < visibleCount; i++)
+        for (int i = firstTab; i < visibleCount; i++)
         {
             if (_draggingTab && i == dragIdx) continue;
             DrawOneTab(i, elevated: false);
@@ -1256,6 +1362,7 @@ public static class Shell
         int value = Math.Clamp(volume, 0, MpvPlayer.MaxVolume);
         if (value != AppSettings.Current.Volume) PlayVolumeSfx(value);
         AppSettings.Current.Volume = value;
+        if (_tabs.Find(t => t.Key == _mainTabKey) is { } mt) mt.CustomVolume = -1; // or the next switch brings the old volume back
         _volSaveDueAt = UI.Now + 450;
         MusicVolHudValue = value;
         _musicVolHudUntil = UI.Now + 1150;
@@ -1433,6 +1540,7 @@ public static class Shell
                 if (AppSettings.Current.Volume != iv)
                 {
                     AppSettings.Current.Volume = iv;
+                    if (_tabs.Find(t => t.Key == _mainTabKey) is { } mt) mt.CustomVolume = -1;
                     _volSaveDueAt = Environment.TickCount64 + 500;
                 }
                 PlayVolumeSfx(v);
@@ -1823,7 +1931,7 @@ public static class Shell
     private static readonly Dictionary<string, string> _listOf = new();
 
     /// <param name="playlistId">Watch inside this playlist or mix: its items show beside the video and follow one another.</param>
-    public static void OpenVideo(VideoItem v, string source, string? playlistId = null)
+    public static void OpenVideo(VideoItem v, string source, string? playlistId = null, double? startAt = null)
     {
         Sfx.VideoOpen();
         if (playlistId == null && source.StartsWith("playlist:VL", StringComparison.Ordinal)) playlistId = source[11..];
@@ -1857,7 +1965,15 @@ public static class Shell
             }
         }
         var existing = _back.OfType<WatchPage>().LastOrDefault(w => w.Video.VideoId == v.VideoId && w.PlaylistId == playlistId);
+        if (startAt is { } from)
+        {
+            // a link with a time in it: that is the place, whatever was watched before
+            if (_tab >= 0 && _tab < _tabs.Count) _tabs[_tab].Position = from;
+            SaveTabPos(v.VideoId, from);
+        }
         Navigate(existing ?? new WatchPage(v, source, playlistId));
+        // the video is already playing in this tab: nothing was loaded anew, so go to the time of the link
+        if (startAt is { } to && CurrentTabOwnsMainPlayer && MainPos(v.VideoId) != null) P.SeekAbsolute(to);
     }
 
     /// <summary>Ctrl+C with nothing selected: the link to what is on screen, ready to send to someone.</summary>
@@ -1919,7 +2035,7 @@ public static class Shell
         catch (Exception e) { Paths.Log("mpv init: " + e); }
     });
 
-    public static void Play(VideoItem v, string source, bool startPaused = false, bool forceReplacePip = false)
+    public static void Play(VideoItem v, string source, bool startPaused = false, bool forceReplacePip = false, double? startAt = null)
     {
         // Never silently hijack an active Picture-in-Picture window when user switches tabs or opens another video!
         if (Pip.Active && !forceReplacePip && T.Current?.VideoId != v.VideoId) return;
@@ -1940,6 +2056,12 @@ public static class Shell
                 fromBackground = false;
             }
         }
+        else if (!v.IsShort && tab != null && _mainTabKey == tab.Key && MainPos(v.VideoId) is > 0.3 and var livePos)
+        {
+            // the same video loaded again (another quality, another list): it goes on from here, not from where the tab was
+            // last left. At its very end it starts over.
+            exactStart = P.Duration > 0 && livePos >= P.Duration - 2 ? 0 : livePos;
+        }
         else if (!v.IsShort && tab?.Position is > 0.3)
         {
             exactStart = tab.Position;
@@ -1949,6 +2071,16 @@ public static class Shell
             exactStart = savedPos;
         }
 
+        // another tab may be playing this very video in the background: one video, one sound
+        foreach (var o in _tabs)
+            if (o.Kind == "video" && o.Arg == v.VideoId && o.PlayKey != playKey && BgPlayers.Has(o.PlayKey)) BgPlayers.Stop(o.PlayKey, saveToDb: false); // (a late write would land in the new session)
+
+        if (startAt is { } wanted)
+        {
+            exactStart = wanted;
+            P.NextLoadExactStart = true;
+            if (fromBackground) { BgPlayers.Stop(playKey, saveToDb: false); fromBackground = false; } // or the hand-off would jump to its place
+        }
         int reqGen = ++_playReqGen;
         VideoReady = false;
         bool StartNow()
@@ -2029,6 +2161,16 @@ public static class Shell
         void StartNow()
         {
             if (reqGen != _playReqGen || !P.IsReady) return;
+            // the file belongs to no tab: the tab that had the player keeps its place and stops being its owner
+            if (_tabs.Find(t => t.Key == _mainTabKey) is { Kind: "video" } mt && MainPos(mt.Arg) is { } at)
+            {
+                mt.Position = at;
+                mt.StartPaused = P.Paused;
+                SaveTabPos(mt.Arg, at);
+            }
+            _mainTabKey = null;
+            ClearPendingHandoff();
+            SetProgrammaticMute(App.Mute || _userMuted); // not the mute of the tab that was here
             _videoHiddenSince = 0;
             if (!AppSettings.Current.AudioOnlyMode || Pip.Active) P.SetVideoEnabled(true);
             P.Command("set", "loop-file", "no");
@@ -2143,10 +2285,10 @@ public static class Shell
                 break;
             case "next": w?.GoNext(); break;
             case "theater": w?.ToggleTheater(); break;
-            case "pip": Pip.Toggle(); break;
+            case "pip": TogglePip(); break;
             case "pip-lock": Pip.SetLocked(!Pip.Locked); break;
             case "pip-back": Pip.BackToApp(); break;
-            case "pip-close": Pip.Exit(); T.Stop(); VideoReady = false; break;
+            case "pip-close": Pip.Exit(); T.Stop(); VideoReady = false; AfterPip(); break;
             case "menu-quality": w?.QualityMenu(); break;
             case "menu-speed": w?.SpeedMenu(); break;
             case "menu-subs": w?.TracksMenu(); break;
@@ -2229,7 +2371,7 @@ public static class Shell
         W.SetFocus(App.Hwnd);
         var vid = ExtractYouTubeId(q);
         var list = System.Text.RegularExpressions.Regex.Match(q, @"[?&]list=([A-Za-z0-9_-]{10,})");
-        if (vid != null) OpenVideo(new VideoItem { VideoId = vid }, "link", list.Success ? list.Groups[1].Value : null);
+        if (vid != null) OpenVideo(new VideoItem { VideoId = vid }, "link", list.Success ? list.Groups[1].Value : null, ExtractYouTubeTime(q) is > 1 and var at ? at : null);
         else if (list.Success && q.Contains("youtube.com/")) OpenPlaylist(list.Groups[1].Value, "");
         else if (Uri.TryCreate(q, UriKind.Absolute, out var u) && u.Scheme.StartsWith("http"))
         {
@@ -2246,7 +2388,7 @@ public static class Shell
         return m.Success ? m.Groups[1].Value : null;
     }
 
-    private static double ExtractYouTubeTime(string s)
+    internal static double ExtractYouTubeTime(string s)
     {
         var m = System.Text.RegularExpressions.Regex.Match(s, @"[?&#](?:t|start)=([0-9hms]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (!m.Success) return 0;
@@ -2459,7 +2601,7 @@ public static class Shell
         var next = MathF.Round(Math.Clamp(scale, 0.75f, 1.50f) * 20f) / 20f;
         if (MathF.Abs(next - s.UiScale) < 0.001f) return;
         s.UiScale = next;
-        s.Save();
+        s.SaveAsync();
         Gfx.ApplyScale();
         PushPlayerState();
         Toast($"{L.T("Масштаб", "Zoom")}: {(int)MathF.Round(next * 100)}%", Th.Sub, 1600);
@@ -2626,11 +2768,14 @@ public static class Shell
         _shakeBassAvg = musicBounceOn ? MusicBounce.Bass : 0f;
 
         // Tactile frosted/matte glass backdrop behind the entire window + GPU stylization
+        Gfx.Probe("beat");
         Gfx.DrawFrostedBackdrop(w, h);
         Gfx.StylizeBackdropIfNeeded();
+        Gfx.Probe("backdrop");
         // Pass 1 is only needed when the page itself draws frosted glass cards (skip wasted full-screen blur on FeedPage & normal video WatchPage!)
         bool pageNeedsGlass = _cur is not FeedPage && !(_cur is WatchPage && !AppSettings.Current.AudioOnlyMode && !SharePanel.Open);
         if (pageNeedsGlass) Gfx.CaptureGlassLayer();
+        Gfx.Probe("glass");
 
         var playing = cur != null && P.HasMedia;
         var onWatch = (_cur is WatchPage wp && wp.Video.VideoId == cur?.VideoId)
@@ -2667,6 +2812,7 @@ public static class Shell
                              * savedNavTf;
         }
         _cur?.Draw(contentR);
+        Gfx.Probe("page");
         if (navT < 1f) Gfx.DC.Transform = savedNavTf;
         if (navT < 1f)
         {
@@ -2684,7 +2830,9 @@ public static class Shell
         Gfx.PopMotionBlur(navMb);
         // Pass 2: capture live blurred/stylized page content (scrolling thumbnails, artwork, aurora) strictly under chrome!
         Gfx.CaptureGlassLayer();
+        Gfx.Probe("glass 2");
         DrawTabs(new R(sideW, TopH, w - sideW, TabH));
+        Gfx.Probe("tabs");
 
         // top bar: clean 8px symmetric grid with theme Panel tint (strawberry pink on Kawaii, obsidian on Neon, etc.)
         _topHits.Clear();
@@ -3407,10 +3555,19 @@ public static class Shell
         OpenCurrentVideo();
     }
 
+    /// <summary>A downloaded piece or a file from another site: its "id" is a path, YouTube has no page for it.</summary>
+    private static bool NoPageFor(VideoItem v)
+    {
+        if (v.VideoId.Length == 11 && v.VideoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')) return false;
+        Toast(L.T("Это отдельный файл, страницы видео у него нет", "This is a separate file, it has no video page"), Th.Sub, 2400);
+        return true;
+    }
+
     public static void OpenCurrentVideo()
     {
         if (T.Current is not { } cur || string.IsNullOrEmpty(cur.VideoId)) return;
         if (_cur is WatchPage wp && wp.Video.VideoId == cur.VideoId) return;
+        if (NoPageFor(cur)) return;
         // Only switch to another tab if that tab STILL holds this video (never stall when current tab navigated to Settings/Home!)
         int ownerIdx = _mainTabKey != null ? _tabs.FindIndex(t => t.Key == _mainTabKey && t.Kind == "video" && t.Arg == cur.VideoId) : -1;
         if (ownerIdx < 0) ownerIdx = _tabs.FindIndex(t => t.Kind == "video" && t.Arg == cur.VideoId);
@@ -3799,6 +3956,7 @@ public static class Shell
     private static unsafe void SetFullscreen(bool fs)
     {
         if (fs == _fullscreen) return;
+        if (fs && _cur is not ShortsPage && T.Current is { } file && NoPageFor(file)) return;
         if (fs && Pip.Active) Pip.Exit();
         if (fs && AppSettings.Current.AudioOnlyMode)
         {

@@ -77,6 +77,8 @@ public sealed class MpvPlayer : IDisposable
     private double _lastAppliedVolGainDb = double.NaN;
     private string? _losslessAudioUrl;
 
+    /// <summary>Hidden tests: mpv's null output, so mute and hand-off run for real without a sound device.</summary>
+    public static bool NullAudio;
     public double? ContentLoudnessDb => _contentLoudnessDb;
     public string? ActiveAudioUrl => (IsLosslessAudio && !string.IsNullOrEmpty(_losslessAudioUrl)) ? _losslessAudioUrl : (CurrentAudioUrl ?? CurrentUrl);
 
@@ -120,7 +122,7 @@ public sealed class MpvPlayer : IDisposable
         Opt(ctx, "volume-gain-max", "24");
         Opt(ctx, "volume-gain-min", "-96");
         // Reference 1:1 YouTube/Mastering output: native WASAPI 32-bit IEEE float, 28-bit SoX (libsoxr) resampler, zero hidden DRC/ReplayGain
-        Opt(ctx, "ao", "wasapi");
+        Opt(ctx, "ao", NullAudio ? "null" : "wasapi");
         Opt(ctx, "audio-format", "float");
         Opt(ctx, "audio-swresample-o", "resampler=soxr,precision=28");
         Opt(ctx, "audio-normalize-downmix", "no");
@@ -221,6 +223,11 @@ public sealed class MpvPlayer : IDisposable
     private int _losslessAid = -1;
 
     public double TimePos { get; private set; }
+    /// <summary>The file asked for last is open and has told its own time. Until then TimePos may still be the previous file's.</summary>
+    public bool PosIsCurrent => _posFresh && _fileLoadedFlag && CurrentUrl != null;
+    private volatile bool _posFresh;
+    /// <summary>The low-quality beginning that is on screen until the full quality takes over; null otherwise.</summary>
+    public string? StarterUrl { get; private set; }
     public double Duration { get; private set; }
     public bool Paused { get; private set; }
     public bool Buffering { get; private set; }
@@ -963,6 +970,7 @@ public sealed class MpvPlayer : IDisposable
             && s.AbrStarterVideo != s.Video
             && !StreamProxy.Instance.HeadReady(s.Video);
 
+        StarterUrl = useAbr ? s.AbrStarterVideo : null;
         if (useAbr)
         {
             Command("loadfile", s.AbrStarterVideo!, "replace", "-1", string.Join(',', opts));
@@ -1006,6 +1014,7 @@ public sealed class MpvPlayer : IDisposable
                 // 5. Atomic seamless track switch (audio stays 100% untouched; keep track 1 intact so mpv seeking stays fast!)
                 Set("vid", "2");
                 CurrentUrl = fullVideoUrl;
+                StarterUrl = null;
                 Paths.Log($"abr {videoId}: seamless upgrade {starterHeight}p -> full quality");
             }
             catch (Exception ex)
@@ -1200,8 +1209,8 @@ public sealed class MpvPlayer : IDisposable
         {
             if (!IsReady || !_fileLoadedFlag || IsLiveStream || !VideoEnabled || CurrentUrl is not { } cur) return false;
             if (!cur.StartsWith("http://127.0.0.1", StringComparison.Ordinal)) return false; // a local file has a full index
+            if (target >= _vReadMax - 0.5) return false; // forward into what was never read: fine (and no question to mpv on the UI thread)
             if (GetString("path") != cur) return false; // an ABR upgrade plays a second track: the main demuxer's numbers are not its
-            if (target >= _vReadMax - 0.5) return false; // forward into what was never read: fine
             if (!(GetString("file-format") ?? "").Contains("mp4", StringComparison.Ordinal)) return false; // WebM: mpv's own demuxer
             if (InCachedRange(GetString("demuxer-cache-state"), target)) return false; // served from mpv's cache
             url = cur;
@@ -2063,6 +2072,7 @@ public sealed class MpvPlayer : IDisposable
                 case EventId.FileLoaded:
                 {
                     var gen = Volatile.Read(ref _loadGen);
+                    _posFresh = false;
                     _fileLoadedFlag = true;
                     Volatile.Write(ref _lastTransitionAt, Environment.TickCount64);
                     ResetWatchdogState();
@@ -2164,6 +2174,7 @@ public sealed class MpvPlayer : IDisposable
                         {
                             var v = Marshal.PtrToStructure<double>(p.data);
                             TimePos = v;
+                            if (_fileLoadedFlag) _posFresh = true;
                             if (!double.IsNaN(_lastTimePosted) && Math.Abs(v - _lastTimePosted) < 0.25) break;
                             _lastTimePosted = v;
                             var gen = Volatile.Read(ref _loadGen);

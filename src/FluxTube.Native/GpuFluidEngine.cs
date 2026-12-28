@@ -466,30 +466,46 @@ float4 PS_SparkDraw(SparkVSOut i) : SV_Target { return i.col; }
         _hasPrevPos = false;
     }
 
-    private static bool EnsureInit()
+    private static readonly string[] Shaders = ["VS_Quad", "VS_SparkDraw", "PS_Splat", "PS_Curl", "PS_Vorticity", "PS_Divergence", "PS_Clear", "PS_Pressure", "PS_GradSub", "PS_Advect", "PS_BloomPrefilter", "PS_BloomBlur", "PS_Display", "PS_SparkInit", "PS_SparkStep", "PS_SparkDraw"];
+    private static Task<Dictionary<string, byte[]>>? _code; // compiled once per run, also survives a lost GPU device
+
+    /// <summary>
+    /// Compiling the shaders takes about a second. Done inside a frame, it froze the whole window the first time the
+    /// music screen opened, so it runs on a worker and the effect appears when it is ready.
+    /// </summary>
+    private static bool EnsureInit(bool wait = false)
     {
         if (_failed) return false;
         if (_d2dBmp != null && _devGen == Gfx.DeviceGeneration) return true;
+        _code ??= Task.Run(() =>
+        {
+            var d = new Dictionary<string, byte[]>();
+            foreach (var s in Shaders) d[s] = CompileHlsl(HlslSource, s, s.StartsWith("VS_", StringComparison.Ordinal) ? "vs_5_0" : "ps_5_0");
+            App.WakeUi();
+            return d;
+        });
+        if (!wait && !_code.IsCompleted) { UI.Animate(); return false; }
         DisposeResources();
         try
         {
+            var code = _code.GetAwaiter().GetResult();
             var dev = Gfx.D3DDevice;
-            _vs = dev.CreateVertexShader(CompileHlsl(HlslSource, "VS_Quad", "vs_5_0"));
-            _vsSparkDraw = dev.CreateVertexShader(CompileHlsl(HlslSource, "VS_SparkDraw", "vs_5_0"));
-            _psSplat = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Splat", "ps_5_0"));
-            _psCurl = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Curl", "ps_5_0"));
-            _psVort = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Vorticity", "ps_5_0"));
-            _psDiv = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Divergence", "ps_5_0"));
-            _psClear = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Clear", "ps_5_0"));
-            _psPress = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Pressure", "ps_5_0"));
-            _psGrad = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_GradSub", "ps_5_0"));
-            _psAdvect = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Advect", "ps_5_0"));
-            _psBloomPre = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_BloomPrefilter", "ps_5_0"));
-            _psBloomBlur = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_BloomBlur", "ps_5_0"));
-            _psDisplay = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_Display", "ps_5_0"));
-            _psSparkInit = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_SparkInit", "ps_5_0"));
-            _psSparkStep = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_SparkStep", "ps_5_0"));
-            _psSparkDraw = dev.CreatePixelShader(CompileHlsl(HlslSource, "PS_SparkDraw", "ps_5_0"));
+            _vs = dev.CreateVertexShader(code["VS_Quad"]);
+            _vsSparkDraw = dev.CreateVertexShader(code["VS_SparkDraw"]);
+            _psSplat = dev.CreatePixelShader(code["PS_Splat"]);
+            _psCurl = dev.CreatePixelShader(code["PS_Curl"]);
+            _psVort = dev.CreatePixelShader(code["PS_Vorticity"]);
+            _psDiv = dev.CreatePixelShader(code["PS_Divergence"]);
+            _psClear = dev.CreatePixelShader(code["PS_Clear"]);
+            _psPress = dev.CreatePixelShader(code["PS_Pressure"]);
+            _psGrad = dev.CreatePixelShader(code["PS_GradSub"]);
+            _psAdvect = dev.CreatePixelShader(code["PS_Advect"]);
+            _psBloomPre = dev.CreatePixelShader(code["PS_BloomPrefilter"]);
+            _psBloomBlur = dev.CreatePixelShader(code["PS_BloomBlur"]);
+            _psDisplay = dev.CreatePixelShader(code["PS_Display"]);
+            _psSparkInit = dev.CreatePixelShader(code["PS_SparkInit"]);
+            _psSparkStep = dev.CreatePixelShader(code["PS_SparkStep"]);
+            _psSparkDraw = dev.CreatePixelShader(code["PS_SparkDraw"]);
 
             _cb = dev.CreateBuffer(new BufferDescription((uint)sizeof(FluidCB), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write));
             _sampler = dev.CreateSamplerState(new SamplerDescription(Vortice.Direct3D11.Filter.MinMagMipLinear, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp));
@@ -775,7 +791,7 @@ float4 PS_SparkDraw(SparkVSOut i) : SV_Target { return i.col; }
     internal static (bool Ok, double MsPerStep, int LitPx) SelfTestGpuFluid()
     {
         DisposeResources();
-        if (!EnsureInit()) return (false, 999, 0);
+        if (!EnsureInit(wait: true)) return (false, 999, 0);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         const int steps = 10;
         for (int i = 0; i < steps; i++)

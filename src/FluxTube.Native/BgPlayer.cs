@@ -8,7 +8,7 @@ using static FluxTube.Player.MpvNative;
 
 namespace FluxTube;
 
-public readonly record struct BgHandoffHint(string? DirectAudioUrl, double? LoudnessDb, bool IsLossless);
+public readonly record struct BgHandoffHint(string? DirectAudioUrl, double? LoudnessDb, bool IsLossless, double Speed = 0);
 
 /// <summary>
 /// Lightweight audio-only libmpv instances for background tabs so up to 4 videos can play
@@ -135,6 +135,7 @@ public static class BgPlayers
         public volatile bool Loading = true;
         public volatile int Volume = 100;
         public long PausedSince;
+        public double Speed; // chosen in the player before the hand-off; 0 = the usual one
 
         public Instance(string key, string videoId, double initialPos, int? volumeOverride = null, bool? muteOverride = null)
         {
@@ -182,7 +183,7 @@ public static class BgPlayers
                 var af = AudioDsp.BuildFilterGraph(s, bypassStableVol: s.AudioOnlyMode || _isLossless);
                 SetProp(ctx, "af", af);
                 SetProp(ctx, "audio-pitch-correction", (s.AudioFxEnabled && s.FxTapePitch) ? "no" : "yes");
-                SetProp(ctx, "speed", (s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0f).ToString("0.###", CultureInfo.InvariantCulture));
+                SetProp(ctx, "speed", (Speed > 0.1 ? Speed : s.AudioFxEnabled ? Math.Clamp(s.FxSpeed, 0.5f, 2.0f) : 1.0).ToString("0.###", CultureInfo.InvariantCulture));
                 SetProp(ctx, "pause", paused ? "yes" : "no");
 
                 mpv_observe_property(ctx, 1, "time-pos", Format.Double);
@@ -320,7 +321,7 @@ public static class BgPlayers
                     {
                         ReadyTcs.TrySetResult(false);
                         var key = Key;
-                        App.Post(() => Stop(key, saveToDb: false));
+                        App.Post(() => { if (_all.TryGetValue(key, out var now) && ReferenceEquals(now, this)) Stop(key, saveToDb: false); });
                         return;
                     }
                     continue;
@@ -501,6 +502,9 @@ public static class BgPlayers
     public static int GetVolume(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Volume : Math.Clamp(AppSettings.Current.Volume, 0, MpvPlayer.MaxVolume);
     public static double GetTimePos(string videoId) => _all.TryGetValue(videoId, out var i) ? i.LivePos() : 0;
     public static double GetDuration(string videoId) => _all.TryGetValue(videoId, out var i) ? i.Duration : 0;
+    /// <summary>Test hook: the speed mpv really plays this background tab at (0 = no player).</summary>
+    internal static double SpeedOf(string key)
+        => _all.TryGetValue(key, out var i) && i.RawHandle is var h && h != IntPtr.Zero && mpv_get_property(h, "speed", Format.Double, out double v) >= 0 ? v : 0;
     public static void SetMute(string key, bool mute)
     {
         if (_all.TryGetValue(key, out var inst)) inst.SetMute(mute);
@@ -653,7 +657,7 @@ public static class BgPlayers
             if (victimKey != null) Stop(victimKey);
         }
         var start = startOverride ?? Shell.GetSavedTabPos(videoId) ?? Db.ResumePosition(videoId) ?? 0;
-        var inst = new Instance(key, videoId, start, volumeOverride, muteOverride);
+        var inst = new Instance(key, videoId, start, volumeOverride, muteOverride) { Speed = hint.Speed };
         if (!_all.TryAdd(key, inst)) return;
         App.Invalidate();
 
@@ -686,7 +690,7 @@ public static class BgPlayers
                 {
                     Paths.Log($"bg play {videoId}: {e.Message}");
                     if (_all.TryGetValue(key, out var current) && ReferenceEquals(current, inst))
-                        Stop(key, saveToDb: false);
+                        App.Post(() => { if (_all.TryGetValue(key, out var now) && ReferenceEquals(now, inst)) Stop(key, saveToDb: false); });
                     else
                         inst.Dispose();
                 }
@@ -715,7 +719,7 @@ public static class BgPlayers
             {
                 Paths.Log($"bg play {videoId}: {e.Message}");
                 if (_all.TryGetValue(key, out var current) && ReferenceEquals(current, inst))
-                    Stop(key, saveToDb: false);
+                    App.Post(() => { if (_all.TryGetValue(key, out var now) && ReferenceEquals(now, inst)) Stop(key, saveToDb: false); });
                 else
                     inst.Dispose();
             }
@@ -741,6 +745,7 @@ public static class BgPlayers
         if (!_all.TryRemove(videoId, out var inst)) return 0;
         var pos = inst.LivePos();
         var dur = inst.Duration;
+        Shell.BgStopped(videoId, pos, inst.Paused);
         if (saveToDb && pos > 2)
         {
             var id = inst.VideoId;

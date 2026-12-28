@@ -450,7 +450,7 @@ public static class QuickStream
                     Waiting.TryRemove(videoId, out _);
                     var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: inf.CutThrough).ConfigureAwait(false);
                     inf.CutThrough.TrySetResult(s);
-                    if (s == null) Resolver.Instance.Prefetch(videoId, urgent: true);
+                    if (s == null) { if (!Preempted.TryRemove(videoId, out _)) Resolver.Instance.Prefetch(videoId, urgent: true); }
                     else await PrefillResumePointAsync(s).ConfigureAwait(false);
                     return s;
                 }
@@ -486,7 +486,7 @@ public static class QuickStream
                 Interlocked.Exchange(ref bgInf.Started, 1);
                 var s = await ResolveAsync(videoId, 0, 0, fastClick: false, cutThroughTcs: bgInf.CutThrough).ConfigureAwait(false);
                 bgInf.CutThrough.TrySetResult(s);
-                if (s == null) Resolver.Instance.Prefetch(videoId, urgent: false);
+                if (s == null) { if (!Preempted.TryRemove(videoId, out _)) Resolver.Instance.Prefetch(videoId, urgent: false); }
                 else await PrefillResumePointAsync(s).ConfigureAwait(false);
                 return s;
             }
@@ -1528,12 +1528,26 @@ public static class QuickStream
             if (triedAny) Paths.Log($"quick {id}: no client gave a playable stream ({sw.ElapsedMilliseconds} ms)");
             return null;
         }
+        catch (PreemptedException e)
+        {
+            Paths.LogVerbose($"quick {id}: {e.Message}");
+            if (Preempted.Count > 200) Preempted.Clear();
+            Preempted[id] = 0;
+            return null;
+        }
         catch (Exception e)
         {
             Paths.Log($"quick {id}: {e.Message}");
             return null;
         }
     }
+
+    /// <summary>
+    /// A card's prefetch gave way to a click. That says nothing about the card, but it used to count as "the quick way
+    /// failed": every click started yt-dlp for the cards it had pushed aside, right while its own first frame loaded.
+    /// </summary>
+    private sealed class PreemptedException() : OperationCanceledException("background prefill preempted by a click");
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Preempted = new();
 
     /// <summary>Lightweight 360p/480p video-only stream for fast hovered card previews (never wastes 4K bandwidth).</summary>
     public static async Task<StreamInfo?> GetPreviewAsync(string videoId)
@@ -1760,7 +1774,7 @@ public static class QuickStream
             if (candidates.Count == 1)
             {
                 var only = await t0.ConfigureAwait(false);
-                if (only == null && Preempted()) throw new OperationCanceledException("background prefill preempted by a click");
+                if (only == null && Preempted()) throw new PreemptedException();
                 return only;
             }
 
@@ -1770,7 +1784,7 @@ public static class QuickStream
             if (firstOrTimer == t0 && t0.IsCompletedSuccessfully && t0.Result != null)
                 return t0.Result;
 
-            if (t0.IsCompleted && Preempted()) throw new OperationCanceledException("background prefill preempted by a click");
+            if (t0.IsCompleted && Preempted()) throw new PreemptedException();
             var t1 = TryCandidateAsync(candidates[1], head);
             if (t0.IsCompleted)
             {
@@ -1809,7 +1823,7 @@ public static class QuickStream
             if (!fastClick)
             {
                 if (Environment.TickCount64 < Interlocked.Read(ref _fgPriorityUntilTick))
-                    throw new OperationCanceledException("background prefill preempted by a click");
+                    throw new PreemptedException();
                 return null;
             }
             if (wantV == 0 && !string.IsNullOrEmpty(hlsUrl))

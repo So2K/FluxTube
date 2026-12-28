@@ -1072,7 +1072,10 @@ public sealed class InnerTube
     {
         var body = new JsonObject { ["target"] = new JsonObject { ["videoId"] = videoId } };
         var d = await PostAsync("like/" + action, body, $"{Origin}/watch?v={videoId}", ct);
-        return d["error"] == null;
+        if (d["error"] != null) return false;
+        // the remembered page data still says "not liked": the video opened again within ten minutes looked as if the like was lost
+        foreach (var k in _watch.Keys.Where(k => k == videoId || k.StartsWith(videoId + "|", StringComparison.Ordinal)).ToList()) _watch.TryRemove(k, out _);
+        return true;
     }
 
     /// <summary>Adds the video to a playlist of the account or takes it out ("WL" is Watch later).</summary>
@@ -1108,7 +1111,9 @@ public sealed class InnerTube
             ["params"] = "EgIIAhgA",
         };
         var d = await PostAsync(subscribe ? "subscription/subscribe" : "subscription/unsubscribe", body, $"{Origin}/channel/{channelId}", ct);
-        return d["error"] == null;
+        if (d["error"] != null) return false;
+        _watch.Clear(); // any remembered page may be of this channel and still show the old button
+        return true;
     }
 
     private static string? LastSource(JsonNode? sources)
@@ -1764,7 +1769,7 @@ public sealed class InnerTube
                     return Uri.UnescapeDataString(kv[2..].Replace('+', ' '));
             return null;
         }
-        return u.ToString();
+        return u.ToString().Replace(" ", "%20"); // ToString shows letters of any language as letters, but also opens up %20
     }
     public async Task<List<string>> SuggestAsync(string q, CancellationToken ct = default)
     {

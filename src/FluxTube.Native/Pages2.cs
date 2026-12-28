@@ -362,7 +362,7 @@ public sealed class DownloadsPage : IPage
     private static void Play(DownloadItem d)
     {
         if (d.File == null || !File.Exists(d.File)) { Shell.Toast(L.T("Файл не найден: возможно, его переместили или удалили.", "File not found: it may have been moved or deleted."), Th.Warn); return; }
-        if (d.VideoId is { Length: 11 }) Shell.OpenVideo(new VideoItem { VideoId = d.VideoId, Title = d.Title, Channel = d.Channel }, "downloads");
+        if (d.VideoId is { Length: 11 } && !d.IsClip) Shell.OpenVideo(new VideoItem { VideoId = d.VideoId, Title = d.Title, Channel = d.Channel }, "downloads");
         else { Shell.PlayFile(d); Shell.Toast(L.T("Играет в мини-плеере: ", "Playing in mini-player: ") + d.Title); }
     }
 

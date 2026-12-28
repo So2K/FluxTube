@@ -1177,10 +1177,13 @@ local function tick(immediate)
 
     local cm_auto_active = S.cm_auto_idx ~= nil and t < S.cm_auto_until
     local su_active = S.skip_undo ~= nil and t < S.skip_undo.until_t
-    local animating = any_anim or playing_visible or S.bezel ~= nil or S.hold_at ~= nil or t < S.vol_until or su_active or cm_auto_active or ((S.buffering or S.seeking) and S.ready)
+    local moving = any_anim or S.bezel ~= nil or S.hold_at ~= nil or t < S.vol_until or su_active or cm_auto_active or ((S.buffering or S.seeking) and S.ready)
+    local animating = moving or playing_visible
+    -- only the time line creeps on: 30 pictures a second are enough for it, the whole panel was rebuilt 120 times
+    local due = moving or (playing_visible and (t - last_render_done) >= 0.030)
 
     if active() then
-        if S.dirty or animating then S.dirty = false; render() end
+        if S.dirty or due then S.dirty = false; render() end
         if not animating and (S.paused or S.force or (S.fade == target and S.fade == 1 and over_controls())) then
             timer:kill()
         end

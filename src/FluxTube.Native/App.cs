@@ -195,7 +195,10 @@ public static unsafe class App
         fixed (W.MSG* p = &msg)
         {
             W.TranslateMessage(p);
+            long t0 = Stopwatch.GetTimestamp();
             W.DispatchMessageW(p);
+            var ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (ms > SlowMs && msg.message != W.WM_PAINT && msg.message != WM_POST) Paths.Log($"slow message 0x{msg.message:X} took {ms:0} ms on {Shell.Current?.GetType().Name}");
         }
     }
 
@@ -806,8 +809,17 @@ public static unsafe class App
         // where the position and the picture really go (keys: L/R letters, one every 600 ms; default "LRRLLL")
         int seekTest = Array.IndexOf(args, "--test-seek");
         if (seekTest >= 0) { uiClip = uiClip >= 0 ? uiClip : -2; }
-        if (uiClip >= 0 || seekTest >= 0) Test = true;
+        // --test-tabs-stress <id,id,id> [rounds]: tabs with a player, see TabStress
+        int tabStress = Array.IndexOf(args, "--test-tabs-stress");
+        bool offScreen = uiClip >= 0 || seekTest >= 0 || tabStress >= 0;
+        if (offScreen) Test = true;
+        if (tabStress >= 0 && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FLUX_DATA_DIR")))
+        {
+            Console.Error.WriteLine("--test-tabs-stress needs FLUX_DATA_DIR: it writes history and settings, not to be mixed with the user's");
+            Environment.Exit(251);
+        }
         if (Test) Mute = NoActivate = true;
+        if (tabStress >= 0) { Mute = false; MpvPlayer.NullAudio = true; } // the real mute logic, without a sound device
 
         W.SetPreferredAppMode(2); // dark menus
         var inst = W.GetModuleHandleW(0);
@@ -833,9 +845,9 @@ public static unsafe class App
 
         var s = AppSettings.Current;
         var sys = W.GetDpiForSystem() / 96f;
-        Hwnd = W.CreateWindowExW(uiClip >= 0 || seekTest >= 0 ? 0x00000080u | 0x08000000u /*TOOLWINDOW|NOACTIVATE*/ : 0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
-            uiClip >= 0 || seekTest >= 0 ? -32000 : unchecked((int)0x80000000), uiClip >= 0 || seekTest >= 0 ? -32000 : unchecked((int)0x80000000),
-            uiClip >= 0 || seekTest >= 0 ? 1280 : (int)(s.WindowWidth * sys), uiClip >= 0 || seekTest >= 0 ? 820 : (int)(s.WindowHeight * sys), 0, 0, inst, 0);
+        Hwnd = W.CreateWindowExW(offScreen ? 0x00000080u | 0x08000000u /*TOOLWINDOW|NOACTIVATE*/ : 0, "FluxTubeMain", "FluxTube", W.WS_OVERLAPPEDWINDOW | W.WS_CLIPCHILDREN,
+            offScreen ? -32000 : unchecked((int)0x80000000), offScreen ? -32000 : unchecked((int)0x80000000),
+            offScreen ? 1280 : (int)(s.WindowWidth * sys), offScreen ? 820 : (int)(s.WindowHeight * sys), 0, 0, inst, 0);
         FrameColors();
         Themes.Changed += () => { FrameColors(); Edit.RepaintAll(); Shell.PushPlayerState(); };
         Themes.LiveChromeChanged += () => { FrameColors(); Shell.PushPlayerAccent(); };
@@ -863,6 +875,9 @@ public static unsafe class App
         if (Test) W.SetWindowPos(Hwnd, 1, 0, 0, 0, 0, W.SWP_NOMOVE | W.SWP_NOSIZE | W.SWP_NOACTIVATE);
         W.SetTimer(Hwnd, 1, 500, 0);
         if (uiClip >= 0 && uiClip + 2 < args.Length) TestUiClip(args[uiClip + 1], args[uiClip + 2]);
+        if (tabStress >= 0 && tabStress + 1 < args.Length)
+            TabStress.Run(args[tabStress + 1], tabStress + 2 < args.Length && int.TryParse(args[tabStress + 2], out var rounds) ? rounds : 2,
+                tabStress + 3 < args.Length ? args[tabStress + 3] : "all");
         if (seekTest >= 0 && seekTest + 2 < args.Length) TestSeek(args[seekTest + 1], double.Parse(args[seekTest + 2], System.Globalization.CultureInfo.InvariantCulture), seekTest + 3 < args.Length && !args[seekTest + 3].StartsWith("--") ? args[seekTest + 3] : "LRRLLL");
 
         try
@@ -980,6 +995,17 @@ public static unsafe class App
         });
     }
 
+    /// <summary>A list did not load further: try again in 4 s, then 8, 16, 32 and every 64 s, and make sure a frame comes to do it.</summary>
+    public static long RetrySoon(ref int fails)
+    {
+        int ms = 4000 << Math.Min(fails++, 4);
+        After(ms + 100, Invalidate);
+        return UI.Now + ms;
+    }
+
+    /// <summary>Work on the UI thread longer than this is written to the log: "it stutters" must be answerable from it.</summary>
+    private static double SlowMs => Test ? 40 : 150;
+
     private static void Frame()
     {
         if (_inFrame || W.IsIconic(Hwnd) || Shell.IsFullscreenIdle) return;
@@ -987,22 +1013,29 @@ public static unsafe class App
         try
         {
             var t0 = Stopwatch.GetTimestamp();
+            var gc0 = GC.GetTotalPauseDuration();
             var now = Environment.TickCount64;
             UI.Dt = _lastFrameTs == 0 ? 1.0 / 120.0 : Math.Clamp(Stopwatch.GetElapsedTime(_lastFrameTs, t0).TotalSeconds, 0.0005, 0.05);
             UI.Now = now;
             _lastFrameTs = t0;
 
             int up0 = Images.Uploaded, tx0 = Gfx.TextCreated;
+            Gfx.ProbeStart();
             Images.Upload();
+            Gfx.Probe("images");
             var upMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             Themes.Tick();
+            Gfx.Probe("theme");
             Gfx.Begin(Th.Bg);
+            Gfx.Probe("begin");
             UI.BeginFrame();
             Shell.Draw();
+            Gfx.Probe("chrome");
             Sel.EndFrame();
             UI.EndFrame();
             var drawMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds - upMs;
             if (!Gfx.End()) UI.Animate();
+            Gfx.Probe("present");
             if (!_firstFrameLogged)
             {
                 _firstFrameLogged = true;
@@ -1021,6 +1054,9 @@ public static unsafe class App
                 if (LastFrameMs > 8) Paths.Log($"slow frame {LastFrameMs:0.0} ms: upload {upMs:0.0} ({Images.Uploaded - up0} img) draw {drawMs:0.0} ({Gfx.TextCreated - tx0} new text) flush {Gfx.FlushMs:0.0}");
             }
             Shell.AfterFrame();
+            Gfx.Probe("video window");
+            var allMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (!Bench && allMs > SlowMs) Paths.Log($"slow frame {allMs:0} ms on {Shell.Current?.GetType().Name}: {Gfx.SlowestPart}; upload {upMs:0} ({Images.Uploaded - up0} img) draw {drawMs:0} ({Gfx.TextCreated - tx0} new text) flush {Gfx.FlushMs:0}, gc {(GC.GetTotalPauseDuration() - gc0).TotalMilliseconds:0} ms");
         }
         catch (Exception e)
         {
@@ -1375,8 +1411,11 @@ public static unsafe class App
                 case WM_POST:
                     while (_posts.TryDequeue(out var a))
                     {
+                        long p0 = Stopwatch.GetTimestamp();
                         try { a(); }
                         catch (Exception e) { Paths.LogError("UI.Post", "callback threw", e); }
+                        var pms = Stopwatch.GetElapsedTime(p0).TotalMilliseconds;
+                        if (pms > SlowMs) Paths.Log($"slow callback {a.Method.DeclaringType?.Name}.{a.Method.Name} took {pms:0} ms");
                     }
                     Invalidate();
                     return 0;
@@ -1451,6 +1490,8 @@ public static unsafe class App
                 case W.WM_CLOSE:
                     // who closed the window: a 2-second-old instance vanished twice with no crash report (2026-12-20)
                     Paths.Log($"[DIAG][Session] WM_CLOSE received after {Environment.TickCount64 - _sessionStartMs} ms, foreground={W.GetForegroundWindow() == h}");
+                    W.ShowWindow(h, W.SW_HIDE); // gone at once; saving and closing the players takes up to a second or two
+                    if (MpvPlayer.Instance.IsReady) MpvPlayer.Instance.Command("set", "mute", "yes");
                     Shell.Shutdown();
                     break;
                 case W.WM_DESTROY:

@@ -1322,6 +1322,21 @@ public static unsafe class Gfx
         }
     }
 
+    private static long _probeAt;
+    private static string _probeWorst = "";
+    private static double _probeMs;
+    /// <summary>The slowest named part of this frame, for the "slow frame" line of the log.</summary>
+    public static string SlowestPart => $"{_probeWorst} {_probeMs:0} ms";
+    public static void ProbeStart() { _probeAt = System.Diagnostics.Stopwatch.GetTimestamp(); _probeWorst = ""; _probeMs = 0; }
+    /// <summary>What was drawn since the previous mark is called this.</summary>
+    public static void Probe(string part)
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(_probeAt, now).TotalMilliseconds;
+        _probeAt = now;
+        if (ms > _probeMs) { _probeMs = ms; _probeWorst = part; }
+    }
+
     public static void Begin(uint clear)
     {
         // Self-healing: whatever happened to WM_SIZE (arrived mid-frame, resize failed), the picture always matches the window.

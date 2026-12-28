@@ -14,6 +14,7 @@ public sealed class Downloader
     public ObservableCollection<DownloadItem> Items { get; } = [];
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DownloadItem> _doneById = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string> _doneFiles = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, DownloadItem> _doneItems = new();
     private readonly Dictionary<long, Process> _running = new();
     private const int MaxParallel = 3;
 
@@ -29,7 +30,7 @@ public sealed class Downloader
             if (d.IsDone && d.File != null)
             {
                 _doneFiles[d.Id] = d.File;
-                if (!string.IsNullOrEmpty(d.VideoId) && !d.IsClip) _doneById[d.VideoId] = d;
+                MarkDone(d);
             }
         }
     }
@@ -48,7 +49,7 @@ public sealed class Downloader
                     if (d.IsDone && d.File != null)
                     {
                         _doneFiles[d.Id] = d.File;
-                        if (!string.IsNullOrEmpty(d.VideoId) && !d.IsClip) _doneById[d.VideoId] = d;
+                        MarkDone(d);
                     }
                 }
                 if (list.Count > 0)
@@ -91,6 +92,7 @@ public sealed class Downloader
     {
         if (d.IsActive) return;
         _doneFiles.TryRemove(d.Id, out _);
+        _doneItems.TryRemove(d.Id, out _);
         d.Status = "queued";
         d.Error = null;
         d.Progress = 0;
@@ -100,6 +102,20 @@ public sealed class Downloader
         d.File = null;
         Db.UpdateDownload(d);
         Pump();
+    }
+
+    /// <summary>
+    /// Asked of a running attempt: is it still wanted? "queued" while an attempt runs means canceled and then asked for
+    /// again: the new attempt starts when this one is over, and this one must not report its end as the new one's.
+    /// </summary>
+    private static bool Stopped(DownloadItem d) => d.Status is "canceled" or "queued";
+
+    /// <summary>Attempts that have not wound up yet: item id and its video.</summary>
+    private readonly Dictionary<long, string?> _busy = new();
+
+    private bool VideoBusy(string? videoId, long exceptId)
+    {
+        lock (_running) return _busy.Any(b => b.Key != exceptId && b.Value != null && b.Value == videoId);
     }
 
     public void Cancel(DownloadItem d)
@@ -117,7 +133,13 @@ public sealed class Downloader
         var quality = d.Quality;
         var dir = AppSettings.Current.DownloadDir;
         if (!string.IsNullOrEmpty(videoId))
-            _ = Task.Run(() => { Thread.Sleep(350); if (d.IsClip) CleanupClipTemp(dir, d); else CleanupStaleFiles(dir, videoId, quality, includeTarget: true); });
+            _ = Task.Run(() =>
+            {
+                Thread.Sleep(350);
+                // started again meanwhile, or the same video is being fetched in another quality: those files are in use
+                if (d.IsActive || !d.IsClip && VideoBusy(videoId, d.Id)) return;
+                if (d.IsClip) CleanupClipTemp(dir, d); else CleanupStaleFiles(dir, videoId, quality, includeTarget: true);
+            });
     }
 
     public void Remove(DownloadItem d, bool deleteFile)
@@ -130,9 +152,29 @@ public sealed class Downloader
         }
         Db.DeleteDownload(d.Id);
         _doneFiles.TryRemove(d.Id, out _);
+        _doneItems.TryRemove(d.Id, out _);
         // (only if this item is what marks the video downloaded: removing a piece leaves the whole file marked)
         if (!string.IsNullOrEmpty(d.VideoId) && _doneById.TryGetValue(d.VideoId, out var marked) && marked == d) _doneById.TryRemove(d.VideoId, out _);
         Items.Remove(d);
+        // the same video may also be there as sound or in another quality
+        if (!string.IsNullOrEmpty(d.VideoId))
+            foreach (var o in Items.Where(o => o.VideoId == d.VideoId && o.IsDone).ToList()) MarkDone(o);
+    }
+
+    /// <summary>Test hook: a finished download that is in the list only.</summary>
+    internal void TestAdd(DownloadItem d) { Items.Insert(0, d); MarkDone(d); }
+
+    /// <summary>The finished download that stands for a video. A sound-only one never hides a downloaded picture.</summary>
+    private void MarkDone(DownloadItem d)
+    {
+        if (string.IsNullOrEmpty(d.VideoId) || d.IsClip) return;
+        _doneItems[d.Id] = d;
+        _doneById.AddOrUpdate(d.VideoId, d, (_, have) =>
+        {
+            if (have == d || !have.IsDone || have.File == null || !File.Exists(have.File)) return d;
+            if (have.IsAudioOnly != d.IsAudioOnly) return d.IsAudioOnly ? have : d;
+            return have.AddedAt > d.AddedAt ? have : d; // the newer of two alike, in whatever order they are read
+        });
     }
 
     public bool IsDownloaded(string videoId, out DownloadItem? item)
@@ -143,6 +185,10 @@ public sealed class Downloader
             item = d;
             return true;
         }
+        // its file was moved or deleted by hand: the same video may be there in another form
+        if (d != null)
+            foreach (var o in _doneItems.Values.Where(o => o.VideoId == videoId && o.IsDone).OrderBy(o => o.IsAudioOnly))
+                if (o.File != null && File.Exists(o.File)) { item = o; return true; }
         item = null;
         return false;
     }
@@ -153,7 +199,12 @@ public sealed class Downloader
         int active = Items.Count(i => i.Status == "downloading");
         foreach (var d in Items.Reverse().Where(i => i.Status == "queued").ToList())
         {
+            // the same video twice (sound and picture) goes one after the other: each start clears the other's half-made files
+            lock (_running)
+                if (_busy.ContainsKey(d.Id)) continue; // its canceled attempt is still winding up and calls Pump when done
+            if (!d.IsClip && !string.IsNullOrEmpty(d.VideoId) && VideoBusy(d.VideoId, d.Id)) continue;
             if (active++ >= MaxParallel) break;
+            lock (_running) _busy[d.Id] = d.IsClip ? null : d.VideoId;
             d.Status = "downloading";
             _ = Task.Run(() => RunAsync(d));
         }
@@ -294,11 +345,11 @@ public sealed class Downloader
         var errors = new StringBuilder();
         var warnings = new StringBuilder();
         var errLock = new object();
-        if (d.Status == "canceled") return (-1, "");
+        if (Stopped(d)) return (-1, "");
         using var p = Process.Start(psi)!;
         lock (_running)
         {
-            if (d.Status == "canceled") { try { p.Kill(true); } catch { } return (-1, ""); }
+            if (Stopped(d)) { try { p.Kill(true); } catch { } return (-1, ""); }
             _running[d.Id] = p;
         }
         p.ErrorDataReceived += (_, e) =>
@@ -328,7 +379,6 @@ public sealed class Downloader
     private async Task RunAsync(DownloadItem d)
     {
         var dir = AppSettings.Current.DownloadDir;
-        Directory.CreateDirectory(dir);
         Ui(() =>
         {
             if (d.Status != "downloading") return;
@@ -341,6 +391,7 @@ public sealed class Downloader
 
         try
         {
+            Directory.CreateDirectory(dir); // an unplugged drive ends as an error on the card, not as an endless "downloading"
             var freeBytes = GetAvailableDiskSpace(dir, out var driveRoot);
             if (freeBytes >= 0 && freeBytes < 64L * 1024 * 1024)
             {
@@ -350,7 +401,7 @@ public sealed class Downloader
                 Paths.Log($"download {d.VideoId ?? d.Url}: {msg}");
                 Ui(() =>
                 {
-                    if (d.Status == "canceled") return;
+                    if (Stopped(d)) return;
                     d.IsPostProcessing = false; d.PostProcessText = ""; d.Speed = "";
                     d.Status = "error"; d.Error = msg;
                     d.Refresh(); Db.UpdateDownload(d);
@@ -366,7 +417,7 @@ public sealed class Downloader
                 // it from the start time on at about playback speed); anything else, or a failure here, goes the yt-dlp way
                 (viaProxy, errCopy) = await ClipViaProxyAsync(d, dir);
                 exitCode = viaProxy ? 0 : 1;
-                if (!viaProxy && d.Status != "canceled")
+                if (!viaProxy && !Stopped(d))
                 {
                     Paths.Log($"download clip {d.VideoId ?? d.Url}: {(errCopy.Length > 0 ? errCopy : "not YouTube")}, trying yt-dlp sections");
                     d.File = null;
@@ -380,7 +431,7 @@ public sealed class Downloader
             }
             var ok = exitCode == 0 && !string.IsNullOrEmpty(d.File) && File.Exists(d.File) && new FileInfo(d.File).Length > 0;
 
-            if (!ok && d.Status != "canceled" && !viaProxy && ShouldFallbackRetry(errCopy))
+            if (!ok && !Stopped(d) && !viaProxy && ShouldFallbackRetry(errCopy))
             {
                 Paths.Log($"download {d.VideoId ?? d.Url}: postprocessing error ({LastErrorLine(errCopy)}), retrying in safe mode");
                 if (!d.IsClip) CleanupStaleFiles(dir, d.VideoId, d.Quality, includeTarget: true);
@@ -397,7 +448,7 @@ public sealed class Downloader
                 ok = exitCode == 0 && !string.IsNullOrEmpty(d.File) && File.Exists(d.File) && new FileInfo(d.File).Length > 0;
             }
 
-            if (!ok && d.Status != "canceled")
+            if (!ok && !Stopped(d))
             {
                 if (!d.IsClip) CleanupStaleFiles(dir, d.VideoId, d.Quality, includeTarget: true);
                 else CleanupClipTemp(dir, d);
@@ -409,7 +460,7 @@ public sealed class Downloader
 
             Ui(() =>
             {
-                if (d.Status == "canceled") return;
+                if (Stopped(d)) return;
                 d.IsPostProcessing = false;
                 d.PostProcessText = "";
                 d.Speed = "";
@@ -423,7 +474,7 @@ public sealed class Downloader
                     {
                         var thumb = Path.Combine(dir, ".thumbs", d.VideoId + ".jpg");
                         if (File.Exists(thumb)) d.ThumbFile = thumb;
-                        if (!d.IsClip) _doneById[d.VideoId] = d;
+                        MarkDone(d);
                     }
                 }
                 else
@@ -447,7 +498,7 @@ public sealed class Downloader
             Paths.Log($"download exception {d.VideoId ?? d.Url}: {e.GetType().Name}: {e.Message} at {e.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}");
             Ui(() =>
             {
-                if (d.Status == "canceled") return;
+                if (Stopped(d)) return;
                 d.IsPostProcessing = false;
                 d.PostProcessText = "";
                 d.Speed = "";
@@ -460,7 +511,8 @@ public sealed class Downloader
         finally
         {
             lock (_running) _running.Remove(d.Id);
-            Ui(Pump);
+            // after the end posted above has been dealt with: a retry in between must not be taken for this attempt
+            Ui(() => { lock (_running) _busy.Remove(d.Id); Pump(); });
         }
     }
 
@@ -535,11 +587,11 @@ public sealed class Downloader
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         psi.Environment["PATH"] = YtDlp.SanitizePathEnv();
-        if (d.Status == "canceled") return -1;
+        if (Stopped(d)) return -1;
         using var p = Process.Start(psi)!;
         lock (_running)
         {
-            if (d.Status == "canceled") { try { p.Kill(true); } catch { } return -1; }
+            if (Stopped(d)) { try { p.Kill(true); } catch { } return -1; }
             _running[d.Id] = p;
         }
         long started = Environment.TickCount64, lastLine = started;
@@ -589,7 +641,7 @@ public sealed class Downloader
         Ui(() => { if (d.Status == "downloading") { d.IsPostProcessing = true; d.PostProcessText = L.T("Ищем фрагмент…", "Finding the piece…"); } });
         int code = await RunToolAsync(d, Paths.YtDlp, args, l => json.AppendLine(l), l => { if (l.Contains("ERROR")) err.AppendLine(l); },
             total: TimeSpan.FromSeconds(120));
-        if (d.Status == "canceled") return (false, "");
+        if (Stopped(d)) return (false, "");
         if (code != 0 || json.Length == 0) return (false, err.Length > 0 ? LastErrorLine(err.ToString()) : $"yt-dlp {code}");
 
         System.Text.Json.Nodes.JsonNode? info;
@@ -678,7 +730,7 @@ public sealed class Downloader
                     aliveAt = us / 1e6;
                     return true;
                 });
-            if (d.Status == "canceled") { try { File.Delete(part); } catch { } return (false, ""); }
+            if (Stopped(d)) { try { File.Delete(part); } catch { } return (false, ""); }
             size = File.Exists(part) ? new FileInfo(part).Length : 0;
             string why = code != 0 || size == 0
                 ? "ffmpeg: " + (ffErr.Length > 0 ? ffErr.ToString().Trim().Split('\n')[^1].Trim() : $"code {code}")
@@ -692,7 +744,7 @@ public sealed class Downloader
         }
         try { File.Move(part, target, overwrite: false); }
         catch (Exception e) { try { File.Delete(part); } catch { } return (false, "save: " + e.Message); }
-        if (d.Status == "canceled") { try { File.Delete(target); } catch { } return (false, ""); }
+        if (Stopped(d)) { try { File.Delete(target); } catch { } return (false, ""); }
         d.File = target;
         Paths.Log($"download clip {id} {d.ClipText} via proxy: {Fmt.Size(size)} in {sw.ElapsedMilliseconds} ms -> {Path.GetFileName(target)}");
         return (true, "");

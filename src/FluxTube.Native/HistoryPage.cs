@@ -78,9 +78,11 @@ public sealed class HistoryPage : IPage
         });
     }
 
+    private int _fails;
+    private long _retryAt;
     private void LoadMore()
     {
-        if (_next == null || _loadingMore || _loading) return;
+        if (_next == null || _loadingMore || _loading || UI.Now < _retryAt) return;
         _loadingMore = true;
         var gen = _gen;
         var tok = _next;
@@ -102,13 +104,14 @@ public sealed class HistoryPage : IPage
                     }
                     _next = days.Count == 0 ? null : next;
                     _loadingMore = false;
+                    _fails = 0;
                     App.Invalidate();
                 });
             }
             catch (Exception e)
             {
                 Paths.Log("history more: " + e.Message);
-                App.Post(() => { if (gen == _gen) { _loadingMore = false; _next = null; } });
+                App.Post(() => { if (gen == _gen) { _loadingMore = false; _retryAt = App.RetrySoon(ref _fails); } });
             }
         });
     }

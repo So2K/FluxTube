@@ -20,6 +20,8 @@ public sealed class ChannelPage(string channelId, string name) : IPage
         public List<(string Title, string Token, bool Selected)> Chips = [];
         public string? Chip; // the order picked by the user
         public int Gen;
+        public int Fails;
+        public long RetryAt; // after a failed "load more"
     }
 
     public static int TestTab;       // scripted checks: the tab a channel opens on, and the order picked in it
@@ -155,7 +157,7 @@ public sealed class ChannelPage(string channelId, string name) : IPage
 
     private void LoadMore(Grid g)
     {
-        if (g.Cont == null || g.LoadingMore) return;
+        if (g.Cont == null || g.LoadingMore || UI.Now < g.RetryAt) return;
         g.LoadingMore = true;
         var gen = g.Gen;
         var tok = g.Cont;
@@ -172,10 +174,11 @@ public sealed class ChannelPage(string channelId, string name) : IPage
                     g.Items.AddRange(page.Items.Where(i => have.Add(i.VideoId + i.PlaylistId)));
                     g.Cont = page.Items.Count == 0 ? null : page.Continuation;
                     g.LoadingMore = false;
+                    g.Fails = 0;
                     App.Invalidate();
                 });
             }
-            catch { App.Post(() => { if (gen != g.Gen) return; g.LoadingMore = false; g.Cont = null; App.Invalidate(); }); }
+            catch { App.Post(() => { if (gen != g.Gen) return; g.LoadingMore = false; g.RetryAt = App.RetrySoon(ref g.Fails); }); }
         });
     }
 

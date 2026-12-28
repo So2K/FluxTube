@@ -41,3 +41,51 @@ Verified facts, with the numbers that showed them. Search here before trying a n
   hashed, made-up positions. Removed: only comments with a real time code are pinned, a comment with several
   time codes gives one pin per line with that line's text. On dCEhxk9eG5Y 5 pins from 20 comments, on
   ilYcRuNWUIY 1. Pins show only while the speech-bubble button on the player bar is on (a dot under it).
+
+## 2026-12-28: full review: tabs and player, freezes, loading
+
+Four critics read the code by zone, another model tried to refute every finding, then each scenario was run on the
+old and on the new code. The check is `FluxTube.exe --test-tabs-stress <id,id,id[,id not opened before]> [rounds]
+[all|switch|place|sound|freed|close]`: off screen, sound into mpv's null output, exit code = failures. Run it with
+`FLUX_DATA_DIR` pointing to a folder of its own. The parts are independent and may run side by side.
+
+- **Freeze of 1.0-1.1 s** the first time the music screen opened: 15 (or 16) shaders were compiled inside a frame.
+  They are compiled on a worker now, the effect appears when ready.
+- The log now names the slow part of every frame over 150 ms (`slow frame ... : <part> <ms>`), 40 ms in test runs.
+  What is left is mostly `present`: the wait for the GPU while mpv opens its own device in the same process.
+- Tabs, reproduced on the old code: the same video loaded again (quality change) went back to where the tab was last
+  left (900 s -> 604 s); a tab left before it loaded got the time of the previous video (1501 s); A-B-A within
+  15 ms left the tab paused with only the background player heard; a duplicated tab played the video twice; a tab
+  paused in the background and freed after 15 s opened at an older place; the speed was lost in the background.
+- Tabs, from reading (not reproduced before the fix): a copy made of the tab left of the active one was not opened;
+  closing one tab could cancel the start of another; the last tabs of a long strip were not shown; after closing the
+  floating window the open page stayed black.
+- Own regressions of 85d5dbc: one stream error switched to the downloaded sound for good, no link at all did not play it,
+  and turning audio-only off on such a file left the picture black.
+- Loading: a card prefetch pushed aside by a click started yt-dlp for that card (104 of 106 times in a real log);
+  a new connection's handshake was counted as answer time, so lines of 50-170 Mbit/s were taken for slow; the first
+  bytes after a seek had no second request beside a silent one; a 403 went straight to yt-dlp instead of trying the
+  quick way once; less than 2 GB free on the disk made a start look failed.
+- Lists: one failed "load more" (feed, comments, replies, channel, history, related) ended the list for good.
+  It is tried again after 4 s. A feed equal to its saved copy could not be scrolled further.
+- Downloads: an unavailable folder held a slot for ever; cancel and retry at once let the old attempt report its end
+  as the new one's; a downloaded piece opened the whole video.
+- Second review of the fixes themselves by another model (6/10 for the shell, 5/10 for the services) found 24 points. Fixed:
+  the stream cache could join one encoding's map with another's bytes (length A, B, A within 5 s); a retry after a
+  failure un-paused a paused video; a late failure of the quality switched away from reloaded the good stream; the
+  place of the old video could be kept in the short time between "file loaded" and its first time event; coming back
+  to a tab before its background player had moved over un-paused the other video; reload replaced a floating window's video;
+  failed lists and missing thumbnails were asked for again for ever at a fixed pace (now 4, 8, 16, 32, 64 s; three tries).
+- UI freezes are partly not ours: two hidden instances froze in the same millisecond (05:41:08.665/.670) while other
+  programs held the GPU at 97-98 %. Compare timings only from runs without another GPU load, or run old and new in turn.
+- Third pass (8/10) found 7 more, fixed: a stale range map could still win because the database writes late; the failure of
+  the low-quality start (AbrFastStart) was ignored; closing the floating window's tab paused a video heard in the background.
+- Last build: 108 checks, 0 failures (old code: 7 of 90). Sound after a switch p50 155 ms, max 199; picture p50 89, max 106.
+  UI thread max 33-137 ms per part, but one 1387 ms wait in `present` and a slow stretch of 2 s around it in one run; the
+  same part run again alone had no frame over 85 ms. GPU at 96-99 % from other programs both times: cause not proven, repeat
+  on an idle GPU.
+- Open: a second quality of the same video downloads over the first file (same name); turning audio-only off with a
+  downloaded sound and no network is silent until the link search gives up.
+- Open, not done: scroll position and search state are not kept per tab (pages are rebuilt); the database lock can be
+  waited for on the UI thread; `IsFullscreenIdle` never becomes true; the stream is not reopened for AV1/MP4 holes after
+  an ABR upgrade.
