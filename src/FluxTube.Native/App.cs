@@ -712,8 +712,19 @@ public static unsafe class App
             catch (Exception e) { sb.AppendLine(e.ToString()); }
             File.WriteAllText(Path.Combine(Paths.Logs, "test-desc.log"), sb.ToString());
             return 0;
-        }        if (args.Contains("--self-test"))
+        }
+        // --test-pin: the same decode without the pin, to show that the self-test below can see the fault (log only)
+        if (args.Contains("--test-pin"))
         {
+            var (w, m) = Wic.DecodeWhileCompacting(20, pin: false);
+            Console.WriteLine($"unpinned: moved {m}, wrong {w} of 20");
+            return 0;
+        }
+        if (args.Contains("--self-test"))
+        {
+            var (wrong, moved) = Wic.DecodeWhileCompacting(20, pin: true);
+            Console.WriteLine($"pictures decoded while the GC compacts: moved {moved}, wrong {wrong} of 20");
+            if (wrong != 0 || moved != 0) return 5;
             SimdSearch.VerifySelfTest();
             ShazamEngine.VerifySelfTest();
             if (!ClipPanel.VerifySelfTest()) return 4;

@@ -616,6 +616,7 @@ public static partial class SoundCloudBar
             var bytes = await _avHttp.GetByteArrayAsync(url);
             if (bytes.Length == 0) { _overlayAvFiles[key] = null; return; }
             var wic = Wic.Factory;
+            using var pin = Wic.Pin(bytes);
             using var stream = wic.CreateStream(bytes);
             using var dec = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
             using var frame = dec.GetFrame(0);

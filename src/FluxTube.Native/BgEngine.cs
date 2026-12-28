@@ -190,6 +190,7 @@ public static unsafe class BgEngine
             if (!File.Exists(path)) return;
             var data = File.ReadAllBytes(path);
             var wic = Wic.Factory;
+            using var pin = Wic.Pin(data);
             using var stream = wic.CreateStream(data);
             using var dec = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
             using var frame = dec.GetFrame(0);

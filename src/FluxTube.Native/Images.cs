@@ -20,7 +20,7 @@ public static unsafe class ThumbPack
 {
     public const byte Bgra = 0, Bc1Blocks = 1;
     private const long Capacity = 512L * 1024 * 1024;
-    private const uint Magic = 0x32504C46; // "FLPK2" (includes per-entry FNV-1a checksum & format/size validation)
+    private const uint Magic = 0x33504C46; // "FLPK3": pictures stored before could hold a broken decode (see Wic.Pin), so they are fetched anew (includes per-entry FNV-1a checksum & format/size validation)
 
     public readonly record struct Entry(long Offset, int W, int H, byte Format, int Bytes, uint Checksum);
 
@@ -266,6 +266,89 @@ internal static class Wic
             }
             return t_wic;
         }
+    }
+
+    /// <summary>
+    /// Holds the encoded bytes still while WIC reads them. IWICStream keeps the address and reads from it until the last pixel is
+    /// copied, but CreateStream(byte[]) pins the array only for the call itself: a compacting GC in between moved the bytes and
+    /// the rest of the picture was decoded from whatever lay there. Declare it before the stream: <c>using var pin = Wic.Pin(data);</c>
+    /// </summary>
+    public static Pinned Pin(byte[] data) => new(data);
+
+    public struct Pinned(byte[] data) : IDisposable
+    {
+        private GCHandle _h = GCHandle.Alloc(data, GCHandleType.Pinned);
+        public void Dispose() { if (_h.IsAllocated) _h.Free(); }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern unsafe bool ReadProcessMemory(nint process, nint from, byte* to, nint size, out nint read);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static unsafe nint AddressOf(byte[] b)
+        => (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(b));
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static byte[] TestBitmap(int side, int seed)
+    {
+        const int head = 54;
+        for (int k = 0; k < 24; k++) GC.KeepAlive(new byte[20_000]); // a gap in front, so that compaction has somewhere to move the bytes
+        var bmp = new byte[head + side * side * 4];
+        bmp[0] = (byte)'B'; bmp[1] = (byte)'M';
+        BitConverter.TryWriteBytes(bmp.AsSpan(2), bmp.Length);
+        BitConverter.TryWriteBytes(bmp.AsSpan(10), head);
+        BitConverter.TryWriteBytes(bmp.AsSpan(14), 40);
+        BitConverter.TryWriteBytes(bmp.AsSpan(18), side);
+        BitConverter.TryWriteBytes(bmp.AsSpan(22), -side); // top-down
+        bmp[26] = 1; bmp[28] = 32;
+        for (int k = head; k < bmp.Length; k++) bmp[k] = (byte)((k - head) * 31 + seed);
+        return bmp;
+    }
+
+    /// <summary>
+    /// Reads the top half of a picture, lets the GC move everything and other data take the freed place, then reads the rest.
+    /// Returns how many rounds gave a wrong picture and in how many the bytes were moved.
+    /// </summary>
+    public static unsafe (int Wrong, int Moved) DecodeWhileCompacting(int rounds, bool pin)
+    {
+        const int side = 128, half = side / 2, stride = side * 4;
+        int wrong = 0, moved = 0;
+        var px = new byte[stride * side];
+        for (int i = 0; i < rounds; i++)
+        {
+            var bmp = TestBitmap(side, i);
+            using var hold = pin ? Pin(bmp) : default;
+            using var stream = Factory.CreateStream(bmp);
+            using var dec = Factory.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
+            using var frame = dec.GetFrame(0);
+            nint was = AddressOf(bmp);
+            bool ok = true;
+            fixed (byte* p = px)
+            {
+                frame.CopyPixels(new RectI(0, 0, side, half), (uint)stride, (uint)(stride * half), (nint)p);
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                bool went = AddressOf(bmp) != was;
+                if (went) moved++;
+                var keep = new List<byte[]>();
+                for (int k = 0; k < (went ? 3000 : 64); k++)
+                {
+                    var f = new byte[20_000];
+                    Array.Fill(f, (byte)0xAA);
+                    keep.Add(f);
+                    byte v;
+                    if (went && ReadProcessMemory(-1, was + bmp.Length * 3 / 4, &v, 1, out _) && v == 0xAA
+                        && ReadProcessMemory(-1, was + bmp.Length * 3 / 4 + 1, &v, 1, out _) && v == 0xAA) break;
+                }
+                try { frame.CopyPixels(new RectI(0, half, side, half), (uint)stride, (uint)(stride * half), (nint)(p + stride * half)); }
+                catch { ok = false; }
+                GC.KeepAlive(keep);
+            }
+            for (int k = 0; ok && k < px.Length; k++)
+                if ((k & 3) != 3 && px[k] != (byte)(k * 31 + i)) ok = false;
+            if (!ok) wrong++;
+            GC.KeepAlive(bmp);
+        }
+        return (wrong, moved);
     }
 }
 
@@ -656,6 +739,7 @@ public static partial class Images
     private static unsafe void Convert(byte[] data, Img img)
     {
         var wic = Wic.Factory;
+        using var pin = Wic.Pin(data);
         using var stream = wic.CreateStream(data);
         using var decoder = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
         using var frame = decoder.GetFrame(0);

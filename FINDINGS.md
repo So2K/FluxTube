@@ -2,6 +2,21 @@
 
 Verified facts, with the numbers that showed them. Search here before trying a new idea.
 
+## 2026-12-28: thumbnails with garbage in the lower part (WIC read bytes the GC had moved)
+
+- Status: confirmed, fixed with `Wic.Pin` at all seven places that decode a picture from a byte array.
+- Symptom: the top of a thumbnail is right, below it black and white blocks, then grey. It stayed, because the broken
+  decode went into `thumbs.pack` with a matching checksum. The same picture at another size was fine (separate entry).
+- Cause: Vortice's `CreateStream(byte[])` pins the array only during the call, but IWICStream keeps the address and reads
+  from it until the last pixel is copied. A compacting GC in between moves the array.
+- Shown: 40 of 40 JPEGs failed when the array was moved and its old place reused, 0 of 40 with a pin. The error was
+  "The image header is unrecognized", the one logged for storyboard sheets. In the app, with a move halfway
+  through a picture: 20 of 20 wrong without the pin, 0 of 20 with it (`--test-pin` / `--self-test`).
+- Not shown: that every BADHEADER in old logs had this cause. A WebP sheet without a codec gives a similar error.
+- A test that only forces a GC proves nothing: the old bytes stay readable until something else is written there.
+- The pack's magic is now FLPK3, so stored pictures are fetched once more.
+- Rule: a native object that keeps a pointer needs the pin for its whole life, not for the call that hands it over.
+
 ## 2026-12-27: seeking back in YouTube MP4 got stuck (FFmpeg demuxer)
 
 - Status: confirmed, worked around in `MpvPlayer` (reopen on a stuck seek).

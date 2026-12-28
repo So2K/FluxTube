@@ -82,6 +82,7 @@ public static class Ambient
                 }
                 data ??= await _http.GetByteArrayAsync($"https://i.ytimg.com/vi/{videoId}/mqdefault.jpg");
                 var wic = Wic.Factory;
+                using var pin = Wic.Pin(data);
                 using var stream = wic.CreateStream(data);
                 using var dec = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
                 using var frame = dec.GetFrame(0);

@@ -416,6 +416,7 @@ public static class Storyboard
     private static byte[] DecodeSheet(byte[] data, out Vortice.Mathematics.SizeI size)
     {
         var wic = Wic.Factory;
+        using var pin = Wic.Pin(data);
         using var stream = wic.CreateStream(data);
         using var decoder = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
         using var frame = decoder.GetFrame(0);

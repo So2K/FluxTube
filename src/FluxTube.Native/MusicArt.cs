@@ -230,6 +230,7 @@ public static class MusicArt
                     var b = await resp.Content.ReadAsByteArrayAsync();
                     // Allow compact pure-white / solid minimalist JPEGs (> 500 bytes), rejecting only YouTube's 120x90 404 stub!
                     if (b.Length <= 500) continue;
+                    using var testPin = Wic.Pin(b);
                     using var testStream = wic.CreateStream(b);
                     using var testDec = wic.CreateDecoderFromStream(testStream, DecodeOptions.CacheOnLoad);
                     using var testFrame = testDec.GetFrame(0);
@@ -242,6 +243,7 @@ public static class MusicArt
             }
             if (data == null) { Volatile.Write(ref e.FailedAt, UI.Now); Volatile.Write(ref e.State, 3); return; }
 
+            using var pin = Wic.Pin(data);
             using var stream = wic.CreateStream(data);
             using var dec = wic.CreateDecoderFromStream(stream, DecodeOptions.CacheOnLoad);
             using var frame = dec.GetFrame(0);
